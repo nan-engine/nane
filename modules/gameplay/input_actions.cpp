@@ -725,13 +725,30 @@ void InputActionSystem::set_key_down(
     const InputKey key,
     const bool down) noexcept {
     const auto idx = static_cast<std::size_t>(key);
-    if (key == InputKey::none || idx >= input_key_count) {
+    if (key == InputKey::none || idx >= input_key_count || keys_down_[idx] == down) {
         return;
     }
-    if (down && !keys_down_[idx]) {
+    if (down) {
         last_pressed_key_ = key;
     }
     keys_down_[idx] = down;
+    for (std::size_t i = 0; i < bindings_.size(); ++i) {
+        const ActionBinding& bind = bindings_[i];
+        if (bind.primary_key == key || bind.secondary_key == key) {
+            record_binding_level(i,
+                keys_down_[static_cast<std::size_t>(bind.primary_key)] ||
+                keys_down_[static_cast<std::size_t>(bind.secondary_key)] ||
+                filtered_gamepad_.button_down(bind.gamepad_button));
+        }
+    }
+}
+
+void InputActionSystem::record_binding_level(
+    const std::size_t index, const bool down) noexcept {
+    if (binding_down_[index] != down) {
+        (down ? pending_pressed_ : pending_released_)[index] = true;
+        binding_down_[index] = down;
+    }
 }
 
 void InputActionSystem::pulse_key(const InputKey key) noexcept {
@@ -762,6 +779,11 @@ void InputActionSystem::set_synthetic_gamepad(
 void InputActionSystem::release_all() noexcept {
     keys_down_.fill(false);
     keys_pulsed_.fill(false);
+    pending_pressed_.fill(false);
+    pending_released_.fill(false);
+    for (std::size_t i = 0; i < bindings_.size(); ++i) {
+        binding_down_[i] = filtered_gamepad_.button_down(bindings_[i].gamepad_button);
+    }
     pending_mouse_dx_ = 0.0F;
     pending_mouse_dy_ = 0.0F;
     last_pressed_key_ = InputKey::none;
@@ -864,30 +886,21 @@ void InputActionSystem::begin_frame(const float delta_seconds) noexcept {
     for (std::size_t i = 0U; i < input_action_count; ++i) {
         const auto act = static_cast<InputAction>(i);
         const bool active = action_active_in_context(act, context_);
-        const bool was_down = action_down_[i];
-        bool now_down = false;
-        float analog_val = 0.0F;
-        if (active) {
-            const ActionBinding& bind = bindings_[i];
-            const bool key_or_pad =
-                key_active(bind.primary_key) ||
-                key_active(bind.secondary_key) ||
-                (filtered_gamepad_.connected &&
-                 !is_analog_trigger(bind.gamepad_button) &&
-                 filtered_gamepad_.button_down(bind.gamepad_button));
-            const float trig_val = analog_trigger_value(bind.gamepad_button);
-            now_down = key_or_pad ||
-                       (filtered_gamepad_.connected &&
-                        filtered_gamepad_.button_down(bind.gamepad_button));
-            analog_val = std::clamp(
-                std::max(key_or_pad ? 1.0F : 0.0F, trig_val), 0.0F, 1.0F);
-        }
-        action_down_[i] = now_down;
-        action_pressed_[i] = now_down && !was_down;
-        action_released_[i] = !now_down && was_down;
-        action_value_[i] = analog_val;
+        const ActionBinding& bind = bindings_[i];
+        const bool key_down = key_active(bind.primary_key) || key_active(bind.secondary_key);
+        const bool pad_down = filtered_gamepad_.button_down(bind.gamepad_button);
+        record_binding_level(i, key_down || pad_down);
+        action_down_[i] = active && binding_down_[i];
+        action_pressed_[i] = active && pending_pressed_[i];
+        action_released_[i] = active && pending_released_[i];
+        const bool digital = key_down || (pad_down && !is_analog_trigger(bind.gamepad_button));
+        action_value_[i] = active
+            ? std::clamp(std::max(digital ? 1.0F : 0.0F, analog_trigger_value(bind.gamepad_button)), 0.0F, 1.0F)
+            : 0.0F;
     }
 
+    pending_pressed_.fill(false);
+    pending_released_.fill(false);
     keys_pulsed_.fill(false);
 
     if (context_ == InputContext::gameplay) {

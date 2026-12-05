@@ -278,6 +278,8 @@ public:
     // transitions, composite analog axes, and gamepad rumble motor timers.
     void begin_frame(float delta_seconds) noexcept;
 
+    // Down is the current level. Pressed and released are edges since the
+    // previous frame; a short tap can report both with down already false.
     [[nodiscard]] bool action_down(InputAction action) const noexcept;
     [[nodiscard]] bool action_pressed(InputAction action) const noexcept;
     [[nodiscard]] bool action_released(InputAction action) const noexcept;
@@ -323,12 +325,17 @@ public:
     }
 
 private:
+    void record_binding_level(std::size_t index, bool down) noexcept;
     void clear_action_latches() noexcept;
     void push_hardware_rumble(float low_freq, float high_freq) noexcept;
 
     std::array<ActionBinding, input_action_count> bindings_{};
     std::array<bool, input_key_count> keys_down_{};
     std::array<bool, input_key_count> keys_pulsed_{};
+    // Track physical bindings even while their action's context is inactive.
+    std::array<bool, input_action_count> binding_down_{};
+    std::array<bool, input_action_count> pending_pressed_{};
+    std::array<bool, input_action_count> pending_released_{};
     std::array<bool, input_action_count> action_down_{};
     std::array<bool, input_action_count> action_pressed_{};
     std::array<bool, input_action_count> action_released_{};

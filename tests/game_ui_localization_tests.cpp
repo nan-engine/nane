@@ -537,13 +537,45 @@ void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
     ui.render(canvas, make_input(1.0F / 60.0F));
     REQUIRE(canvas.vertex_count() > 20U);
 
-    // Pause via Escape (pause key in gameplay context)
-    input.set_context(nane::InputContext::gameplay);
-    input.pulse_key(nane::InputKey::escape);
-    input.begin_frame(1.0F / 60.0F);
-    ui.update(make_input(1.0F / 60.0F));
+    const auto tick_menu = [&] {
+        input.set_context(ui.wants_mouse_cursor()
+            ? nane::InputContext::ui : nane::InputContext::gameplay);
+        input.begin_frame(1.0F / 60.0F);
+        ui.update(make_input(1.0F / 60.0F));
+    };
+    input.set_key_down(nane::InputKey::escape, true);
+    tick_menu();
     REQUIRE(ui.screen() == nane::GameUiScreen::pause_menu);
     REQUIRE(ui.blocks_gameplay_simulation());
+    for (int i = 0; i < 60; ++i) {
+        input.set_key_down(nane::InputKey::escape, true);
+        tick_menu();
+        REQUIRE(ui.screen() == nane::GameUiScreen::pause_menu);
+        REQUIRE(input.action_down(nane::InputAction::ui_cancel));
+        REQUIRE(!input.action_pressed(nane::InputAction::ui_cancel));
+    }
+    input.set_key_down(nane::InputKey::escape, false);
+    tick_menu();
+    REQUIRE(input.action_released(nane::InputAction::ui_cancel));
+    REQUIRE(ui.screen() == nane::GameUiScreen::pause_menu);
+    input.set_key_down(nane::InputKey::escape, true);
+    tick_menu();
+    REQUIRE(ui.screen() == nane::GameUiScreen::in_game);
+    tick_menu();
+    REQUIRE(ui.screen() == nane::GameUiScreen::in_game);
+    input.set_key_down(nane::InputKey::escape, false);
+    tick_menu();
+
+    // A tap can fit entirely between two frames.
+    input.set_key_down(nane::InputKey::escape, true);
+    input.set_key_down(nane::InputKey::escape, false);
+    tick_menu();
+    REQUIRE(input.action_pressed(nane::InputAction::pause));
+    REQUIRE(input.action_released(nane::InputAction::pause));
+    REQUIRE(!input.action_down(nane::InputAction::pause));
+    REQUIRE(ui.screen() == nane::GameUiScreen::pause_menu);
+    tick_menu();
+    REQUIRE(ui.screen() == nane::GameUiScreen::pause_menu);
 
     // Open Settings -> Controls tab, trigger keyboard + gamepad rebind on row 3 (move_forward)
     ui.open_screen(nane::GameUiScreen::settings);

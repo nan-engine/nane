@@ -2051,7 +2051,7 @@ void EditorUi::process_event(const SDL_Event& event) {
                  event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) &&
                 event.window.windowID == game_mouse_window_id_) {
                 set_game_mouse_capture(nullptr);
-            } else if (event.type == SDL_EVENT_KEY_DOWN &&
+            } else if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
                        event.key.key == SDLK_ESCAPE) {
                 set_game_mouse_capture(nullptr);
                 if (ui_handles_esc &&
@@ -2075,7 +2075,10 @@ void EditorUi::process_event(const SDL_Event& event) {
             ui_wants_cursor &&
             (ImGui::GetCurrentContext() == nullptr ||
              !ImGui::GetIO().WantTextInput);
-        if ((game_mouse_window_id_ != 0U || allow_unfocused_ui_input) &&
+        // A press may release capture before its matching key-up arrives.
+        const bool releasing_input = event.type == SDL_EVENT_KEY_UP ||
+            event.type == SDL_EVENT_MOUSE_BUTTON_UP;
+        if ((game_mouse_window_id_ != 0U || allow_unfocused_ui_input || releasing_input) &&
             play_state_ == EditorPlayState::playing &&
             input_actions_ != nullptr) {
             if ((event.type == SDL_EVENT_KEY_DOWN ||
