@@ -1,5 +1,8 @@
 if(NANE_HAS_physics)
     add_executable(nane_gameplay_tests tests/gameplay_tests.cpp)
+    if(TARGET nane_jolt)
+        target_compile_definitions(nane_gameplay_tests PRIVATE NANE_TEST_JOLT)
+    endif()
     target_link_libraries(nane_gameplay_tests PRIVATE nane_engine glm::glm)
     set_target_properties(nane_gameplay_tests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"

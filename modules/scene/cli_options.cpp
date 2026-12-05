@@ -276,12 +276,13 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
             result.options.show_help = true;
             continue;
         }
-        if (argument.name == "--benchmark") {
+        if (argument.name == "--benchmark" || argument.name == "--benchmark-gameplay") {
             if (argument.has_inline_value) {
                 result.error = invalid_value(argument.name, argument.inline_value);
                 return result;
             }
             result.options.benchmark = true;
+            result.options.benchmark_gameplay |= argument.name == "--benchmark-gameplay";
             continue;
         }
         if (argument.name == "--no-audio") {
@@ -1177,6 +1178,7 @@ std::string cli_usage(std::string_view executable_name) {
                   "  --cutscene ID           Play cutscene ID or relative .naneseq.json on startup\n"
                   "  --locale CODE           Select initial localization code (e.g. en, ru)\n"
                   "  --benchmark             Run timed benchmark and write benchmark.json\n"
+                  "  --benchmark-gameplay    Time the active game module and renderer together\n"
                   "  --mcp-stdio             Expose AI toolsets over MCP stdio\n"
                   "  --no-audio              Run without opening a sound output device\n"
                   "  --width N               Initial drawable width (default: 1920)\n"

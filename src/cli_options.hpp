@@ -121,6 +121,7 @@ struct CliOptions {
     LocalLightBackend local_light_backend = LocalLightBackend::automatic;
     float lod_fade_seconds = 0.25F;
     bool benchmark = false;
+    bool benchmark_gameplay = false;
     bool mcp_stdio = false;
     bool no_audio = false;
     bool validation = default_validation_enabled;

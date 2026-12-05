@@ -73,6 +73,9 @@ Headers: [`src/animated_character.hpp`](../src/animated_character.hpp), [`src/sk
 Headers: [`src/physics_world.hpp`](../src/physics_world.hpp), [`src/input_actions.hpp`](../src/input_actions.hpp)
 
 - **PhysicsWorld**: rigid-body dynamics and raycasts (`apply_central_force`, `apply_force_at_point`, `apply_torque`, `apply_impulse_at_point`, `point_velocity`, `set_body_enabled`, adaptive CFL substeps, and `ignored_node` raycasts) reusable by arbitrary custom game controllers inside game modules.
+- Game modules can own a `JoltSimulation` to simulate interacting spheres, static boxes and pinned cloth on a fixed 120 Hz step. Register rendered body nodes with the session transform registry. Submit the cloth positions through the mesh skinning palette. Each Jolt world owns its bodies independently of the session's `PhysicsWorld`. See [jolt_simulation.hpp](../src/jolt_simulation.hpp).
+- `JoltCardHair` uses Jolt Hair's CPU compute shaders for three guide strands. Supply head-space guide roots and tips at creation, then pass the animated world-space head pose to `update`. Apply the returned head-local offsets to the card bones after skeletal animation. Call `reset` when reusing the groom for a different instance.
+- Use `--project PATH --benchmark-gameplay --warmup 3 --duration 7` to include game callbacks, animation, physics and rendering in the same benchmark. The final log includes the module's debug state.
 - **InputActionSystem**: context-isolated action/axis mapping (`InputContext::gameplay`, `InputContext::ui`, `InputContext::cutscene`, `InputContext::secondary`) with analog trigger/button values (`action_value(InputAction)`), normalized `move_axis()`, secondary-context 2D `secondary_axis()`, `look_delta()`, rumble motors, conflict detection, and JSON persistence.
 
 ---

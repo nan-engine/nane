@@ -770,7 +770,7 @@ void Application::restart_gameplay_session() {
 }
 
 void Application::initialize_gameplay(const SceneRenderView& initial_view) {
-    if (options_.benchmark || options_.animate_camera ||
+    if ((options_.benchmark && !options_.benchmark_gameplay) || options_.animate_camera ||
         options_.render_fixture != RenderFixture::none ||
         options_.lighting_room || options_.scene_count != 0U) {
         return;
@@ -2355,6 +2355,11 @@ void Application::update_window_title() {
 }
 
 void Application::finish_benchmark() {
+    if (options_.benchmark_gameplay) {
+        std::string state;
+        gameplay_.query_project_debug_state(state);
+        std::cout << "Gameplay benchmark state: " << state << '\n';
+    }
     renderer_.print_metrics();
     const auto stats = renderer_.metrics_snapshot();
     const auto extent = renderer_.surface_extent();
