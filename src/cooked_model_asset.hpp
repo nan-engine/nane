@@ -35,6 +35,7 @@ inline constexpr std::uint32_t material_tidal_swash_bit = 512U;
 inline constexpr std::uint32_t material_stream_water_bit = 1024U;
 inline constexpr std::uint32_t material_stream_bank_probes_bit = 2048U;
 inline constexpr std::uint32_t material_grass_wind_bit = 4096U;
+inline constexpr std::uint32_t material_skin_specular_bit = 8192U;
 inline constexpr std::uint32_t material_coverage_transparent_mask =
     material_coverage_alpha_blend_bit | material_coverage_glass_bit;
 

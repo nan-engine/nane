@@ -19,9 +19,17 @@ A scene node stores its color alongside its `pbr` object. A cooked `.nanemateria
 }
 ```
 
-Choose `standard` for direct and environment lighting, `unlit` for linear base color times the base-color texture, or `subsurface` for scattering. Accepted profiles are `none`, `narrow`, `medium` and `wide`. Strength is a finite number from 0 to 1. The defaults are standard shading, no profile, zero strength and IOR 1.5. The dielectric IOR must be finite and at least 1. Keep glTF optical extensions in `extensionsUsed`. OBJ material import uses IOR 1.5. Full subsurface rendering and MSAA are mutually exclusive.
+Choose `standard` for direct and environment lighting, `unlit` for linear base color times the base-color texture, or `subsurface` for scattering. Accepted profiles are `none`, `narrow`, `medium`, `wide`, `foliage` and `skin`. Strength is a finite number from 0 to 1. The defaults are standard shading, no profile, zero strength and IOR 1.5. The dielectric IOR must be finite and at least 1. Keep glTF optical extensions in `extensionsUsed`. OBJ material import uses IOR 1.5. Full subsurface rendering and MSAA are mutually exclusive.
 
 Base-color and emissive maps use sRGB decoding. Normal maps use a linear view with the model tangent basis. Cooked FBX/OBJ geometry preserves the original UVs. Published model manifests retain per-submesh material assignments. See [Emission](MATERIAL_EMISSION.md) for emissive texture factors and exposure.
+
+## Skin and indoor reflections
+
+Use `pbr.model = "subsurface"`, `pbr.subsurface_profile = "skin"` and positive `pbr.subsurface_strength` for skin. Direct lights and sky reflections share two equally weighted GGX lobes with roughness scales of 0.80 and 1.10. Pore normals shape the reflections. Curvature and the skin profile control the diffuse transition into shadow. The skin BRDF also works with screen-space scattering off. In full mode the red, green and blue diffusion widths are 2.8, 1.1 and 0.55 mm respectively.
+
+To vary the skin's reflectance across the face, set the root material field `"skin_specular_in_metallic_roughness": true` and supply a linear metallic/roughness texture. Its alpha scales the normal-incidence reflectance derived from IOR. Green still controls roughness and blue controls metallic. The texture cooker filters these channels independently through the mip chain. Materials that omit the flag use the reflectance specified by IOR.
+
+With voxel GI active, skin samples sky visibility along the reflected direction. With GI off, the renderer selects up to 16 nearby opaque boxes within 32 m of the camera from model manifests' `occlusion_boxes`. Place the boxes inside solid geometry and leave window and stair openings clear. Adjacent panels of the same model can cover a continuous ceiling. Roughness softens the edges of the reflected opening. A model without boxes contributes no blocker to this calculation.
 
 ## Shore and stream materials
 

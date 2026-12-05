@@ -510,9 +510,9 @@ void visit_filtered_texture_mips(const CookedTextureAsset& base, const float alp
     if (levels <= 1U || !tightly_packed_rgba8(base)) return;
     const bool srgb = base.color_space == CookedTextureColorSpace::srgb;
     const bool partial_alpha = has_partial_alpha(base.pixels);
-    // Normal XYZ encodes a vector. Its average length carries subpixel variance
-    // for the lighting shader. Its alpha is an independent data channel.
-    const bool color_alpha = partial_alpha && base.semantic != CookedTextureSemantic::normal;
+    // Normal vectors and packed material channels are independent of alpha.
+    const bool color_alpha = partial_alpha && base.semantic != CookedTextureSemantic::normal &&
+        base.semantic != CookedTextureSemantic::metallic_roughness;
     const bool masked = color_alpha && alpha_cutoff > 0.F && alpha_cutoff <= 1.F;
     const auto& lut = srgb_to_linear_lut();
     std::size_t covered = 0;

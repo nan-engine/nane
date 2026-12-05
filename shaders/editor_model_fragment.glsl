@@ -128,6 +128,10 @@ vec3 sampleWorldNormal(vec2 uvDx, vec2 uvDy, bool foliage, out float mapVariance
 
 void main()
 {
+    const uint model = opaqueSkinClass == regularOpaqueClass ? 0u :
+        (opaqueSkinClass == skinOpaqueClass ? 2u : inMaterialModel);
+    const uint profile = opaqueSkinClass == regularOpaqueClass ? 0u :
+        (opaqueSkinClass == skinOpaqueClass ? 5u : inSubsurfaceProfile);
 #ifdef NANE_TRANSPARENT_PASS
     if ((pushConstants.padding & (512u | 1024u)) != 0u) {
         vec4 water;
@@ -160,7 +164,7 @@ void main()
     // The opaque landscape and emission paths are mutually exclusive. Binding 4
     // holds the detail tile. Binding 5 holds U repeats, fade start/end and V repeats.
     const uint landscapeDetailBit = 128u;
-    if ((pushConstants.padding & landscapeDetailBit) != 0u) {
+    if (opaqueSkinClass != skinOpaqueClass && (pushConstants.padding & landscapeDetailBit) != 0u) {
         vec2 dx = dFdx(inUv);
         vec2 dy = dFdy(inUv);
 #ifndef NANE_OPAQUE_EARLY_Z
@@ -197,7 +201,7 @@ void main()
     // before any coverage discard so helper invocations remain valid.
     // Masked locks carry a two-dimensional fiber atlas. Encoded procedural
     // ribbons instead sample one column and resolve a subpixel cylinder.
-    const bool proceduralHair = inMaterialModel == 4u && (pushConstants.padding & kMaterialAlphaMaskBit) == 0u;
+    const bool proceduralHair = model == 4u && (pushConstants.padding & kMaterialAlphaMaskBit) == 0u;
     float hairFootprint = 0.0;
     if (proceduralHair)
         hairFootprint = length(vec2(dFdx(inMaterialParameters.w), dFdy(inMaterialParameters.w)));
@@ -235,13 +239,19 @@ void main()
 
     const vec3 authoredNormal = safeNormalize(inWorldNormal, vec3(0.0, 1.0, 0.0));
     // Both sides of a groom ribbon carry the same outward normal of the hair volume.
-    const vec3 geomNormal = inMaterialModel == 4u ? authoredNormal
+    const vec3 geomNormal = model == 4u ? authoredNormal
         : materialFaceNormal(pushConstants.padding, authoredNormal);
+    // Geometric curvature must be evaluated while the fragment quad is intact.
+    const bool skinProfile = model == 2u && profile == 5u;
+    float skinCurvature = 0.0;
+    if (usesSkinLighting(model, profile, inSubsurfaceStrength)) {
+        skinCurvature = skinMeshCurvature(geomNormal, dWorldDx, dWorldDy);
+    }
     vec3 surfaceNormal = geomNormal;
     float normVar = 0.0;
     float hairTanVar = 0.0;
-    if (inMaterialModel != 1u) {
-        if (inMaterialModel == 4u) {
+    if (model != 1u) {
+        if (model == 4u) {
             const float tanLenSq = dot(inWorldTangent, inWorldTangent);
             const vec3 preFiberTangent = (tanLenSq > 1.0e-8)
                 ? inWorldTangent * inversesqrt(tanLenSq)
@@ -272,7 +282,7 @@ void main()
     }
 #if !defined(NANE_OPAQUE_EARLY_Z) && !defined(NANE_TRANSPARENT_PASS)
     if (!lodKeep(inLodToken, uvec2(gl_FragCoord.xy))) discard;
-    if (inMaterialModel != 4u && !materialKeepsAlpha(pushConstants.padding, baseColor.a)) discard;
+    if (model != 4u && !materialKeepsAlpha(pushConstants.padding, baseColor.a)) discard;
 #endif
 
     const float kHairOpaqueCoreThreshold = 0.78;
@@ -285,16 +295,16 @@ void main()
         // the edges to avoid a step when a sample enters or leaves the ribbon.
         // 1.30 * integral(1-s*s) matches the resolved cylinder profile area.
         const float filtered = 1.30 * (1.0 - edgeS * edgeS);
-        const float profile = mix(mix(0.38, 1.0, cyl), filtered,
+        const float fiberProfile = mix(mix(0.38, 1.0, cyl), filtered,
                                   filteredDetail ? smoothstep(0.5, 1.35, hairFootprint) : 0.0);
-        strandCoverage = clamp(baseColor.a * profile, 0.0, 1.0);
+        strandCoverage = clamp(baseColor.a * fiberProfile, 0.0, 1.0);
     }
 #if !defined(NANE_OPAQUE_EARLY_Z) && !defined(NANE_TRANSPARENT_PASS)
-    if (inMaterialModel == 4u && strandCoverage < kHairOpaqueCoreThreshold) discard;
+    if (model == 4u && strandCoverage < kHairOpaqueCoreThreshold) discard;
 #endif
 #ifdef NANE_TRANSPARENT_PASS
     // A lock's feathered tips use the same depth-tested fringe pass as analytic fibers.
-    if (inMaterialModel == 4u && (strandCoverage >= kHairOpaqueCoreThreshold || strandCoverage < 1.0/255.0)) discard;
+    if (model == 4u && (strandCoverage >= kHairOpaqueCoreThreshold || strandCoverage < 1.0/255.0)) discard;
 #endif
 
     vec3 clampedBaseColor = clamp(baseColor.rgb, vec3(0.0), vec3(1.0));
@@ -303,7 +313,7 @@ void main()
     PbrLightingComponents lightingComponents;
     lightingComponents.diffuse = vec3(0.0);
     lightingComponents.specular = vec3(0.0);
-    if (inMaterialModel != 1u) {
+    if (model != 1u) {
         const vec4 sampledMetallicRoughness =
             textureGrad(materialMetallicRoughnessTexture, inUv, uvDx, uvDy);
         surfaceMaterialParameters = vec3(
@@ -311,14 +321,14 @@ void main()
             inMaterialParameters.y * sampledMetallicRoughness.g,
             inMaterialParameters.z * ((pushConstants.padding & 4u) != 0u
                 ? sampledMetallicRoughness.r : 1.0));
-        if ((pushConstants.padding & 256u) != 0u) {
+        if (opaqueSkinClass != skinOpaqueClass && (pushConstants.padding & 256u) != 0u) {
             float wet = wetSand(inWorldPosition, frame.oceanParameters.x);
             clampedBaseColor *= mix(vec3(1),vec3(.32,.39,.43),wet);
             surfaceMaterialParameters.y = mix(surfaceMaterialParameters.y,.15,wet);
             surfaceNormal = normalize(mix(surfaceNormal,geomNormal,wet*.68));
             normVar *= 1.0-wet*.85;
         }
-        if (inMaterialModel == 4u) {
+        if (model == 4u) {
             vec3 strandNormal = geomNormal;
             vec3 strandTangent = inWorldTangent;
             if (!proceduralHair) {
@@ -343,16 +353,19 @@ void main()
             const float alpha = r * r;
             const float alphaAA = clamp(alpha * alpha + 0.35 * normVar, 0.0, 1.0);
             surfaceMaterialParameters.y = clamp(sqrt(sqrt(alphaAA)), pbrMinimumRoughness, 1.0);
-            lightingComponents = evaluateLitSurfaceComponents(
+            const float dielectricF0 = skinProfile && (pushConstants.padding & kMaterialSkinSpecularBit) != 0u
+                ? inDielectricF0 * sampledMetallicRoughness.a : inDielectricF0;
+            lightingComponents = evaluateLitSurfaceWithCurvature(
                 clampedBaseColor,
                 surfaceMaterialParameters,
                 surfaceNormal,
                 geomNormal,
                 inWorldPosition,
-                inDielectricF0,
-                inMaterialModel,
-                inSubsurfaceProfile,
-                inSubsurfaceStrength);
+                dielectricF0,
+                model,
+                profile,
+                inSubsurfaceStrength,
+                skinCurvature);
         }
         shadedColor = lightingComponents.diffuse + lightingComponents.specular;
     }
@@ -373,10 +386,10 @@ void main()
         (pushConstants.padding & kMaterialTwoSidedBit) != 0u && !gl_FrontFacing;
     float effectiveAlpha = 0.0;
     vec3 premulRgb = vec3(0.0);
-    if (inMaterialModel == 1u) {
+    if (model == 1u) {
         effectiveAlpha = rawOpacity * (backFaceTwoSided ? 0.5 : 1.0) * lodPresence;
         premulRgb = min((clampedBaseColor + emittedRadiance) * effectiveAlpha, vec3(65504.0));
-    } else if (inMaterialModel == 4u) {
+    } else if (model == 4u) {
         effectiveAlpha = strandCoverage * lodPresence;
         premulRgb = min(
             (lightingComponents.diffuse + lightingComponents.specular + emittedRadiance)
@@ -423,7 +436,7 @@ void main()
     writeLitSurface(
         lightingComponents.diffuse, lightingComponents.specular + emittedRadiance,
         shadedColor + emittedRadiance,
-        opaqueOutputAlpha, inMaterialModel, inSubsurfaceProfile,
+        opaqueOutputAlpha, model, profile,
         inSubsurfaceStrength);
 #endif
 #ifdef NANE_SSS_TEMPORAL

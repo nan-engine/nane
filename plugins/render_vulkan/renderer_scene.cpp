@@ -5,8 +5,11 @@
 #include <cmath>
 #include <cstddef>
 #include <cstring>
+#include <functional>
+#include <limits>
 #include <utility>
 #include <glm/gtc/matrix_access.hpp>
+#include <glm/gtc/bitfield.hpp>
 
 namespace nane {
 bool VulkanRenderer::set_lod_fade(LodFadePattern pattern, float seconds) noexcept {
@@ -45,6 +48,7 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
     const auto revision = runtime_transforms_.revision();
     const bool result = runtime_transforms_.set(id, transform);
     if (revision != runtime_transforms_.revision()) {
+        if (!sky_occluders_by_node_.empty()) refit_sky_occluder(id);
         shadow_dirty_ = true;
         if (gi_provisioned_)
             voxel_scene_.set_transform(id, transform, voxel_dirty_);
@@ -93,14 +97,170 @@ Bounds VulkanRenderer::posed_submesh_bounds(const EditorModelDraw& draw) noexcep
     return local;
 }
 
+namespace {
+constexpr float sky_occluder_radius = 32.0F;
+float squared_box_distance(glm::vec3 point, glm::vec3 low, glm::vec3 high) noexcept {
+    const auto delta = glm::max(glm::max(low - point, point - high), glm::vec3(0));
+    return glm::dot(delta, delta);
+}
+}
+
+TransformRows VulkanRenderer::occluder_transform(const ModelOccluder& source) const noexcept {
+    const auto id = scene_metadata_[source.instance].id;
+    if (runtime_transforms_.contains(id)) return runtime_transforms_.current(id);
+    const auto& instance = editor_scene_instances_[source.instance];
+    return {instance.model_row_0, instance.model_row_1, instance.model_row_2};
+}
+
+VulkanRenderer::SkyOccluderRegion VulkanRenderer::sky_occluder_region(const ModelOccluder& source) const noexcept {
+    const auto t = occluder_transform(source);
+    const auto bounds = transform_bounds(editor_model_assets_[source.asset].bounds, t.x, t.y, t.z);
+    return {bounds.center - bounds.extent, bounds.center + bounds.extent};
+}
+
+void VulkanRenderer::clear_sky_occluders() noexcept {
+    if (lighting_uniforms_.sky_occluder_info.x != 0.F) {
+        for (auto& frame : frames_) frame.lighting_needs_static_reset = true;
+    }
+    lighting_uniforms_.sky_occluder_info = glm::vec4(0.0F);
+    sky_occluder_leaves_.clear();
+    sky_occluder_tree_.clear();
+    sky_occluders_by_node_.clear();
+    sky_occluders_dirty_ = true;
+}
+
+void VulkanRenderer::merge_sky_occluder_children(std::size_t parent) noexcept {
+    const auto& a = sky_occluder_tree_[2 * parent];
+    const auto& b = sky_occluder_tree_[2 * parent + 1];
+    sky_occluder_tree_[parent] = {glm::min(a.low, b.low), glm::max(a.high, b.high)};
+}
+
+void VulkanRenderer::build_sky_occluders() {
+    // One leaf per bounded scene instance, regardless of how many boxes its asset shares.
+    for (std::uint32_t i = 0; i < model_occluders_.size(); ++i) {
+        if (!editor_model_assets_[model_occluders_[i].asset].is_skinned())
+            sky_occluder_leaves_.push_back({i, 0});
+    }
+    const auto count = sky_occluder_leaves_.size();
+    if (count == 0) return;
+    sky_occluder_tree_.resize(2 * count);
+    sky_occluders_by_node_.reserve(count);
+    glm::dvec3 low(std::numeric_limits<double>::max()), high(-std::numeric_limits<double>::max());
+    for (const auto& leaf : sky_occluder_leaves_) {
+        const auto bounds = sky_occluder_region(model_occluders_[leaf.source]);
+        low = glm::min(low, glm::dvec3(bounds.low));
+        high = glm::max(high, glm::dvec3(bounds.high));
+    }
+    const auto scale = 1023.0 / glm::max(high - low, glm::dvec3(0.001));
+    for (auto& leaf : sky_occluder_leaves_) {
+        const auto bounds = sky_occluder_region(model_occluders_[leaf.source]);
+        const auto center = (glm::dvec3(bounds.low) + glm::dvec3(bounds.high)) * 0.5;
+        auto normalized = (center - low) * scale;
+        for (int k = 0; k < 3; ++k) if (!std::isfinite(normalized[k])) normalized[k] = 0.0;
+        const glm::uvec3 cell(glm::clamp(normalized, 0.0, 1023.0));
+        leaf.key = static_cast<std::uint32_t>(glm::bitfieldInterleave(cell.x, cell.y, cell.z));
+    }
+    std::ranges::sort(sky_occluder_leaves_, [](const auto& a, const auto& b) {
+        return a.key != b.key ? a.key < b.key : a.source < b.source;
+    });
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const auto& source = model_occluders_[sky_occluder_leaves_[i].source];
+        sky_occluder_tree_[count + i] = sky_occluder_region(source);
+        const auto id = scene_metadata_[source.instance].id;
+        if (id) sky_occluders_by_node_.emplace_back(id.index, i);
+    }
+    for (auto parent = count - 1; parent > 0; --parent) merge_sky_occluder_children(parent);
+    std::ranges::sort(sky_occluders_by_node_);
+}
+
+void VulkanRenderer::refit_sky_occluder(SceneNodeId id) noexcept {
+    auto binding = std::ranges::lower_bound(sky_occluders_by_node_, std::pair{id.index, 0U});
+    for (; binding != sky_occluders_by_node_.end() && binding->first == id.index; ++binding) {
+        const auto& source = model_occluders_[sky_occluder_leaves_[binding->second].source];
+        if (scene_metadata_[source.instance].id != id) continue;
+        const auto index = sky_occluder_leaves_.size() + binding->second;
+        auto& bounds = sky_occluder_tree_[index];
+        const auto next = sky_occluder_region(source);
+        // Movement can rotate a blocker without changing the bounds of its mesh.
+        sky_occluders_dirty_ |= squared_box_distance(sky_occluder_eye_, bounds.low, bounds.high) <=
+            sky_occluder_radius * sky_occluder_radius ||
+            squared_box_distance(sky_occluder_eye_, next.low, next.high) <= sky_occluder_radius * sky_occluder_radius;
+        bounds = next;
+        for (auto parent = index / 2; parent > 0; parent /= 2) merge_sky_occluder_children(parent);
+    }
+}
+
+void VulkanRenderer::update_sky_occluders(glm::vec3 camera) noexcept {
+    const auto travel = camera - sky_occluder_eye_;
+    if (!sky_occluders_dirty_ && (sky_occluder_leaves_.empty() || glm::dot(travel, travel) < 0.25F)) return;
+    sky_occluder_eye_ = camera;
+    sky_occluders_dirty_ = false;
+    auto& output = lighting_uniforms_.sky_occluder_rows;
+    std::array<float, max_sky_occluders> scores{};
+    std::array<TransformRows, max_sky_occluders> selected_rows{};
+    std::array<SkyOccluderFace, max_sky_occluders> selected_faces{};
+    std::size_t count = 0;
+    const auto visit = [&](auto&& self, std::size_t index) -> void {
+        const auto& bounds = sky_occluder_tree_[index];
+        if (squared_box_distance(camera, bounds.low, bounds.high) > sky_occluder_radius * sky_occluder_radius) return;
+        if (index < sky_occluder_leaves_.size()) {
+            self(self, index * 2);
+            self(self, index * 2 + 1);
+            return;
+        }
+        const auto& source = model_occluders_[sky_occluder_leaves_[index - sky_occluder_leaves_.size()].source];
+        const auto t = occluder_transform(source);
+        const auto linear = glm::transpose(glm::mat3(glm::vec3(t.x), glm::vec3(t.y), glm::vec3(t.z)));
+        for (const auto& box : editor_model_assets_[source.asset].occlusion_boxes) {
+            const auto& h = box.half_extents;
+            const auto& p = box.center;
+            const auto center = linear * glm::vec3(p[0], p[1], p[2]) + glm::vec3(t.x.w, t.y.w, t.z.w);
+            const std::array edge{linear[0] * h[0], linear[1] * h[1], linear[2] * h[2]};
+            const auto extent = glm::abs(edge[0]) + glm::abs(edge[1]) + glm::abs(edge[2]);
+            const float distance2 = squared_box_distance(camera, center - extent, center + extent);
+            if (distance2 > sky_occluder_radius * sky_occluder_radius) continue;
+            const std::array face{glm::cross(edge[1], edge[2]), glm::cross(edge[2], edge[0]), glm::cross(edge[0], edge[1])};
+            const float volume = glm::dot(edge[0], face[0]);
+            if (!std::isfinite(volume) || std::abs(volume) < 1e-9F) continue;
+            const std::array area2{glm::dot(face[0], face[0]), glm::dot(face[1], face[1]), glm::dot(face[2], face[2])};
+            const auto thin = static_cast<unsigned>(std::max_element(area2.begin(), area2.end()) - area2.begin());
+            const auto u = (thin + 1) % 3, v = (thin + 2) % 3;
+            const float d2 = std::max(distance2, 0.25F);
+            const float score = area2[thin] / ((glm::dot(edge[u], edge[u]) + d2) * (glm::dot(edge[v], edge[v]) + d2));
+            if (!(score > 0.0F) || (count == scores.size() && score <= scores.back())) continue;
+            const auto slot = static_cast<std::size_t>(std::upper_bound(scores.begin(), scores.begin() + count,
+                score, std::greater<float>{}) - scores.begin());
+            const auto last = std::min(count, scores.size() - 1);
+            for (auto j = last; j > slot; --j) {
+                scores[j] = scores[j - 1];
+                selected_rows[j] = selected_rows[j - 1];
+                selected_faces[j] = selected_faces[j - 1];
+            }
+            // Cofactors invert the full affine basis, including reflections and shear.
+            // The face with maximum area has the smallest perpendicular separation.
+            const auto row = [&](unsigned axis) {
+                const auto n = face[axis] / volume;
+                return glm::vec4(n, -glm::dot(n, center));
+            };
+            scores[slot] = score;
+            selected_rows[slot] = {row(u), row(v), row(thin)};
+            selected_faces[slot] = {source.instance, thin, p[thin], {p[u], p[v]}, {h[u], h[v]}};
+            count = std::min(count + 1, scores.size());
+        }
+    };
+    if (!sky_occluder_tree_.empty()) visit(visit, 1);
+    const auto groups = group_sky_occluders(std::span(selected_faces).first(count));
+    for (std::size_t i = 0; i < count; ++i) output[i] = selected_rows[groups.order[i]];
+    lighting_uniforms_.sky_occluder_info = {static_cast<float>(count), static_cast<float>(groups.ends), 0, 0};
+    // Static lighting otherwise skips the UBO write after its first two frames.
+    for (auto& frame : frames_) frame.lighting_needs_static_reset = true;
+}
+
 ViewFrustum VulkanRenderer::camera_visibility_frustum(const glm::mat4& padded_vp, glm::vec3 eye) const {
     ViewFrustum frustum(padded_vp);
     if (!visibility_settings_.frustum || !visibility_settings_.occlusion) return frustum;
     for (const auto& source : model_occluders_) {
-        const auto& instance = editor_scene_instances_[source.instance];
-        const auto id = scene_metadata_[source.instance].id;
-        const auto transform = runtime_transforms_.contains(id) ? runtime_transforms_.current(id)
-            : TransformRows{instance.model_row_0, instance.model_row_1, instance.model_row_2};
+        const auto transform = occluder_transform(source);
         const auto world = [&](glm::vec3 p, float w) {
             const glm::vec4 h(p,w);
             return glm::vec3(glm::dot(transform.x,h), glm::dot(transform.y,h), glm::dot(transform.z,h));

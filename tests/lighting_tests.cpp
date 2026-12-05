@@ -19,6 +19,36 @@ void expect(bool ok, const char *message) {
 int main() {
     using namespace nane;
     {
+        const SkyOccluderFace left{7, 1, 2, {-0.5F, 0}, {0.5F, 1}};
+        auto right = left;
+        right.center.x = 0.5F;
+        const auto horizontal_coverage = [](const auto& faces) {
+            const auto groups = group_sky_occluders(faces);
+            float group = 0, total = 0;
+            for (std::size_t i = 0; i < faces.size(); ++i) {
+                const auto& f = faces[groups.order[i]];
+                const float low = std::max(-0.5F, f.center.x - f.half_extent.x);
+                const float high = std::min(0.5F, f.center.x + f.half_extent.x);
+                group += std::max(0.F, high - low);
+                if (groups.ends & (1U << i)) { total = std::max(total, group); group = 0; }
+            }
+            return total;
+        };
+        expect(horizontal_coverage(std::array{left, right}) == 1.F, "coplanar neighbors cover their shared seam");
+        expect(horizontal_coverage(std::array{left, left}) == 0.5F, "duplicate blockers do not add coverage");
+        auto beyond_gap = right;
+        beyond_gap.center.x += 0.25F;
+        expect(horizontal_coverage(std::array{left, beyond_gap}) == 0.75F, "gap between grouped faces admits sky");
+        auto stacked = left, tilted = right, other_node = right;
+        stacked.plane += 1.F;
+        tilted.axis = 2;
+        other_node.instance += 1;
+        const auto groups = group_sky_occluders(std::array{left, stacked, tilted, other_node, right, right});
+        expect(groups.order[0] == 0 && groups.order[1] == 4 && groups.ends == 0b111110U,
+               "direction, instance, layer and overlap with any earlier group member partition blockers");
+        expect(group_sky_occluders({}).ends == 0U, "empty selection has no group ends");
+    }
+    {
         constexpr std::uint64_t large_range = 4ULL * 1024 * 1024 * 1024 - 1;
         expect(gi_cache_capacity(gi_max_triangles, gi_max_triangles, large_range) == gi_max_triangles,
                "small scenes keep the initial GI allocation");

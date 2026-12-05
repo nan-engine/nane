@@ -35,6 +35,8 @@ layout(set=LIGHTING_SET,binding=LIGHTING_BINDING,std140) uniform Lighting {
     vec4 cloudGradient;
 #ifdef NANE_VOXEL_SAMPLING
     vec4 giFocus;
+    vec4 skyOccluderInfo;
+    vec4 skyOccluderRows[48];
 #endif
 } lighting;
 vec3 dynamicSkyBackground(vec3 direction) {

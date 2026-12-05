@@ -74,14 +74,14 @@ struct SubsurfaceProfileParameters {
     case SubsurfaceProfile::medium: return {{0.06F, 0.028F, 0.012F}};
     case SubsurfaceProfile::wide: return {{0.15F, 0.075F, 0.032F}};
     case SubsurfaceProfile::foliage: return {{0.035F, 0.060F, 0.014F}};
-    case SubsurfaceProfile::skin: return {{0.034F, 0.014F, 0.007F}};
+    case SubsurfaceProfile::skin: return {{0.0028F, 0.0011F, 0.00055F}};
     case SubsurfaceProfile::none: break;
     }
     return {{0.0F, 0.0F, 0.0F}};
 }
 
 // RGBA16F represents every integer through 2048 exactly. Packing a profile ID
-// in [1, 4] and an 8-bit strength (<= 1279) survives the MRT and point sampling
+// in [1, 5] and an 8-bit strength (<= 1535 combined) survives the MRT and point sampling
 // without converting discrete profile boundaries into filtered material IDs.
 [[nodiscard]] inline float pack_subsurface_control(
     const SubsurfaceProfile profile, const float strength) noexcept {

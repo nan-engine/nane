@@ -421,8 +421,25 @@ int main() {
         expect(skin_subsurface &&
                    skin_subsurface->materials[0].factors.subsurface_profile ==
                        nane::SubsurfaceProfile::skin &&
-                   skin_subsurface->materials[0].factors.subsurface_strength == 0.62F,
+                   skin_subsurface->materials[0].factors.subsurface_strength == 0.62F &&
+                   (skin_subsurface->materials[0].coverage & nane::material_skin_specular_bit) == 0U,
                "cooked skin subsurface profile loads cleanly");
+        subsurface.material["skin_specular_in_metallic_roughness"] = true;
+        expect(write_json(subsurface.material_absolute, subsurface.material) &&
+            has_error(nane::load_cooked_model_asset(asset_root, subsurface.metadata_relative),
+                      CookedModelLoadErrorCode::invalid_material), "Skin specular requires its packed map");
+        subsurface.material["textures"]["metallic_roughness"] = "skin.nanetexture.json";
+        expect(write_json(subsurface.metadata_absolute.parent_path() / "skin.nanetexture.json", Json::object()) &&
+               write_json(subsurface.material_absolute, subsurface.material), "Packed skin fixture written");
+        const auto mapped = nane::load_cooked_model_asset(asset_root, subsurface.metadata_relative);
+        expect(mapped && (mapped->materials[0].coverage & nane::material_skin_specular_bit) != 0U,
+               "Skin explicitly opts into the packed specular channel");
+        subsurface.material["pbr"]["subsurface_profile"] = "medium";
+        expect(write_json(subsurface.material_absolute, subsurface.material) &&
+            has_error(nane::load_cooked_model_asset(asset_root, subsurface.metadata_relative),
+                      CookedModelLoadErrorCode::invalid_material), "Other profiles reject the skin specular flag");
+        subsurface.material.erase("skin_specular_in_metallic_roughness");
+        subsurface.material["textures"].erase("metallic_roughness");
     }
     const std::array invalid_profiles{
         Json(""), Json("Medium"), Json("medium "), Json("wax"),

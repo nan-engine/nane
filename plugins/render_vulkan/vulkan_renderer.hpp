@@ -664,6 +664,9 @@ private:
         }
     };
 
+    // Values are shared with fragment specialization constant 9.
+    enum class OpaqueSurface : std::uint8_t { generic = 0, standard = 1, skin = 2 };
+
     struct EditorModelDraw {
         std::uint32_t coverage = 0U;
         VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
@@ -678,6 +681,7 @@ private:
         SceneNodeId node_id{};
         std::int32_t vertex_offset = 0;
         bool uses_skinned_pool = false;
+        OpaqueSurface opaque_surface = OpaqueSurface::generic;
         std::uint8_t lod = 0;
     };
     [[nodiscard]] VkPipeline model_geometry_pipeline(
@@ -697,6 +701,8 @@ private:
         // retire before those owners when swapchain pipelines are rebuilt.
         VkPipeline ordinary = VK_NULL_HANDLE;
         DeviceObject<VkPipeline> opaque{};
+        DeviceObject<VkPipeline> standard{};
+        DeviceObject<VkPipeline> skin{};
     };
     std::array<OpaquePipelineVariant, 128> opaque_pipeline_variants_{};
     std::size_t opaque_pipeline_variant_count_ = 0;
@@ -1177,6 +1183,20 @@ private:
     RuntimeTransforms runtime_transforms_{};
     struct ModelOccluder { std::uint32_t asset, instance; };
     std::vector<ModelOccluder> model_occluders_{};
+    struct SkyOccluderRegion { glm::vec3 low{}, high{}; };
+    struct SkyOccluderLeaf { std::uint32_t source = 0, key = 0; };
+    std::vector<SkyOccluderLeaf> sky_occluder_leaves_{};
+    std::vector<SkyOccluderRegion> sky_occluder_tree_{};
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> sky_occluders_by_node_{};
+    glm::vec3 sky_occluder_eye_{};
+    bool sky_occluders_dirty_ = true;
+    [[nodiscard]] TransformRows occluder_transform(const ModelOccluder& source) const noexcept;
+    [[nodiscard]] SkyOccluderRegion sky_occluder_region(const ModelOccluder& source) const noexcept;
+    void clear_sky_occluders() noexcept;
+    void build_sky_occluders();
+    void refit_sky_occluder(SceneNodeId id) noexcept;
+    void merge_sky_occluder_children(std::size_t parent) noexcept;
+    void update_sky_occluders(glm::vec3 camera) noexcept;
     std::vector<std::uint32_t> skinned_bounds_draws_{};
     std::vector<std::pair<std::uint32_t, std::uint32_t>> skinned_source_ranges_{};
     [[nodiscard]] Bounds posed_submesh_bounds(const EditorModelDraw& draw) noexcept;

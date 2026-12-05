@@ -1087,6 +1087,12 @@ int main() {
         expect(visits == 2, "5x3 produces two lower mips");
         base.width = 2;
         base.height = 1;
+        base.semantic = nane::CookedTextureSemantic::metallic_roughness;
+        base.pixels = {255,255,0,0, 255,0,0,255};
+        nane::visit_filtered_texture_mips(base, 0.5F, [&](auto, auto, auto, auto texels) {
+            expect(texels[0] == 255 && texels[1] == 128 && texels[2] == 0 && texels[3] == 128,
+                "Packed roughness and skin specular must retain independent means at lower mips");
+        });
         base.semantic = nane::CookedTextureSemantic::normal;
         // Two unit normals with opposite X and Z=0.6. Their unnormalized mean has length 0.6.
         base.pixels = {230,128,204,0, 25,128,204,255};

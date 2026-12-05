@@ -775,8 +775,13 @@ VkPipeline VulkanRenderer::model_geometry_pipeline(
     if ((draw.coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask)) == 0U &&
         (ordinary == model_shadow_pipeline_.get() || lod_fade_actual() == LodFadePattern::off)) {
         for (std::size_t i = 0; i < opaque_pipeline_variant_count_; ++i) {
-            if (opaque_pipeline_variants_[i].ordinary == ordinary)
-                return opaque_pipeline_variants_[i].opaque.get();
+            const auto& variant = opaque_pipeline_variants_[i];
+            if (variant.ordinary != ordinary) continue;
+            if (draw.opaque_surface == OpaqueSurface::standard && variant.standard.get())
+                return variant.standard.get();
+            if (draw.opaque_surface == OpaqueSurface::skin && variant.skin.get())
+                return variant.skin.get();
+            return variant.opaque.get();
         }
     }
     return ordinary;
@@ -941,6 +946,7 @@ void VulkanRenderer::shutdown() noexcept {
     destroy_editor_viewport();
     editor_scene_instances_.clear();
     model_occluders_.clear();
+    clear_sky_occluders();
     skinned_bounds_draws_.clear();
     skinned_source_ranges_.clear();
     editor_model_draws_.clear();
@@ -3307,6 +3313,10 @@ bool VulkanRenderer::update_editor_scene(
         (view.revision != 0U && view.revision == editor_scene_revision_)) {
         return true;
     }
+    const auto active_skin = [](const PbrMaterial& material) {
+        return material.model == MaterialModel::subsurface &&
+            material.subsurface_profile == SubsurfaceProfile::skin && material.subsurface_strength > 0.0F;
+    };
     if (view.inland_waters.size() > max_inland_waters) {
         error = "Scene exceeds the 64 visible local water bodies.";
         return false;
@@ -3350,6 +3360,7 @@ bool VulkanRenderer::update_editor_scene(
     }
     editor_scene_instances_.clear();
     model_occluders_.clear();
+    clear_sky_occluders();
     skinned_bounds_draws_.clear();
     skinned_source_ranges_.clear();
     editor_model_draws_.clear();
@@ -3497,6 +3508,13 @@ bool VulkanRenderer::update_editor_scene(
             const bool local_aa = detail_aa == ObjectAntiAliasing::coverage ||
                 (detail_aa == ObjectAntiAliasing::asset && asset.detail_aa);
             const auto draw_coverage = local_aa ? submesh.coverage | material_coverage_detail_aa_bit : submesh.coverage;
+            // Every instance in this draw receives this same material snapshot below.
+            auto opaque_surface = OpaqueSurface::generic;
+            if (submesh.material.model == MaterialModel::standard) {
+                opaque_surface = OpaqueSurface::standard;
+            } else if (active_skin(submesh.material)) {
+                opaque_surface = OpaqueSurface::skin;
+            }
             has_local_aa_draws_ |= local_aa;
             has_grass_waves_ |= (draw_coverage & material_grass_wind_bit) != 0;
             if (submesh.material.model == MaterialModel::gpu_grass)
@@ -3560,6 +3578,7 @@ bool VulkanRenderer::update_editor_scene(
                         .node_id = model.id,
                         .vertex_offset = slot_vertex_offset,
                         .uses_skinned_pool = uses_skinned,
+                        .opaque_surface = opaque_surface,
                     });
                 }
             } else {
@@ -3578,6 +3597,7 @@ bool VulkanRenderer::update_editor_scene(
                     .first_instance = first_instance,
                     .instance_count = static_cast<std::uint32_t>(instance_count),
                     .submesh_index = static_cast<std::uint32_t>(&submesh - asset.submeshes.data()),
+                    .opaque_surface = opaque_surface,
                 });
             }
         }
@@ -3646,13 +3666,16 @@ bool VulkanRenderer::update_editor_scene(
     editor_scene_revision_ = view.revision;
     prev_committed_runtime_revision_ = 0U;
     runtime_transforms_.begin_snapshot();
+    bool has_skin_receiver = false;
     for (std::size_t i = 0; i < scene_metadata_.size(); ++i) {
         const auto &instance = editor_scene_instances_[i];
+        has_skin_receiver = has_skin_receiver || active_skin(instance.material);
         static_cast<void>(runtime_transforms_.set(
             scene_metadata_[i].id,
             {instance.model_row_0, instance.model_row_1, instance.model_row_2}));
     }
     instance_lods_.assign(scene_metadata_.size(), 0);
+    if (has_skin_receiver && !model_occluders_.empty()) build_sky_occluders();
     instance_lod_fades_.assign(scene_metadata_.size(), {});
     reset_lod_fades_ = true;
     instance_visibility_.resize(scene_metadata_.size());
@@ -3761,9 +3784,11 @@ bool VulkanRenderer::apply_editor_material(
                     submesh.geometry_bounds.reset();
                     submesh.joint_bounds.clear();
                 }
-                if (tessellation.enabled() ||
-                    (coverage.value_or(submesh.coverage) & (material_coverage_transparent_mask | material_coverage_alpha_mask_bit)))
+                if (!asset.occlusion_boxes.empty() && (tessellation.enabled() ||
+                    (coverage.value_or(submesh.coverage) & (material_coverage_transparent_mask | material_coverage_alpha_mask_bit)))) {
                     asset.occlusion_boxes.clear();
+                    sky_occluders_dirty_ = true;
+                }
                 if (gi_provisioned_ && (submesh.material.base_color != material.base_color ||
                                         submesh.material.metallic != material.metallic)) gi_scene_revision_ = 0U;
                 submesh.material = material;
@@ -3832,6 +3857,7 @@ void VulkanRenderer::reset_editor_asset_cache() {
     skinned_pool_vertex_cursor_ = 0U;
     skinning_pool_parity_ = 0U;
     model_occluders_.clear();
+    clear_sky_occluders();
     skinned_bounds_draws_.clear();
     skinned_source_ranges_.clear();
     editor_model_draws_.clear();
@@ -7099,6 +7125,12 @@ void VulkanRenderer::update_frame_uniform(
     }
     gpu_grass_wind_seconds_ = wind;
     const double previous_water_time = weather_.water_clock();
+#if NANE_EDITOR_ENABLED
+    if (authored_scene_enabled_ && !sky_occluder_tree_.empty()) {
+        const auto eye = -(glm::transpose(glm::mat3(view_matrix)) * glm::vec3(view_matrix[3]));
+        update_sky_occluders(eye);
+    }
+#endif
     prepare_lighting(frame, view_matrix, extent);
     glm::mat4 projection = unjittered_projection;
     if ((anti_aliasing_.method == AntiAliasingMethod::fsr3 &&
@@ -7826,10 +7858,29 @@ void VulkanRenderer::create_pipeline() {
                             opaque_multisampling.alphaToCoverageEnable = VK_FALSE;
                             info.pMultisampleState = &opaque_multisampling;
                         }
+                        // Retain the source fragment's GI (0) and MSAA coverage (8)
+                        // values when adding the opaque surface specialization (9).
+                        std::array<VkSpecializationMapEntry, 3> entries{};
+                        std::array<std::uint32_t, 3> values{};
+                        VkSpecializationInfo specialization{};
                         if (omit_fragment) {
                             info.stageCount = source.stageCount - 1U;
                         } else {
-                            opaque_stages[source.stageCount - 1U].module = replacement_fragment;
+                            std::uint32_t entry_count = 0;
+                            if (const auto* previous = last_stage.pSpecializationInfo) {
+                                if (previous->mapEntryCount > 2U ||
+                                    previous->dataSize > 2U * sizeof(std::uint32_t))
+                                    return VK_ERROR_INITIALIZATION_FAILED;
+                                entry_count = previous->mapEntryCount;
+                                std::copy_n(previous->pMapEntries, entry_count, entries.begin());
+                                std::memcpy(values.data(), previous->pData, previous->dataSize);
+                            }
+                            entries[entry_count] = {9U, 2U * sizeof(std::uint32_t), sizeof(std::uint32_t)};
+                            values.back() = static_cast<std::uint32_t>(OpaqueSurface::generic);
+                            specialization = {entry_count + 1U, entries.data(), sizeof(values), values.data()};
+                            auto& fragment = opaque_stages[source.stageCount - 1U];
+                            fragment.module = replacement_fragment;
+                            fragment.pSpecializationInfo = &specialization;
                         }
                         info.pStages = opaque_stages.data();
                         auto &variant = opaque_pipeline_variants_[opaque_pipeline_variant_count_++];
@@ -7842,6 +7893,18 @@ void VulkanRenderer::create_pipeline() {
                             VK_OBJECT_TYPE_PIPELINE, handle_value(variant.opaque.get()),
                             omit_fragment ? "prewarmed opaque depth-only model pipeline"
                                           : "prewarmed Early-Z opaque model pipeline");
+                        if (omit_fragment) continue;
+                        for (const auto surface : {OpaqueSurface::standard, OpaqueSurface::skin}) {
+                            const bool skin = surface == OpaqueSurface::skin;
+                            auto& pipeline = skin ? variant.skin : variant.standard;
+                            values.back() = static_cast<std::uint32_t>(surface);
+                            const auto specialized_result = vkCreateGraphicsPipelines(
+                                device, cache, 1U, &info, allocator, pipeline.put(device, vkDestroyPipeline));
+                            if (specialized_result != VK_SUCCESS) return specialized_result;
+                            context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(pipeline.get()),
+                                skin ? "prewarmed Early-Z opaque skin pipeline"
+                                     : "prewarmed Early-Z standard PBR pipeline");
+                        }
                     }
                 }
             }

@@ -263,14 +263,12 @@ struct PunctualSubsurfacePrecomputed
 {
     bool enabled;
     bool thinFoliage;
-    bool isSkin;
     vec3 baseColor;
     vec3 sssTint;
     vec3 sssDiffuseWeight;
     float strength;
     float wrap;
     float invWrapNorm;
-    float ambientOcclusion;
 };
 
 PunctualSubsurfacePrecomputed makePunctualSubsurface(
@@ -285,14 +283,12 @@ PunctualSubsurfacePrecomputed makePunctualSubsurface(
     const float strength = clamp(subsurfaceStrength, 0.0, 1.0);
     sss.enabled =
         materialModel == 2u && subsurfaceProfile != 0u &&
-        subsurfaceProfile <= 5u && strength > 0.0;
+        subsurfaceProfile < 5u && strength > 0.0;
     sss.thinFoliage = sss.enabled && subsurfaceProfile == 4u;
-    sss.isSkin = sss.enabled && subsurfaceProfile == 5u;
     sss.baseColor = baseColor;
     sss.strength = strength;
     sss.wrap = 0.0;
     sss.invWrapNorm = 1.0;
-    sss.ambientOcclusion = clamp(materialParameters.z, 0.0, 1.0);
     sss.sssTint = vec3(0.0);
     sss.sssDiffuseWeight = vec3(0.0);
     if (sss.enabled)
@@ -303,40 +299,43 @@ PunctualSubsurfacePrecomputed makePunctualSubsurface(
         sss.sssDiffuseWeight =
             (vec3(1.0) - fresnelView) * (1.0 - metallic) * pbrInversePi;
         sss.sssTint = evaluateSubsurfaceTint(baseColor, subsurfaceProfile);
-        const float baseWrap =
-            (subsurfaceProfile == 5u ? 0.24 * mix(0.38, 1.0, clamp(materialParameters.z, 0.0, 1.0))
-                : (sss.thinFoliage ? 0.45 : (0.18 + 0.10 * float(subsurfaceProfile))));
+        const float baseWrap = sss.thinFoliage ? 0.45 : (0.18 + 0.10 * float(subsurfaceProfile));
         sss.wrap = baseWrap * strength;
         sss.invWrapNorm = 1.0 / ((1.0 + sss.wrap) * (1.0 + sss.wrap));
     }
     return sss;
 }
 
-PbrLightingComponents evaluatePunctualLightSubsurfaceComponents(
-    uint index,
-    vec3 baseColor,
-    vec3 materialParameters,
-    vec3 normal,
-    vec3 viewDirection,
-    vec3 worldPosition,
-    float dielectricF0,
-    uint materialModel,
-    uint subsurfaceProfile,
-    float subsurfaceStrength)
+bool skinLightIncident(uint index, vec3 worldPosition, vec3 normal,
+                      out vec3 lightDirection, out vec3 radiance)
 {
-    return evaluatePbrDirectSubsurfaceComponents(
-        baseColor,
-        materialParameters,
-        normal,
-        viewDirection,
-        normalize(localLights[index].positionRange.xyz - worldPosition),
-        vec3(0.0),
-        0.0,
-        0.0,
-        dielectricF0,
-        materialModel,
-        subsurfaceProfile,
-        subsurfaceStrength);
+    const GpuPunctualLight light = localLights[index];
+    if (light.colorIntensity.w <= 0.0) return false;
+    const vec3 toLight = light.positionRange.xyz - worldPosition;
+    const float distanceSquared = dot(toLight, toLight);
+    const float attenuation = punctualDistanceAttenuation(
+        distanceSquared, light.positionRange.w);
+    if (attenuation <= 0.0) return false;
+
+    lightDirection = distanceSquared > 1.0e-12
+        ? toLight * inversesqrt(distanceSquared)
+        : normal;
+
+    float angular = 1.0;
+    if (light.directionType.w > 0.5)
+    {
+        const float cosine = dot(light.directionType.xyz, -lightDirection);
+        const float cone = clamp(
+            cosine * light.spotScaleOffset.x + light.spotScaleOffset.y,
+            0.0,
+            1.0);
+        if (cone <= 0.0) return false;
+        angular = cone * cone;
+    }
+
+    radiance =
+        light.colorIntensity.rgb * (light.colorIntensity.w * attenuation * angular);
+    return true;
 }
 
 PbrLightingComponents evaluatePunctualLightUnified(
@@ -404,19 +403,7 @@ PbrLightingComponents evaluatePunctualLightUnified(
             const vec3 incident = radiance * clampedNdotL;
             direct.diffuse = (vec3(1.0) - fresnel) * surface.diffuseBrdf * incident;
             direct.specular = (distribution * visibility) * fresnel * incident;
-            if (sss.isSkin)
-            {
-                const float retroGrazingDamp = mix(0.06, 1.0, smoothstep(0.12, 0.55, viewDotHalf));
-                const float horizonDamp =
-                    mix(0.18, 1.0, smoothstep(0.06, 0.36, surface.normalDotView)) *
-                    smoothstep(0.0, 0.22, clampedNdotL);
-                const float specAo = clamp(sss.ambientOcclusion * sss.ambientOcclusion * 1.15, 0.12, 1.0);
-                direct.specular *= retroGrazingDamp * horizonDamp * specAo;
-            }
-            else
-            {
-                direct.specular *= smoothstep(0.02, 0.18, viewDotHalf);
-            }
+            direct.specular *= smoothstep(0.02, 0.18, viewDotHalf);
         }
     }
 
@@ -449,6 +436,34 @@ PbrLightingComponents evaluatePunctualLightUnified(
         direct.diffuse = max(direct.diffuse, vec3(0.0));
     }
     return direct;
+}
+
+bool punctualClusterRange(vec3 worldPosition, out uint first, out uint listCount)
+{
+    if (lighting.localLightCounts.y == 2u)
+    {
+        const uvec2 dimensions = lighting.clusterDimensions.xy;
+        const vec2 uv = gl_FragCoord.xy * lighting.clusterViewport.zw;
+        const uvec2 tile = min(uvec2(uv * vec2(dimensions)), dimensions - 1u);
+        const float depth = -(lighting.cameraView * vec4(worldPosition, 1.0)).z;
+        const uint slice = punctualDepthSlice(depth);
+        const uint cluster = tile.x + dimensions.x * (tile.y + dimensions.y * slice);
+        const uint header = cluster * 2u;
+        const uint count = clusterData[header];
+        if (clusterData[header + 1u] == 0u)
+        {
+            const uint clusterCount = dimensions.x * dimensions.y
+                * lighting.clusterDimensions.z;
+            first = clusterCount * 2u
+                + cluster * lighting.clusterDimensions.w;
+            listCount = min(count, lighting.clusterDimensions.w);
+            return true;
+        }
+    }
+    // An overflowing cluster falls back to all lights for the current frame.
+    first = 0u;
+    listCount = 0u;
+    return false;
 }
 
 PbrLightingComponents evaluatePunctualLightingSubsurfaceComponents(
@@ -512,17 +527,33 @@ PbrLightingComponents evaluatePunctualLightingSubsurfaceComponents(
     return result;
 }
 
-PbrLightingComponents evaluatePunctualLightingComponents(
-    vec3 baseColor,
-    vec3 materialParameters,
-    vec3 normal,
-    vec3 viewDirection,
-    vec3 worldPosition,
-    float dielectricF0)
+void accumulateSkinLight(uint index, SkinSurface skin, vec3 normal, vec3 meshNormal,
+                         vec3 viewDirection, vec3 worldPosition, inout PbrLightingComponents result)
 {
-    return evaluatePunctualLightingSubsurfaceComponents(
-        baseColor, materialParameters, normal, viewDirection, worldPosition,
-        dielectricF0, 0u, 0u, 0.0);
+    vec3 lightDirection, radiance;
+    if (!skinLightIncident(index, worldPosition, normal, lightDirection, radiance)) return;
+    const PbrLightingComponents light = evaluateSkinDirect(skin, normal, meshNormal, viewDirection,
+                                                         lightDirection, radiance);
+    result.diffuse += light.diffuse;
+    result.specular += light.specular;
+}
+
+PbrLightingComponents evaluatePunctualSkin(SkinSurface skin, vec3 normal, vec3 meshNormal,
+                                          vec3 viewDirection, vec3 worldPosition)
+{
+    PbrLightingComponents result = PbrLightingComponents(vec3(0.0), vec3(0.0));
+    const uint lightCount = min(lighting.localLightCounts.x, 4096u);
+    if (lightCount == 0u) return result;
+    uint first, listCount;
+    if (punctualClusterRange(worldPosition, first, listCount)) {
+        for (uint entry = 0u; entry < listCount; ++entry)
+            accumulateSkinLight(clusterData[first + entry], skin, normal, meshNormal, viewDirection, worldPosition, result);
+    } else {
+        // The Forward loop reads the same light index for the whole wave.
+        for (uint index = 0u; index < lightCount; ++index)
+            accumulateSkinLight(index, skin, normal, meshNormal, viewDirection, worldPosition, result);
+    }
+    return result;
 }
 
 #endif

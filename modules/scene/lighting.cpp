@@ -8,6 +8,42 @@
 #include <tuple>
 
 namespace nane {
+SkyOccluderGroups group_sky_occluders(std::span<const SkyOccluderFace> faces) noexcept {
+    SkyOccluderGroups groups;
+    assert(faces.size() <= max_sky_occluders);
+    if (faces.size() > max_sky_occluders) return groups;
+    std::uint32_t used = 0;
+    std::size_t written = 0;
+    for (std::size_t first = 0; first < faces.size(); ++first) {
+        if (used & (1U << first)) continue;
+        const auto start = written;
+        const auto& plane = faces[first];
+        groups.order[written++] = static_cast<std::uint8_t>(first);
+        used |= 1U << first;
+        for (auto i = first + 1; i < faces.size(); ++i) {
+            const auto& face = faces[i];
+            if ((used & (1U << i)) || face.instance != plane.instance || face.axis != plane.axis ||
+                face.plane != plane.plane) continue;
+            bool disjoint = true;
+            for (auto k = start; k < written; ++k) {
+                const auto& other = faces[groups.order[k]];
+                // Compare the original float coordinates in double; touching edges have zero overlap.
+                if (std::abs(double(face.center.x) - other.center.x) < double(face.half_extent.x) + other.half_extent.x &&
+                    std::abs(double(face.center.y) - other.center.y) < double(face.half_extent.y) + other.half_extent.y) {
+                    disjoint = false;
+                    break;
+                }
+            }
+            if (disjoint) {
+                groups.order[written++] = static_cast<std::uint8_t>(i);
+                used |= 1U << i;
+            }
+        }
+        groups.ends |= 1U << (written - 1);
+    }
+    return groups;
+}
+
 double wrap_day_hour(double hour) noexcept {
     if (!std::isfinite(hour))
         return 12.0;

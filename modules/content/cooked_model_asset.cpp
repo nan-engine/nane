@@ -1053,6 +1053,15 @@ parse_material(
         }
         if (packed_ao->get<bool>()) coverage |= 4U;
     }
+    if (const auto spec = metadata.find("skin_specular_in_metallic_roughness"); spec != metadata.end()) {
+        if (!spec->is_boolean() || (spec->get<bool>() && (!metallic_roughness_texture ||
+            factors.model != MaterialModel::subsurface || factors.subsurface_profile != SubsurfaceProfile::skin))) {
+            return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
+                .message = "Packed skin specular requires a skin subsurface material and a metallic/roughness texture.",
+                .path = material_diag_path};
+        }
+        if (spec->get<bool>()) coverage |= material_skin_specular_bit;
+    }
     if ((coverage & 1U) != 0U) {
         coverage |= static_cast<std::uint32_t>(std::lround(alpha_cutoff * 65535.0F)) << 16U;
         if (tessellation.enabled()) {

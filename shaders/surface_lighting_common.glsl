@@ -3,6 +3,7 @@
 
 #include "pbr_lighting.glsl"
 #include "voxel_sampling.glsl"
+#include "sky_specular_visibility.glsl"
 #include "punctual_lighting.glsl"
 #include "cloud_density.glsl"
 #include "rain_common.glsl"
@@ -97,6 +98,7 @@ float sunSubsurfaceTransmittanceAt(
     {
         return directVis;
     }
+    if (subsurfaceProfile == 5u) return directVis;
     const vec3 sunFacingNormal =
         dot(geomNormal, lightDirection) >= 0.0 ? geomNormal : -geomNormal;
     if (subsurfaceProfile == 4u)
@@ -149,7 +151,52 @@ vec3 sampleEnvironment(
         lod).rgb;
 }
 
-PbrLightingComponents evaluateLitSurfaceComponents(
+// The dynamic sky is a linear blend toward its mean radiance at roughness^2.
+// Both skin lobes see the same reflection direction and the same sky.
+vec3 skinEnvironmentSpecular(vec3 reflectionDirection, vec2 roughness, vec3 e0, vec3 e1)
+{
+    if (lighting.options.x > 0.5 || lighting.cloudWindShadow.w > 0.5) {
+        const vec3 sky = dynamicSkyBackground(reflectionDirection);
+        const vec3 averageSky = 0.5 * (lighting.skyZenith.rgb + lighting.skyHorizon.rgb);
+        const vec2 weights = roughness * roughness;
+        const vec3 skyWeight = (1.0 - weights.x) * e0 + (1.0 - weights.y) * e1;
+        const vec3 averageWeight = weights.x * e0 + weights.y * e1;
+        return (sky * skyWeight + averageSky * averageWeight) * lighting.skyZenith.w;
+    }
+    const vec2 uv = directionToEquirectangularUv(reflectionDirection, frame.sunColorSkyYaw.w);
+    const float maxLod = float(max(textureQueryLevels(skyTexture) - 1, 0));
+    const vec2 lod = clamp(roughness, pbrMinimumRoughness, 1.0) * maxLod;
+    return textureLod(skyTexture, uv, lod.x).rgb * e0 + textureLod(skyTexture, uv, lod.y).rgb * e1;
+}
+
+vec3 surfaceDiffuseAmbient(vec3 worldPosition, vec3 normal, out float skyVisibility)
+{
+    skyVisibility = 1.0;
+    if (voxelGiCompiled && lighting.options.y > 0.5) {
+        const vec4 indirect = voxelDiffuse(worldPosition, normal);
+        skyVisibility = indirect.a;
+        return indirect.rgb;
+    }
+    if (lighting.options.x > 0.5) return dynamicSkyHemisphereAmbient(normal);
+    return frame.skyAmbient.rgb * frame.skyAmbient.a;
+}
+
+// The universal path also serves masked materials and dithered LOD transitions.
+#ifdef NANE_OPAQUE_EARLY_Z
+layout(constant_id = 9) const uint opaqueSkinClass = 0u;
+#else
+const uint opaqueSkinClass = 0u;
+#endif
+const uint regularOpaqueClass = 1u;
+const uint skinOpaqueClass = 2u;
+
+bool usesSkinLighting(uint model, uint profile, float strength)
+{
+    return opaqueSkinClass == skinOpaqueClass ||
+        (opaqueSkinClass != regularOpaqueClass && model == 2u && profile == 5u && strength > 0.0);
+}
+
+PbrLightingComponents evaluateLitSurfaceWithCurvature(
     vec3 clampedBaseColor,
     vec3 materialParameters,
     vec3 normal,
@@ -158,7 +205,8 @@ PbrLightingComponents evaluateLitSurfaceComponents(
     float dielectricF0,
     uint materialModel,
     uint subsurfaceProfile,
-    float subsurfaceStrength)
+    float subsurfaceStrength,
+    float curvature)
 {
     const vec3 viewDirection =
         normalize(frame.cameraPosition.xyz - worldPosition);
@@ -176,42 +224,51 @@ PbrLightingComponents evaluateLitSurfaceComponents(
     }
     const vec3 lightDirection =
         normalize(frame.sunDirectionIntensity.xyz);
-    float rawVisibility = 0.0;
-    float transmissionVisibility = 0.0;
-    if (frame.sunDirectionIntensity.w > 0.0)
-    {
-        rawVisibility = sunVisibilityAt(worldPosition, geomNormal, lightDirection);
-        transmissionVisibility = sunSubsurfaceTransmittanceAt(
-            worldPosition, geomNormal, normal, lightDirection, rawVisibility,
-            materialModel, subsurfaceProfile, subsurfaceStrength);
-    }
-    vec3 diffuseAmbient = frame.skyAmbient.rgb * frame.skyAmbient.a;
-    vec3 backDiffuseAmbient = diffuseAmbient;
-    float skyVisibility = 1.0;
-    if (lighting.options.x > 0.5) {
-        diffuseAmbient = dynamicSkyHemisphereAmbient(normal);
-        backDiffuseAmbient = (materialModel == 2u && subsurfaceProfile != 0u && subsurfaceStrength > 0.0)
-            ? dynamicSkyHemisphereAmbient(-normal)
-            : diffuseAmbient;
-    }
-    if (voxelGiCompiled && lighting.options.y > 0.5) {
-        vec4 indirect = voxelDiffuse(worldPosition, normal);
-        diffuseAmbient = indirect.rgb;
-        skyVisibility = indirect.a;
-        if (materialModel == 2u && subsurfaceProfile == 4u && subsurfaceStrength > 0.0) {
-            backDiffuseAmbient = voxelBackTranslucency(worldPosition, -normal);
-        } else {
-            backDiffuseAmbient = diffuseAmbient;
-        }
-    }
+    const float rawVisibility = frame.sunDirectionIntensity.w > 0.0
+        ? sunVisibilityAt(worldPosition, geomNormal, lightDirection) : 0.0;
     const vec3 directRadiance =
         frame.sunColorSkyYaw.rgb
         * frame.sunDirectionIntensity.w * cloudSunVisibility(worldPosition, lightDirection);
-    const float roughness =
-        clamp(
-            materialParameters.y,
-            pbrMinimumRoughness,
-            1.0);
+    if (usesSkinLighting(materialModel, subsurfaceProfile, subsurfaceStrength)) {
+        const float nDotV = max(dot(normal, viewDirection), 0.0);
+        const SkinSurface skin = makeSkinSurface(
+            clampedBaseColor, materialParameters, dielectricF0, subsurfaceStrength, curvature, nDotV);
+        const vec3 irradianceNormal = normalize(mix(normal, geomNormal, skin.diffuseNormalWeight.g));
+        float skyVisibility;
+        const vec3 diffuseAmbient = surfaceDiffuseAmbient(worldPosition, irradianceNormal, skyVisibility);
+        PbrLightingComponents lit = evaluateSkinDirect(
+            skin, normal, geomNormal, viewDirection, lightDirection, directRadiance * rawVisibility);
+        const vec3 e0 = skinEnvironmentReflectance(skin.f0, nDotV, skin.roughness.x);
+        const vec3 e1 = skinEnvironmentReflectance(skin.f0, nDotV, skin.roughness.y);
+        const vec3 reflection = reflect(-viewDirection, normal);
+        const float horizon = clamp(1.0 + dot(reflection, geomNormal), 0.0, 1.0);
+        const float ao = clamp(materialParameters.z, 0.0, 1.0);
+        const float specularVisibility = skySpecularVisibility(worldPosition, reflection,
+            0.5 * (skin.roughness.x + skin.roughness.y));
+        lit.specular += skinEnvironmentSpecular(reflection, skin.roughness, e0, e1)
+            * (0.5 * horizon * horizon * ao * frame.skyAmbient.a * specularVisibility);
+        lit.diffuse += (1.0 - 0.5 * (e0 + e1)) * skin.albedo * diffuseAmbient * ao;
+        const PbrLightingComponents local = evaluatePunctualSkin(
+            skin, normal, geomNormal, viewDirection, worldPosition);
+        lit.diffuse += local.diffuse;
+        lit.specular += local.specular + splash * (diffuseAmbient * .36 + directRadiance * .055);
+        return lit;
+    }
+
+    const float transmissionVisibility = frame.sunDirectionIntensity.w > 0.0
+        ? sunSubsurfaceTransmittanceAt(worldPosition, geomNormal, normal, lightDirection, rawVisibility,
+                                      materialModel, subsurfaceProfile, subsurfaceStrength) : 0.0;
+    float skyVisibility;
+    const vec3 diffuseAmbient = surfaceDiffuseAmbient(worldPosition, normal, skyVisibility);
+    vec3 backDiffuseAmbient = diffuseAmbient;
+    if (materialModel == 2u && subsurfaceProfile == 4u && subsurfaceStrength > 0.0) {
+        if (voxelGiCompiled && lighting.options.y > 0.5) {
+            backDiffuseAmbient = voxelBackTranslucency(worldPosition, -normal);
+        } else if (lighting.options.x > 0.5) {
+            backDiffuseAmbient = dynamicSkyHemisphereAmbient(-normal);
+        }
+    }
+    const float roughness = clamp(materialParameters.y, pbrMinimumRoughness, 1.0);
     const vec3 environmentRadiance =
         sampleEnvironment(normal, viewDirection, roughness)
         * (frame.skyAmbient.a * skyVisibility);
@@ -245,6 +302,32 @@ PbrLightingComponents evaluateLitSurfaceComponents(
     lightingComponents.specular += punctual.specular;
     lightingComponents.specular += splash * (diffuseAmbient*.36 + directRadiance*.055);
     return lightingComponents;
+}
+
+float skinMeshCurvature(vec3 geomNormal, vec3 positionDx, vec3 positionDy)
+{
+    const vec3 normalDx = dFdx(geomNormal), normalDy = dFdy(geomNormal);
+    return sqrt((dot(normalDx, normalDx) + dot(normalDy, normalDy))
+        / max(dot(positionDx, positionDx) + dot(positionDy, positionDy), 1.0e-12));
+}
+
+PbrLightingComponents evaluateLitSurfaceComponents(
+    vec3 clampedBaseColor,
+    vec3 materialParameters,
+    vec3 normal,
+    vec3 geomNormal,
+    vec3 worldPosition,
+    float dielectricF0,
+    uint materialModel,
+    uint subsurfaceProfile,
+    float subsurfaceStrength)
+{
+    float curvature = 0.0;
+    if (materialModel == 2u && subsurfaceProfile == 5u) {
+        curvature = skinMeshCurvature(geomNormal, dFdx(worldPosition), dFdy(worldPosition));
+    }
+    return evaluateLitSurfaceWithCurvature(clampedBaseColor, materialParameters, normal, geomNormal,
+        worldPosition, dielectricF0, materialModel, subsurfaceProfile, subsurfaceStrength, curvature);
 }
 
 #include "hair_lighting.glsl"

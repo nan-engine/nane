@@ -47,6 +47,18 @@ struct alignas(16) GiTriangle {
     while (capacity < required) capacity = capacity > limit / 2 ? limit : capacity * 2;
     return static_cast<std::uint32_t>(capacity);
 }
+inline constexpr std::size_t max_sky_occluders = 16;
+struct SkyOccluderFace {
+    std::uint32_t instance{}, axis{};
+    float plane{};
+    glm::vec2 center{}, half_extent{};
+};
+struct SkyOccluderGroups {
+    std::array<std::uint8_t, max_sky_occluders> order{};
+    std::uint32_t ends = 0;
+};
+[[nodiscard]] SkyOccluderGroups group_sky_occluders(std::span<const SkyOccluderFace> faces) noexcept;
+
 struct alignas(16) LightingUniforms {
     std::array<glm::mat4, 4> shadow_matrices{};
     glm::mat4 camera_view{1.0F};
@@ -81,9 +93,13 @@ struct alignas(16) LightingUniforms {
     glm::vec4 cloud_cache{}; // world X/Z center, tile width, reference height for shadows
     glm::vec4 cloud_gradient{}; // normal / width, front offset / width in wind space, strength
     glm::vec4 gi_focus{}; // Continuous world-space center of the receiver falloff.
+    glm::vec4 sky_occluder_info{}; // x: selected boxes; y: 16-bit mask of group ends.
+    std::array<TransformRows, max_sky_occluders> sky_occluder_rows{}; // World to [-1,1]; Z is thinnest.
 };
 static_assert(offsetof(LightingUniforms, gi_focus) == 1072);
-static_assert(sizeof(LightingUniforms) == 1088);
+static_assert(offsetof(LightingUniforms, sky_occluder_info) == 1088);
+static_assert(offsetof(LightingUniforms, sky_occluder_rows) == 1104);
+static_assert(sizeof(LightingUniforms) == 1872);
 static_assert(sizeof(GiTriangle) == 48);
 struct LightingStatistics {
     std::uint64_t shadow_passes = 0, shadow_tiles = 0;

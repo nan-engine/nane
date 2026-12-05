@@ -6,6 +6,7 @@ const uint kMaterialAlphaBlendBit = 8u;
 const uint kMaterialGlassBit = 16u;
 const uint kMaterialDetailAaBit = 32u;
 const uint kMaterialLocalResolveBit = 64u;
+const uint kMaterialSkinSpecularBit = 8192u;
 const uint kMaterialTransparentMask = kMaterialAlphaBlendBit | kMaterialGlassBit;
 
 bool materialIsTransparent(uint coverage)
