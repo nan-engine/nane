@@ -30,6 +30,8 @@ struct FrameContext {
     bool local_lights_night = false;
     bool local_light_culling_was_updated = false;
     bool exposure_was_updated = false;
+    GpuBuffer baked_probe_buffer{};
+    std::uint64_t baked_probe_samples_revision = 0, baked_probe_pose_revision = 0;
     bool lighting_needs_static_reset = false;
     bool voxel_geometry_was_updated = false, voxel_light_was_updated = false;
     GpuBuffer workload_buffer{};

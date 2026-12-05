@@ -1014,6 +1014,7 @@ void Application::main_loop(FramePlugins& plugins) {
             FrameTimings timings{};
             const glm::mat4 view = camera_.view_matrix();
             renderer_.set_weather(scene_.weather);
+            renderer_.update_baked_probe_volume(scene_);
             renderer_.update_rain_shelters(scene_, camera_.position());
             const bool rendered = renderer_.draw_frame(timings, view);
             plugins.after_render({.editor_preview = false, .submitted = rendered});

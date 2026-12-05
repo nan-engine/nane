@@ -2505,10 +2505,26 @@ int main() {
         source_scene.lighting = nane::LightingSettings{
             .cycle = false, .cascade_cache = true, .hour = 17.2,
             .shadow_depth = nane::ShadowDepthFormat::d16, .sky_intensity = 3.0F};
+        nane::BakedProbeVolume probes;
+        probes.enabled = false;
+        probes.anchor = *source_scene.uuid(camera_parent);
+        probes.maximum = {2, 3, 4};
+        probes.dimensions = {2, 2, 2};
+        probes.samples.resize(8);
+        probes.samples[7][3] = -0.125F;
+        source_scene.baked_probe_volume = probes;
         const auto startup_file = temporary_root / "startup.scene.json";
         expect(nane::save_scene_file(source_scene, startup_file, error) &&
                    nane::load_scene_file(startup_file, loaded_scene, error),
                "authored startup settings round trip");
+        expect(loaded_scene.baked_probe_volume && !loaded_scene.baked_probe_volume->enabled &&
+               loaded_scene.baked_probe_volume->anchor == probes.anchor &&
+               loaded_scene.baked_probe_volume->samples == probes.samples, "baked directional probes round trip");
+        probes.dimensions[0] = UINT32_MAX;
+        expect(!probes.valid(), "oversize probe dimensions rejected before multiplication");
+        probes.dimensions[0] = 2;
+        probes.samples.pop_back();
+        expect(!probes.valid(), "incomplete probe grid rejected");
         expect(loaded_scene.lighting && !loaded_scene.lighting->cycle &&
                    close_to(loaded_scene.lighting->sky_intensity, 3.0, .0001) &&
                    loaded_scene.lighting->cascade_cache &&

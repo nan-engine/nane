@@ -318,6 +318,7 @@ public:
     const WeatherSystem& weather() const noexcept { return weather_; }
     bool rain_active() const noexcept { return fog_supported_ && mode_ != RunMode::instancing && weather_.rainfall() > 0; }
     bool rain_sheltered() const noexcept { return rain_sheltered_; }
+    void update_baked_probe_volume(const SceneDocument& scene);
     void update_rain_shelters(const SceneDocument& scene, glm::vec3 camera);
     void set_weather(const WeatherSettings& weather) noexcept { weather_.set(weather); }
     [[nodiscard]] const CloudSettings& current_clouds() const noexcept { return weather_.clouds(); }
@@ -934,6 +935,16 @@ private:
     bool hiz_supported_ = false;
     bool hiz_msaa_min_resolve_ = false;
     LightingStatistics lighting_statistics_{};
+    struct BakedProbeHeader {
+        glm::mat4 world_to_local{1}, normal_to_local{1};
+        glm::vec4 minimum{}, inverse_extent{};
+        glm::uvec4 dimensions{};
+    } baked_probe_header_{};
+    static_assert(sizeof(BakedProbeHeader) == 176);
+    std::array<BakedProbeVolume::Sample, BakedProbeVolume::capacity> baked_probe_samples_{};
+    std::uint32_t baked_probe_count_ = 0;
+    std::uint64_t baked_probe_scene_ = 0, baked_probe_content_ = 0;
+    std::uint64_t baked_probe_samples_revision_ = 1, baked_probe_pose_revision_ = 1;
     LightingUniforms lighting_uniforms_{};
     DeviceObject<VkDescriptorSetLayout> lighting_layout_{};
     DeviceObject<VkDescriptorPool> lighting_pool_{};

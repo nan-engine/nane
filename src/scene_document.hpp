@@ -17,6 +17,8 @@
 #include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -35,6 +37,32 @@ inline constexpr std::size_t max_scene_node_name_bytes = 255U;
 inline constexpr std::size_t max_scene_asset_path_bytes = 4'096U;
 inline constexpr std::uint32_t invalid_scene_node_index =
     UINT32_MAX;
+
+// First-order diffuse irradiance: one (constant, x, y, z) vector per RGB channel.
+struct BakedProbeVolume {
+    static constexpr unsigned capacity = 256;
+    SceneUuid anchor{};
+    bool enabled = true;
+    std::array<float, 3> minimum{}, maximum{};
+    std::array<unsigned, 3> dimensions{};
+    using Sample = std::array<float, 12>;
+    std::vector<Sample> samples{};
+
+    [[nodiscard]] bool valid() const noexcept {
+        unsigned count = 1;
+        for (unsigned i = 0; i < 3; ++i) {
+            const float extent = maximum[i] - minimum[i];
+            if (!std::isfinite(extent) || extent < 0.001F || dimensions[i] < 2 ||
+                dimensions[i] > capacity / count) return false;
+            count *= dimensions[i];
+        }
+        if (samples.size() != count) return false;
+        for (const auto& probe : samples)
+            for (float coefficient : probe)
+                if (!std::isfinite(coefficient) || std::abs(coefficient) > 65504.F) return false;
+        return true;
+    }
+};
 
 struct SceneNodeId {
     std::uint32_t index = invalid_scene_node_index;
@@ -250,6 +278,7 @@ public:
     SceneNodeId startup_camera{};
     bool diagnostic_hud = true;
     std::optional<LightingSettings> lighting{};
+    std::optional<BakedProbeVolume> baked_probe_volume{};
     std::optional<ToneMapper> tone_mapper{};
     std::optional<LodFadePattern> lod_fade{};
     std::optional<ExposureSettings> exposure{};

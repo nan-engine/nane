@@ -141,6 +141,40 @@ template <typename T>
     return true;
 }
 
+[[nodiscard]] bool read_probe_volume(const Json& json, BakedProbeVolume& volume) {
+    if (!json.is_object() || !json.contains("dimensions") || !json.contains("samples") ||
+        !json.contains("minimum") || !json.contains("maximum") ||
+        !read_float_array(json.at("minimum"), volume.minimum) ||
+        !read_float_array(json.at("maximum"), volume.maximum)) return false;
+    if (json.contains("enabled")) {
+        if (!json.at("enabled").is_boolean()) return false;
+        volume.enabled = json.at("enabled").get<bool>();
+    }
+    const auto& dims = json.at("dimensions");
+    if (!dims.is_array() || dims.size() != 3) return false;
+    unsigned count = 1;
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!dims[i].is_number_unsigned() || volume.maximum[i] - volume.minimum[i] < 0.001F)
+            return false;
+        const auto n = dims[i].get<std::uint64_t>();
+        if (n < 2 || n > BakedProbeVolume::capacity / count) return false;
+        volume.dimensions[i] = static_cast<unsigned>(n);
+        count *= volume.dimensions[i];
+    }
+    if (json.contains("anchor")) {
+        if (!json.at("anchor").is_string()) return false;
+        const auto uuid = parse_scene_uuid(json.at("anchor").get<std::string_view>());
+        if (!uuid || !*uuid) return false;
+        volume.anchor = *uuid;
+    }
+    const auto& samples = json.at("samples");
+    if (!samples.is_array() || samples.size() != count) return false;
+    volume.samples.resize(count);
+    for (unsigned i = 0; i < count; ++i)
+        if (!read_float_array(samples[i], volume.samples[i])) return false;
+    return volume.valid();
+}
+
 [[nodiscard]] bool read_lighting(const Json &source, LightingSettings &s) {
     if (!source.is_object()) return false;
     if (source.contains("shadow_depth")) {
@@ -833,6 +867,17 @@ bool save_scene_file(
         return false;
     }
     if (scene.weather != WeatherSettings{}) metadata["weather"] = weather_json(scene.weather);
+    if (scene.baked_probe_volume) {
+        const auto& v = *scene.baked_probe_volume;
+        if (!v.valid()) {
+            error = "Invalid baked light probe volume.";
+            return false;
+        }
+        auto& json = metadata["baked_probe_volume"];
+        json = {{"enabled", v.enabled}, {"minimum", v.minimum}, {"maximum", v.maximum},
+                {"dimensions", v.dimensions}, {"samples", v.samples}};
+        if (v.anchor) json["anchor"] = format_scene_uuid(v.anchor);
+    }
     if (scene.lighting) {
         if (!valid_lighting_settings(*scene.lighting) || scene.lighting->hour < 0 ||
             scene.lighting->hour >= 24) {
@@ -1751,6 +1796,11 @@ bool load_scene_file(
         }
         if (root.contains("weather") && !read_weather(root["weather"], loaded.weather)) {
             error = "Invalid scene weather settings.";
+            return false;
+        }
+        if (root.contains("baked_probe_volume") &&
+            !read_probe_volume(root.at("baked_probe_volume"), loaded.baked_probe_volume.emplace())) {
+            error = "Invalid baked light probe volume.";
             return false;
         }
         if (root.contains("lighting")) {

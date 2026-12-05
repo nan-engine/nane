@@ -195,6 +195,7 @@ public:
     const WeatherSystem& weather() const noexcept;
     bool rain_active() const noexcept;
     bool rain_sheltered() const noexcept;
+    void update_baked_probe_volume(const SceneDocument& scene);
     void update_rain_shelters(const SceneDocument& scene, glm::vec3 camera);
     void set_weather(const WeatherSettings& weather) noexcept;
     [[nodiscard]] const CloudSettings& current_clouds() const noexcept;

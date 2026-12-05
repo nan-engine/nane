@@ -13044,6 +13044,15 @@ void EditorUi::build_performance(
             scene.mark_content_changed();
         }
     }
+    if (scene.baked_probe_volume) {
+        bool enabled = scene.baked_probe_volume->enabled;
+        if (ImGui::Checkbox("Baked light probe volume", &enabled)) {
+            checkpoint_scene(scene);
+            scene.baked_probe_volume->enabled = enabled;
+            scene.mark_content_changed();
+        }
+        ImGui::SetItemTooltip("Use baked diffuse lighting inside this volume when voxel GI is off.");
+    }
     ImGui::Text("GI geometry %.3f ms, lighting %.3f ms", performance.average.gpu_voxel_geometry_ms,
                 performance.average.gpu_voxel_light_ms);
     ImGui::Text("GI pending regions: %u", renderer.lighting_statistics().pending_bricks);

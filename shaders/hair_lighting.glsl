@@ -226,18 +226,8 @@ PbrLightingComponents evaluateHairSurfaceComponents(
     }
 
     // Sky / IBL fiber ambient and anisotropic grazing sheen
-    vec3 diffuseAmbient = frame.skyAmbient.rgb * frame.skyAmbient.a;
-    float skyVisibility = 1.0;
-    if (lighting.options.x > 0.5)
-    {
-        diffuseAmbient = dynamicSkyHemisphereAmbient(cylinderNormal);
-    }
-    if (voxelGiCompiled && lighting.options.y > 0.5)
-    {
-        vec4 indirect = voxelDiffuse(worldPosition, cylinderNormal);
-        diffuseAmbient = indirect.rgb;
-        skyVisibility = indirect.a;
-    }
+    float skyVisibility;
+    vec3 diffuseAmbient = surfaceDiffuseAmbient(worldPosition, cylinderNormal, skyVisibility);
 
     const vec3 tanBinorm = viewDirection - fiberTangent * dot(viewDirection, fiberTangent);
     const vec3 anisoNormal = (dot(tanBinorm, tanBinorm) > 1.0e-8)

@@ -384,6 +384,9 @@ bool Renderer::rain_sheltered() const noexcept {
     return state_->renderer.rain_sheltered();
 }
 
+void Renderer::update_baked_probe_volume(const SceneDocument& scene) {
+    state_->renderer.update_baked_probe_volume(scene);
+}
 void Renderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 camera) {
     state_->renderer.update_rain_shelters(scene, camera);
 }

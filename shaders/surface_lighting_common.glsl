@@ -169,6 +169,40 @@ vec3 skinEnvironmentSpecular(vec3 reflectionDirection, vec2 roughness, vec3 e0, 
     return textureLod(skyTexture, uv, lod.x).rgb * e0 + textureLod(skyTexture, uv, lod.y).rgb * e1;
 }
 
+layout(set=2, binding=18, std140) uniform BakedProbes {
+    mat4 worldToLocal;
+    mat4 normalToLocal;
+    vec4 minimum;
+    vec4 inverseExtent;
+    uvec4 dimensions;
+    vec4 coefficients[256 * 3];
+} baked;
+
+bool bakedDiffuse(vec3 position, vec3 normal, out vec3 irradiance)
+{
+    if (baked.dimensions.x == 0u) return false;
+    vec3 local = (baked.worldToLocal * vec4(position, 1)).xyz;
+    vec3 uv = (local - baked.minimum.xyz) * baked.inverseExtent.xyz;
+    if (any(lessThan(uv, vec3(0))) || any(greaterThan(uv, vec3(1)))) return false;
+    // Cell-centred probes clamp at this room's boundary, including on moving decks.
+    ivec3 size = ivec3(baked.dimensions.xyz);
+    vec3 cell = clamp(uv * vec3(size) - 0.5, vec3(0), vec3(size - 1));
+    ivec3 base = ivec3(cell);
+    vec3 f = fract(cell);
+    vec4 basis = vec4(1, normalize(mat3(baked.normalToLocal) * normal));
+    irradiance = vec3(0);
+    for (int i = 0; i < 8; ++i) {
+        ivec3 corner = ivec3(i & 1, (i >> 1) & 1, i >> 2);
+        ivec3 p = min(base + corner, size - 1);
+        int offset = 3 * (p.x + size.x * (p.y + size.y * p.z));
+        vec3 w = mix(1.0 - f, f, vec3(corner));
+        irradiance += w.x * w.y * w.z * vec3(dot(basis, baked.coefficients[offset]),
+            dot(basis, baked.coefficients[offset+1]), dot(basis, baked.coefficients[offset+2]));
+    }
+    irradiance = max(irradiance, vec3(0));
+    return true;
+}
+
 vec3 surfaceDiffuseAmbient(vec3 worldPosition, vec3 normal, out float skyVisibility)
 {
     skyVisibility = 1.0;
@@ -177,6 +211,8 @@ vec3 surfaceDiffuseAmbient(vec3 worldPosition, vec3 normal, out float skyVisibil
         skyVisibility = indirect.a;
         return indirect.rgb;
     }
+    vec3 irradiance;
+    if (bakedDiffuse(worldPosition, normal, irradiance)) return irradiance;
     if (lighting.options.x > 0.5) return dynamicSkyHemisphereAmbient(normal);
     return frame.skyAmbient.rgb * frame.skyAmbient.a;
 }
@@ -264,8 +300,9 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
     if (materialModel == 2u && subsurfaceProfile == 4u && subsurfaceStrength > 0.0) {
         if (voxelGiCompiled && lighting.options.y > 0.5) {
             backDiffuseAmbient = voxelBackTranslucency(worldPosition, -normal);
-        } else if (lighting.options.x > 0.5) {
-            backDiffuseAmbient = dynamicSkyHemisphereAmbient(-normal);
+        } else {
+            float backSkyVisibility;
+            backDiffuseAmbient = surfaceDiffuseAmbient(worldPosition, -normal, backSkyVisibility);
         }
     }
     const float roughness = clamp(materialParameters.y, pbrMinimumRoughness, 1.0);

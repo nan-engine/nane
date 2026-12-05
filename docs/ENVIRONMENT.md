@@ -21,6 +21,12 @@ In the runtime, **F6** cycles supported methods and **F7/F8** adjust quality. Se
 
 The MCP command `render.set_motion_blur` accepts mode, quality, shutter, angle, maximum radius and fade range. Modes are off, camera, objects and all. Quality selects 8 or 16 taps. Set the angle from 0–360° and the radius from 1–64 px. Two zero fade distances disable camera fade. Blur supports AA Off, SMAA 1x and FSR Native. Check requested and actual settings in the returned state.
 
+## Baked diffuse probe volume
+
+A scene can store one room-sized `baked_probe_volume` alongside `lighting`. Set `lighting.voxel_gi` to `false` to use it. Toggle **Baked light probe volume** in the editor lighting panel to compare the same view. Opaque, skinned and hair materials sample diffuse irradiance at the shaded world position. Direct lights, shadow maps and specular reflections retain their own lighting paths.
+
+`minimum` and `maximum` are XYZ bounds in metres. An optional `anchor` node UUID makes the bounds and lighting directions follow the node at runtime. With no anchor, the bounds use world coordinates. `dimensions` contains at least two cells on each axis and at most 256 cells in total. `samples` contains one record per cell centre, X varying fastest, then Y, then Z. Each record contains four linear irradiance coefficients (constant, X, Y, Z) for red, then green, then blue. The renderer interpolates within the box and uses the scene ambient outside it. Bake a volume within one connected space to keep probes on opposite sides of a partition separate.
+
 ## Weather and water
 
 Open **Window → Weather**. **Enable cloud layer** controls cloud visibility. **Preview weather in Edit** advances the wind and weather simulation. Switching it off freezes the visible clouds and shadows at their current position. Changing parameters still updates the view. Save the scene to author weather for Play and the standalone game. Play starts at the authored initial phase. Pause holds it. Stop restores the editor snapshot. The day clock is independent.

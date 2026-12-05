@@ -174,6 +174,10 @@ void VulkanRenderer::create_lighting_resources() {
                              "GI mip zero storage view");
     create_lighting_descriptor_layout();
     for (auto &frame : frames_) {
+        frame.baked_probe_pose_revision = 0;
+        frame.baked_probe_samples_revision = 0;
+        frame.baked_probe_buffer.create(*context_, sizeof(BakedProbeHeader) + sizeof(baked_probe_samples_),
+            VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, host, "baked diffuse probes");
         frame.lighting_uniform_buffer.create(
             *context_, sizeof(LightingUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
             VMA_MEMORY_USAGE_AUTO, host, "lighting frame uniforms");
@@ -240,6 +244,7 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
         VkDescriptorSetLayoutBinding{15, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         VkDescriptorSetLayoutBinding{16, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{18, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     const VkDescriptorSetLayoutCreateInfo layout{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
@@ -252,7 +257,7 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
 }
 void VulkanRenderer::create_lighting_pipelines() {
     const std::array sizes{
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12U},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 8},
@@ -294,7 +299,11 @@ void VulkanRenderer::create_lighting_pipelines() {
             VkDescriptorImageInfo{VK_NULL_HANDLE, voxel_storage_view_.get(),
                                   VK_IMAGE_LAYOUT_GENERAL},
         };
-        std::array<VkWriteDescriptorSet, 15> writes{};
+        std::array<VkWriteDescriptorSet, 16> writes{};
+        const VkDescriptorBufferInfo baked_info{frame.baked_probe_buffer.handle(), 0, frame.baked_probe_buffer.size()};
+        writes[15] = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = frame.lighting_descriptor_set, .dstBinding = 18, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &baked_info};
         const std::array cache_images{
             VkDescriptorImageInfo{cloud_shadow_cache_.sampler(), cloud_shadow_cache_.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             VkDescriptorImageInfo{VK_NULL_HANDLE, cloud_density_cache_.view(), VK_IMAGE_LAYOUT_GENERAL},
@@ -554,6 +563,56 @@ void VulkanRenderer::start_voxel_job() {
     voxel_job_start_ = true;
     voxel_job_active_ = true;
 }
+void VulkanRenderer::update_baked_probe_volume(const SceneDocument& scene) {
+    const auto& volume = scene.baked_probe_volume;
+    if (!volume && !baked_probe_count_) return;
+    const bool changed = baked_probe_scene_ != scene.instance_id() ||
+        baked_probe_content_ != scene.content_revision();
+    if (changed || (!volume && baked_probe_count_)) {
+        baked_probe_scene_ = scene.instance_id();
+        baked_probe_content_ = scene.content_revision();
+        baked_probe_count_ = 0;
+        if (volume && volume->valid()) {
+            baked_probe_count_ = static_cast<std::uint32_t>(volume->samples.size());
+            std::ranges::copy(volume->samples, baked_probe_samples_.begin());
+        }
+        ++baked_probe_samples_revision_;
+        ++baked_probe_pose_revision_;
+    }
+    auto& header = baked_probe_header_;
+    glm::mat4 world(1.0F);
+    bool active = volume && volume->enabled && baked_probe_count_ > 0;
+    if (active && volume->anchor) {
+        const auto id = scene.find_by_uuid(volume->anchor);
+        if (id && runtime_transforms_.contains(id)) {
+            const auto rows = runtime_transforms_.current(id);
+            world = glm::transpose(glm::mat4(rows.x, rows.y, rows.z, glm::vec4(0,0,0,1)));
+        } else if (const auto pose = scene_world_matrix(scene, id)) {
+            world = *pose;
+        } else {
+            active = false;
+        }
+        active = active && std::abs(glm::determinant(glm::mat3(world))) > 1.0e-8F;
+    }
+    if (!active) {
+        if (header.dimensions.x) ++baked_probe_pose_revision_;
+        header.dimensions = {};
+        return;
+    }
+    const auto& dims = volume->dimensions;
+    const glm::uvec4 dimensions(dims[0], dims[1], dims[2], 0);
+    const glm::mat4 normal_to_local = glm::transpose(world);
+    if (!changed && header.normal_to_local == normal_to_local && header.dimensions == dimensions) return;
+    ++baked_probe_pose_revision_;
+    header.dimensions = dimensions;
+    header.normal_to_local = normal_to_local;
+    header.world_to_local = glm::inverse(world);
+    for (unsigned i = 0; i < 3; ++i) {
+        header.minimum[i] = volume->minimum[i];
+        header.inverse_extent[i] = 1.0F / (volume->maximum[i] - volume->minimum[i]);
+    }
+}
+
 void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 camera) {
     auto& u = lighting_uniforms_;
     rain_sheltered_ = false;
@@ -617,6 +676,16 @@ void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 
 }
 
 void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view, VkExtent2D extent) {
+    if (frame.baked_probe_pose_revision != baked_probe_pose_revision_) {
+        frame.baked_probe_buffer.write(std::as_bytes(std::span{&baked_probe_header_, 1U}));
+        frame.baked_probe_pose_revision = baked_probe_pose_revision_;
+    }
+    if (frame.baked_probe_samples_revision != baked_probe_samples_revision_) {
+        if (baked_probe_count_)
+            frame.baked_probe_buffer.write(std::as_bytes(std::span{baked_probe_samples_}.first(baked_probe_count_)),
+                                           sizeof(BakedProbeHeader));
+        frame.baked_probe_samples_revision = baked_probe_samples_revision_;
+    }
     auto &u = lighting_uniforms_;
     const double dt = std::max(0.0, static_cast<double>(fsr_frame_time_ms_) * 0.001);
     advance_lighting_clock(lighting_settings_, dt, lighting_paused_);
@@ -1194,6 +1263,7 @@ void VulkanRenderer::destroy_lighting() noexcept {
     voxel_triangles_.destroy();
     for (auto &frame : frames_) {
         frame.lighting_descriptor_set = VK_NULL_HANDLE;
+        frame.baked_probe_buffer.destroy();
         frame.lighting_uniform_buffer.destroy();
         frame.voxel_job_buffer.destroy();
         frame.voxel_dirty_buffer.destroy();

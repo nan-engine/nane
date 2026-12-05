@@ -1098,6 +1098,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
         const std::uint64_t viewport_generation_before =
             renderer_.editor_viewport_generation();
         renderer_.set_weather(scene_.weather);
+        renderer_.update_baked_probe_volume(scene_);
         if (ui_.weather_playback_enabled()) {
             renderer_.update_rain_shelters(scene_, camera_.position());
         }
