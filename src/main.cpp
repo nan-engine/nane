@@ -1,3 +1,4 @@
+#include "startup_trace.hpp"
 #include "application.hpp"
 #include "crash_log.hpp"
 
@@ -5,6 +6,7 @@
 #include <iostream>
 
 int main(const int argc, char** argv) {
+    nane::trace_startup("entry");
     nane::install_crash_handlers("nane", argc, argv);
     try {
         nane::Application application;

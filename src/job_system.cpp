@@ -10,7 +10,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <exception>
+#include <future>
 #include <memory>
 #include <system_error>
 #include <thread>
@@ -86,5 +88,31 @@ void parallel_for_jobs(const std::size_t count, const std::function<void(std::si
 #endif
     if (batch.failure)
         std::rethrow_exception(batch.failure);
+}
+
+void run_loading_job(const std::function<void()>& job, void (*pump)() noexcept) {
+    std::packaged_task<void()> task(job);
+    auto done = task.get_future();
+#if defined(_WIN32)
+    const auto run = [](PTP_CALLBACK_INSTANCE, void* state, PTP_WORK) {
+        (*static_cast<std::packaged_task<void()>*>(state))();
+    };
+    const std::unique_ptr<TP_WORK, decltype(&CloseThreadpoolWork)> worker(
+        CreateThreadpoolWork(run, &task, nullptr), CloseThreadpoolWork);
+    if (!worker) {
+        job();
+        return;
+    }
+    SubmitThreadpoolWork(worker.get());
+#else
+    std::jthread worker([&task] { task(); });
+#endif
+    do {
+        pump();
+    } while (done.wait_for(std::chrono::milliseconds(12)) != std::future_status::ready);
+#if defined(_WIN32)
+    WaitForThreadpoolWorkCallbacks(worker.get(), FALSE);
+#endif
+    done.get();
 }
 } // namespace nane

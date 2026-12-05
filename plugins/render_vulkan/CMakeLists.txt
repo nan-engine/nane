@@ -4,7 +4,7 @@ include(configure.cmake)
 add_library(nane_render_vulkan STATIC
     render_backend.cpp renderer.cpp renderer_scene.cpp renderer_lighting.cpp
     renderer_gpu_visibility.cpp renderer_assets.cpp
-    fsr3_upscaler.cpp
+    graphics_pipeline.cpp pipeline_cache.cpp fsr3_upscaler.cpp
     gpu_buffer.cpp
     gpu_texture.cpp
     swapchain.cpp

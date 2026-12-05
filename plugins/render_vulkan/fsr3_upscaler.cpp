@@ -126,42 +126,58 @@ void Fsr3Upscaler::initialize(
         display_extent.height,
     };
 
-    const ffxReturnCode_t create_result = create_context_(
-        &api_context_,
-        &context_description_.header,
-        nullptr);
-    if (create_result != FFX_API_RETURN_OK) {
-        api_context_ = nullptr;
-        unavailable_reason_ =
-            "ffxCreateContext failed with code " +
-            std::to_string(create_result);
-        shutdown();
-        return;
-    }
-
-    ffxQueryGetProviderVersion provider_version{};
-    provider_version.header.type =
-        FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
-    const ffxReturnCode_t query_result =
-        query_(&api_context_, &provider_version.header);
-    version_ = std::string(bundled_fsr_version);
-    const std::string_view provider_name =
-        query_result == FFX_API_RETURN_OK &&
-                provider_version.versionName != nullptr
-            ? std::string_view{provider_version.versionName}
-            : std::string_view{};
-    if (!provider_name.empty() &&
-        provider_name != "3.1.4" &&
-        provider_name != bundled_fsr_version) {
-        version_.append(" (");
-        version_.append(provider_name);
-        version_.push_back(')');
-    }
+    version_ = bundled_fsr_version;
     unavailable_reason_.clear();
-    std::cout << "FidelityFX upscaler: " << version_ << '\n';
 #else
     static_cast<void>(context);
     static_cast<void>(display_extent);
+#endif
+}
+
+bool Fsr3Upscaler::activate() noexcept {
+#if NANE_HAS_FSR3
+    if (api_context_) return true;
+    if (!available()) return false;
+    try {
+        const ffxReturnCode_t create_result = create_context_(
+            &api_context_,
+            &context_description_.header,
+            nullptr);
+        if (create_result != FFX_API_RETURN_OK) {
+            api_context_ = nullptr;
+            unavailable_reason_ =
+                "ffxCreateContext failed with code " +
+                std::to_string(create_result);
+            shutdown();
+            return false;
+        }
+
+        ffxQueryGetProviderVersion provider_version{};
+        provider_version.header.type =
+            FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+        const ffxReturnCode_t query_result =
+            query_(&api_context_, &provider_version.header);
+        const std::string_view provider_name =
+            query_result == FFX_API_RETURN_OK &&
+                    provider_version.versionName != nullptr
+                ? std::string_view{provider_version.versionName}
+                : std::string_view{};
+        if (!provider_name.empty() &&
+            provider_name != "3.1.4" &&
+            provider_name != bundled_fsr_version) {
+            version_.append(" (");
+            version_.append(provider_name);
+            version_.push_back(')');
+        }
+        unavailable_reason_.clear();
+        std::cout << "FidelityFX upscaler: " << version_ << '\n';
+        return true;
+    } catch (...) {
+        shutdown();
+        return false;
+    }
+#else
+    return false;
 #endif
 }
 
@@ -199,7 +215,7 @@ VkExtent2D Fsr3Upscaler::render_extent(
         return {};
     }
 #if NANE_HAS_FSR3
-    if (available() && query_ != nullptr) {
+    if (api_context_ && query_ != nullptr) {
         std::uint32_t width = 0;
         std::uint32_t height = 0;
         ffxQueryDescUpscaleGetRenderResolutionFromQualityMode query{};
@@ -236,7 +252,7 @@ Fsr3Jitter Fsr3Upscaler::jitter(
     const std::uint32_t render_width,
     const std::uint32_t display_width) const noexcept {
 #if NANE_HAS_FSR3
-    if (!available() || query_ == nullptr ||
+    if (!api_context_ || query_ == nullptr ||
         render_width == 0U || display_width == 0U) {
         return {};
     }
@@ -279,7 +295,7 @@ Fsr3Jitter Fsr3Upscaler::jitter(
 
 void Fsr3Upscaler::dispatch(const Fsr3Dispatch& description) {
 #if NANE_HAS_FSR3
-    if (!available() || dispatch_ == nullptr) {
+    if (!api_context_ || dispatch_ == nullptr) {
         fatal("FSR 3 dispatch requested without an available context.");
     }
     if (description.command_buffer == VK_NULL_HANDLE ||

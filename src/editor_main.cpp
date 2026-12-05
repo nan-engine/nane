@@ -1,9 +1,11 @@
+#include "startup_trace.hpp"
 #include "editor_application.hpp"
 
 #include <exception>
 #include <iostream>
 
 int main(const int argc, char** argv) {
+    nane::trace_startup("entry");
     try {
         nane::EditorApplication application;
         return application.run(argc, argv);

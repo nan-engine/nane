@@ -52,11 +52,12 @@ public:
     void initialize(
         VulkanContext& context,
         VkExtent2D display_extent);
+    [[nodiscard]] bool activate() noexcept;
     void shutdown() noexcept;
 
     [[nodiscard]] bool available() const noexcept {
 #if NANE_HAS_FSR3
-        return api_context_ != nullptr;
+        return create_context_ != nullptr;
 #else
         return false;
 #endif

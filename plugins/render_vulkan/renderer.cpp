@@ -1,3 +1,5 @@
+#include "startup_trace.hpp"
+#include "job_system.hpp"
 #include "water_acoustics.hpp"
 #include "vulkan_renderer.hpp"
 #include "gpu_grass.hpp"
@@ -758,31 +760,20 @@ VulkanRenderer::~VulkanRenderer() {
 }
 
 #if NANE_EDITOR_ENABLED
-VkPipeline VulkanRenderer::model_geometry_pipeline(
-    const VkPipeline ordinary, const EditorModelDraw &draw) const {
-    const auto &submesh = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
+GraphicsPipeline* VulkanRenderer::model_geometry_pipeline(
+    GraphicsPipeline* ordinary, const EditorModelDraw& draw) const {
+    const auto& submesh = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
     if (submesh.material.model == MaterialModel::gpu_grass) {
-        for (std::size_t i = 0; i < grass_pipeline_variant_count_; ++i) {
-            if (grass_pipeline_variants_[i].ordinary == ordinary)
-                return grass_pipeline_variants_[i].grass.get();
-        }
-        fatal("GPU grass render pass has no prewarmed geometry pipeline.");
+        if (!ordinary->grass) fatal("GPU grass render pass has no geometry pipeline.");
+        return ordinary->grass;
     }
-    if (submesh.material.model == MaterialModel::strand_hair &&
-        ordinary != model_shadow_pipeline_.get()) {
+    if (submesh.material.model == MaterialModel::strand_hair && ordinary != model_shadow_pipeline_)
         return ordinary;
-    }
-    if ((draw.coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask)) == 0U &&
-        (ordinary == model_shadow_pipeline_.get() || lod_fade_actual() == LodFadePattern::off)) {
-        for (std::size_t i = 0; i < opaque_pipeline_variant_count_; ++i) {
-            const auto& variant = opaque_pipeline_variants_[i];
-            if (variant.ordinary != ordinary) continue;
-            if (draw.opaque_surface == OpaqueSurface::standard && variant.standard.get())
-                return variant.standard.get();
-            if (draw.opaque_surface == OpaqueSurface::skin && variant.skin.get())
-                return variant.skin.get();
-            return variant.opaque.get();
-        }
+    if (ordinary->opaque && !(draw.coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask)) &&
+        (ordinary == model_shadow_pipeline_ || lod_fade_actual() == LodFadePattern::off)) {
+        if (draw.opaque_surface == OpaqueSurface::standard && ordinary->standard) return ordinary->standard;
+        if (draw.opaque_surface == OpaqueSurface::skin && ordinary->skin) return ordinary->skin;
+        return ordinary->opaque;
     }
     return ordinary;
 }
@@ -797,6 +788,7 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
                           const bool enable_authored_scene, const LightingSettings lighting,
                           const RenderFixture fixture, const ModelVertexFormat model_vertices,
                           const std::filesystem::path& ocean_shader_directory) {
+    first_present_pending_ = true;
     const char* hair_profile = SDL_getenv("NANE_PROFILE_HAIR");
     profile_hair_ = hair_profile && std::string_view(hair_profile) == "1";
     ocean_shader_directory_ = ocean_shader_directory;
@@ -896,25 +888,39 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
         create_editor_viewport(swapchain_.extent());
     }
 #endif
-    create_frame_contexts();
-    create_present_semaphores();
-    create_pipeline_cache();
-    create_lighting_resources();
-    create_scene_resources();
+    // WSI stays on the window thread. The worker exclusively owns resource
+    // construction and queue submission until the batch has joined.
+    run_loading_job([this] {
+        trace_startup("swapchain and viewport ready");
+        create_frame_contexts();
+        create_present_semaphores();
+        create_pipeline_cache();
+        trace_startup("frames and pipeline cache ready");
+        create_lighting_resources();
+        trace_startup("lighting resources ready");
+        create_scene_resources();
 #if NANE_EDITOR_ENABLED
-    create_game_ui_resources();
-    create_skinning_resources();
+        create_game_ui_resources();
+        create_skinning_resources();
 #endif
-    create_display_mapping_resources();
-    create_anti_aliasing_resources();
-    create_pipeline();
-    create_lighting_pipelines();
-    create_gpu_visibility();
-    create_descriptors();
-    create_anti_aliasing_descriptors();
+        trace_startup("scene resources ready");
+        create_display_mapping_resources();
+        create_anti_aliasing_resources();
+        trace_startup("display and AA resources ready");
+        // Independent layouts, descriptor sets and destinations. No job submits
+        // to a queue; the pipeline cache uses Vulkan's internal synchronization.
+        constexpr std::array builders{&VulkanRenderer::create_pipeline,
+                                      &VulkanRenderer::create_lighting_pipelines,
+                                      &VulkanRenderer::create_gpu_visibility};
+        parallel_for_jobs(builders.size(), [&](std::size_t i) { (this->*builders[i])(); });
+        trace_startup("render, lighting and visibility pipelines ready");
+        create_descriptors();
+        create_anti_aliasing_descriptors();
+    }, []() noexcept { SDL_PumpEvents(); });
     if (!authored_scene_enabled_) {
         render_static_shadow_map();
     }
+    trace_startup("renderer ready");
     last_frame_time_ = std::chrono::steady_clock::now();
     ocean_time_seconds_ = ocean_phase_seconds_ = 0.0;
     ocean_spectra_ = {};
@@ -1265,7 +1271,7 @@ bool VulkanRenderer::prepare_editor_viewport(VkExtent2D extent) {
     create_anti_aliasing_targets();
     fsr3_upscaler_.initialize(*context_, extent);
     if (anti_aliasing_.method == AntiAliasingMethod::fsr3 &&
-        !fsr3_upscaler_.available()) {
+        !fsr3_upscaler_.activate()) {
         anti_aliasing_.method = AntiAliasingMethod::smaa;
     }
     create_anti_aliasing_descriptors();
@@ -4060,6 +4066,67 @@ VkExtent2D VulkanRenderer::scene_output_extent() const noexcept {
     return swapchain_.extent();
 }
 
+void VulkanRenderer::prepare_instance_buffer(const std::uint32_t count) {
+    assert(count > 0 && count <= max_instance_capacity_ && !asset_upload_.recording());
+    std::vector<InstanceData> instances(count);
+    instances[0] = InstanceData{
+        .translation = glm::vec4(0.0F, 0.0F, 0.0F, 0.0F),
+        .rotation = glm::vec4(0.0F, 0.0F, 0.0F, 1.0F),
+        .scale = glm::vec4(1.0F, 1.0F, 1.0F, 0.0F),
+        .color = glm::vec4(0.18F, 0.68F, 1.0F, 1.0F),
+    };
+    constexpr std::uint32_t chunk_size = 16'384;
+    parallel_for_jobs((count - 1U + chunk_size - 1U) / chunk_size, [&](const std::size_t chunk) {
+        const auto begin = 1U + static_cast<std::uint32_t>(chunk) * chunk_size;
+        for (auto index = begin; index < std::min(count, begin + chunk_size); ++index) {
+            const float x = (hash_unit(index * 3U + 0U) * 2.0F - 1.0F) * 22.0F;
+            const float y = (hash_unit(index * 3U + 1U) * 2.0F - 1.0F) * 12.0F;
+            const float z = (hash_unit(index * 3U + 2U) * 2.0F - 1.0F) * 18.0F;
+            const glm::quat rotation = glm::quat(glm::vec3(
+                hash_unit(index ^ 0x137U) * 6.2831853F,
+                hash_unit(index ^ 0x591U) * 6.2831853F,
+                hash_unit(index ^ 0xa51U) * 6.2831853F));
+            const float scale = 0.11F + 0.11F * hash_unit(index ^ 0xc31U);
+            instances[index] = InstanceData{
+                .translation = glm::vec4(x, y, z, 0.0F),
+                .rotation =
+                    glm::vec4(rotation.x, rotation.y, rotation.z, rotation.w),
+                .scale = glm::vec4(scale, scale, scale, 0.0F),
+                .color = glm::vec4(
+                    0.2F + 0.8F * hash_unit(index ^ 0x17U),
+                    0.2F + 0.8F * hash_unit(index ^ 0x83U),
+                    0.2F + 0.8F * hash_unit(index ^ 0xd5U),
+                    1.0F),
+            };
+        }
+    }, 8U);
+    GpuBuffer replacement;
+    replacement.create(
+        *context_,
+        static_cast<VkDeviceSize>(instances.size()) * sizeof(InstanceData),
+        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
+        0,
+        "benchmark instance buffer");
+    // The immediate upload fence also retires all earlier reads on the graphics
+    // queue. Only the benchmark sets reference this buffer; scene sets use their own.
+    upload_to_device_buffer(replacement, std::as_bytes(std::span{instances}));
+    const VkDescriptorBufferInfo info{replacement.handle(), 0, replacement.size()};
+    for (auto& frame : frames_) {
+        if (!frame.descriptor_set) continue; // Initial descriptors are created later.
+        const VkWriteDescriptorSet write{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = frame.descriptor_set,
+            .dstBinding = 1,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &info,
+        };
+        vkUpdateDescriptorSets(context_->device(), 1, &write, 0, nullptr);
+    }
+    instance_buffer_ = std::move(replacement);
+}
+
 void VulkanRenderer::create_scene_resources() {
     if (terrain_vertex_count - 1U >
         context_->properties().limits.maxDrawIndexedIndexValue) {
@@ -4079,36 +4146,7 @@ void VulkanRenderer::create_scene_resources() {
         VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
         0,
         "scene index buffer");
-    std::vector<InstanceData> instances(
-        static_cast<std::size_t>(max_instance_capacity_));
-    instances[0] = InstanceData{
-        .translation = glm::vec4(0.0F, 0.0F, 0.0F, 0.0F),
-        .rotation = glm::vec4(0.0F, 0.0F, 0.0F, 1.0F),
-        .scale = glm::vec4(1.0F, 1.0F, 1.0F, 0.0F),
-        .color = glm::vec4(0.18F, 0.68F, 1.0F, 1.0F),
-    };
-    for (std::uint32_t index = 1; index < max_instance_capacity_; ++index) {
-        const float x = (hash_unit(index * 3U + 0U) * 2.0F - 1.0F) * 22.0F;
-        const float y = (hash_unit(index * 3U + 1U) * 2.0F - 1.0F) * 12.0F;
-        const float z = (hash_unit(index * 3U + 2U) * 2.0F - 1.0F) * 18.0F;
-        const glm::quat rotation = glm::quat(glm::vec3(
-            hash_unit(index ^ 0x137U) * 6.2831853F,
-            hash_unit(index ^ 0x591U) * 6.2831853F,
-            hash_unit(index ^ 0xa51U) * 6.2831853F));
-        const float scale = 0.11F + 0.11F * hash_unit(index ^ 0xc31U);
-        instances[index] = InstanceData{
-            .translation = glm::vec4(x, y, z, 0.0F),
-            .rotation =
-                glm::vec4(rotation.x, rotation.y, rotation.z, rotation.w),
-            .scale = glm::vec4(scale, scale, scale, 0.0F),
-            .color = glm::vec4(
-                0.2F + 0.8F * hash_unit(index ^ 0x17U),
-                0.2F + 0.8F * hash_unit(index ^ 0x83U),
-                0.2F + 0.8F * hash_unit(index ^ 0xd5U),
-                1.0F),
-        };
-    }
-
+    prepare_instance_buffer(mode_ == RunMode::instancing ? instancing_count_ : 1U);
     std::array<PbrInstanceData, demo_instance_count> demo_instances{};
     demo_instances[demo_ground_instance] = PbrInstanceData{
         .translation =
@@ -4400,13 +4438,6 @@ void VulkanRenderer::create_scene_resources() {
         terrain_lod_error_[level] = maximum_error;
     }
     std::vector<float>{}.swap(terrain_heights);
-    instance_buffer_.create(
-        *context_,
-        static_cast<VkDeviceSize>(instances.size()) * sizeof(InstanceData),
-        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-        VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-        0,
-        "benchmark instance buffer");
     demo_instance_buffer_.create(
         *context_,
         sizeof(demo_instances),
@@ -4454,8 +4485,6 @@ void VulkanRenderer::create_scene_resources() {
 
     upload_to_device_buffer(vertex_buffer_, as_bytes(kGeometryVertices));
     upload_to_device_buffer(index_buffer_, as_bytes(kGeometryIndices));
-    upload_to_device_buffer(
-        instance_buffer_, std::as_bytes(std::span{instances}));
     upload_to_device_buffer(
         demo_instance_buffer_,
         std::as_bytes(std::span{demo_instances}));
@@ -4817,7 +4846,7 @@ void VulkanRenderer::create_anti_aliasing_resources() {
     if (subsurface_provision_pending_) provision_subsurface_resources();
     fsr3_upscaler_.initialize(*context_, scene_output_extent());
     if (anti_aliasing_.method == AntiAliasingMethod::fsr3 &&
-        !fsr3_upscaler_.available()) {
+        !fsr3_upscaler_.activate()) {
         std::cerr
             << "warning: FSR 3 is unavailable ("
             << fsr3_upscaler_.unavailable_reason()
@@ -5987,8 +6016,7 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
             fixture_ != RenderFixture::subsurface_profiles &&
             (!authored_scene_enabled_ || editor_terrain_visible_);
         if (render_shadow_terrain) {
-            vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                              terrain_shadow_pipeline_);
+            terrain_shadow_pipeline_->bind(command_buffer);
             const VkBuffer vertex_buffer = terrain_vertex_buffer_.handle();
             vkCmdBindVertexBuffers(command_buffer, 0, 1, &vertex_buffer, &vertex_offset);
             vkCmdBindIndexBuffer(command_buffer, terrain_index_buffer_.handle(), 0,
@@ -5997,8 +6025,7 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
         }
 #if NANE_EDITOR_ENABLED
         if (authored_scene_enabled_ && visibility_settings_.dynamic_shadows) {
-            vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                              authored_shadow_pipeline_.get());
+            authored_shadow_pipeline_->bind(command_buffer);
             const VkBuffer cubes = vertex_buffer_.handle();
             vkCmdBindVertexBuffers(command_buffer, 0, 1, &cubes, &vertex_offset);
             vkCmdBindIndexBuffer(command_buffer, index_buffer_.handle(), 0, VK_INDEX_TYPE_UINT16);
@@ -6044,7 +6071,7 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                                      editor_ground_count_);
                 }
             }
-            VkPipeline bound_model_shadow_pipeline = VK_NULL_HANDLE;
+            GraphicsPipeline* bound_model_shadow_pipeline = nullptr;
             VkDescriptorSet bound_shadow_material_set = VK_NULL_HANDLE;
             std::size_t bound_shadow_asset_index = std::numeric_limits<std::size_t>::max();
             for (std::uint32_t coverage_pass = 0U; coverage_pass < 2U; ++coverage_pass) {
@@ -6060,13 +6087,11 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                     const bool tessellated_draw =
                         model_tessellation_enabled_ &&
                         draw.tessellation.enabled();
-                    const VkPipeline desired_pipeline = model_geometry_pipeline(tessellated_draw
-                        ? tessellated_model_shadow_pipeline_.get()
-                        : model_shadow_pipeline_.get(), draw);
+                    GraphicsPipeline* const desired_pipeline = model_geometry_pipeline(tessellated_draw
+                        ? tessellated_model_shadow_pipeline_
+                        : model_shadow_pipeline_, draw);
                     if (desired_pipeline != bound_model_shadow_pipeline) {
-                        vkCmdBindPipeline(
-                            command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            desired_pipeline);
+                        desired_pipeline->bind(command_buffer);
                         bound_model_shadow_pipeline = desired_pipeline;
                     }
                     vkCmdSetCullMode(command_buffer, (draw.coverage & 2U) != 0U
@@ -6175,8 +6200,7 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
         if (!authored_scene_enabled_)
 #endif
         {
-            vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                              scene_shadow_pipeline_);
+            scene_shadow_pipeline_->bind(command_buffer);
             const VkBuffer sample_vertex_buffer = pbr_sample_vertex_buffer_.handle();
             vkCmdBindVertexBuffers(command_buffer, 0, 1, &sample_vertex_buffer, &vertex_offset);
             vkCmdBindIndexBuffer(command_buffer, pbr_sample_index_buffer_.handle(), 0,
@@ -6586,9 +6610,9 @@ void VulkanRenderer::record_subsurface(
     vkCmdSetViewport(command_buffer, 0U, 1U, &viewport);
     vkCmdSetScissor(command_buffer, 0U, 1U, &scissor);
     const auto draw_pass = [this, command_buffer, &push](
-                               const VkPipeline pipeline,
+                               GraphicsPipeline* pipeline,
                                const VkDescriptorSet descriptor_set) {
-        vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        pipeline->bind(command_buffer);
         vkCmdBindDescriptorSets(
             command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
             subsurface_pipeline_layout_, 0U, 1U, &descriptor_set, 0U, nullptr);
@@ -6613,7 +6637,7 @@ void VulkanRenderer::record_subsurface(
     };
     vkCmdBeginRendering(command_buffer, &horizontal_info);
     draw_pass(
-        subsurface_horizontal_pipeline_.get(),
+        subsurface_horizontal_pipeline_,
         resources.subsurface_horizontal_set);
     vkCmdEndRendering(command_buffer);
 
@@ -6648,7 +6672,7 @@ void VulkanRenderer::record_subsurface(
     };
     vkCmdBeginRendering(command_buffer, &vertical_info);
     draw_pass(
-        subsurface_vertical_pipeline_.get(),
+        subsurface_vertical_pipeline_,
         resources.subsurface_vertical_set);
     vkCmdEndRendering(command_buffer);
     transition_tracked_image(
@@ -6676,7 +6700,7 @@ void VulkanRenderer::draw_scene_effects(VkCommandBuffer command, VkDescriptorSet
     vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, effect_layout_.get(), 0, 1, &descriptors, 0, nullptr);
     const glm::vec2 size{extent.width, extent.height};
     // Decals use the first 112 bytes of the shared pipeline layout.
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, decal_pipeline_.get());
+    decal_pipeline_->bind(command);
     for (const auto& entry : scene_effects_) {
         const auto& fx = entry.effect;
         if (fx.kind != SceneNodeKind::projected_decal) continue;
@@ -6749,8 +6773,7 @@ void VulkanRenderer::draw_scene_effects(VkCommandBuffer command, VkDescriptorSet
             vkCmdBindVertexBuffers(command, 0, 1, &handle, &offset);
             cpu_first += count;
         }
-        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
-            s.cpu_simulation ? cpu_particle_pipeline_.get() : particle_pipeline_.get());
+        (s.cpu_simulation ? cpu_particle_pipeline_ : particle_pipeline_)->bind(command);
         vkCmdDraw(command, 6, count, 0, 0);
     };
     for (const auto& entry : scene_effects_) {
@@ -6794,7 +6817,7 @@ void VulkanRenderer::begin_wboit(VkCommandBuffer command, VkExtent2D extent) {
 void VulkanRenderer::record_depth_effect(
     const VkCommandBuffer command_buffer,
     AntiAliasingFrameResources& resources,
-    const VkExtent2D extent, const VkPipeline pipeline,
+    const VkExtent2D extent, GraphicsPipeline* pipeline,
     const std::span<const std::byte> constants, const bool sample_color,
     const std::uint32_t vertices, const std::uint32_t instances) {
     constexpr auto sampled_stages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
@@ -6864,10 +6887,10 @@ void VulkanRenderer::record_depth_effect(
     } else
 #endif
     {
-        vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        pipeline->bind(command_buffer);
         vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
             post_process_pipeline_layout_, 0U, 1U,
-            pipeline == fog_pipeline_.get() ? &resources.fog_set : &resources.descriptor_set, 0U, nullptr);
+            pipeline == fog_pipeline_ ? &resources.fog_set : &resources.descriptor_set, 0U, nullptr);
         if (!constants.empty()) vkCmdPushConstants(command_buffer, post_process_pipeline_layout_,
             VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0U, static_cast<std::uint32_t>(constants.size()), constants.data());
         vkCmdDraw(command_buffer, vertices, instances, 0U, 0U);
@@ -7290,99 +7313,6 @@ ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) cons
     return module;
 }
 
-bool VulkanRenderer::validate_pipeline_cache_data(
-    const std::span<const std::byte> data) const noexcept {
-    struct CacheHeader {
-        std::uint32_t header_size;
-        std::uint32_t header_version;
-        std::uint32_t vendor_id;
-        std::uint32_t device_id;
-        std::array<std::uint8_t, VK_UUID_SIZE> uuid;
-    };
-    static_assert(sizeof(CacheHeader) == 32);
-    if (data.size_bytes() < sizeof(CacheHeader)) {
-        return false;
-    }
-    CacheHeader header{};
-    std::memcpy(&header, data.data(), sizeof(header));
-    const auto& properties = context_->properties();
-    return header.header_size >= sizeof(CacheHeader) &&
-           header.header_size <= data.size_bytes() &&
-           header.header_version ==
-               VK_PIPELINE_CACHE_HEADER_VERSION_ONE &&
-           header.vendor_id == properties.vendorID &&
-           header.device_id == properties.deviceID &&
-           std::equal(
-               header.uuid.begin(),
-               header.uuid.end(),
-               properties.pipelineCacheUUID);
-}
-
-void VulkanRenderer::create_pipeline_cache() {
-    std::vector<std::byte> cache_data;
-    {
-        std::ifstream input(
-            "pipeline_cache.bin", std::ios::binary | std::ios::ate);
-        if (input) {
-            const auto size = input.tellg();
-            if (size > 0) {
-                cache_data.resize(static_cast<std::size_t>(size));
-                input.seekg(0);
-                input.read(
-                    reinterpret_cast<char*>(cache_data.data()),
-                    static_cast<std::streamsize>(size));
-                if (!input || !validate_pipeline_cache_data(cache_data)) {
-                    cache_data.clear();
-                    std::cerr << "Ignoring incompatible pipeline_cache.bin\n";
-                }
-            }
-        }
-    }
-    const VkPipelineCacheCreateInfo cache_info{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
-        .initialDataSize = cache_data.size(),
-        .pInitialData = cache_data.empty() ? nullptr : cache_data.data(),
-    };
-    VK_CHECK(vkCreatePipelineCache(
-        context_->device(), &cache_info, nullptr, &pipeline_cache_));
-}
-
-void VulkanRenderer::save_pipeline_cache() const noexcept {
-    if (pipeline_cache_ == VK_NULL_HANDLE) {
-        return;
-    }
-    try {
-        std::size_t size = 0;
-        VkResult result = vkGetPipelineCacheData(
-            context_->device(), pipeline_cache_, &size, nullptr);
-        if (result != VK_SUCCESS || size == 0) {
-            std::cerr << "warning: unable to query pipeline cache data\n";
-            return;
-        }
-        std::vector<std::byte> data(size);
-        result = vkGetPipelineCacheData(
-            context_->device(), pipeline_cache_, &size, data.data());
-        if (result != VK_SUCCESS && result != VK_INCOMPLETE) {
-            std::cerr << "warning: unable to read pipeline cache data\n";
-            return;
-        }
-        std::ofstream output(
-            "pipeline_cache.bin", std::ios::binary | std::ios::trunc);
-        if (!output) {
-            std::cerr << "warning: unable to open pipeline_cache.bin\n";
-            return;
-        }
-        output.write(
-            reinterpret_cast<const char*>(data.data()),
-            static_cast<std::streamsize>(size));
-        if (!output) {
-            std::cerr << "warning: unable to save pipeline_cache.bin\n";
-        }
-    } catch (...) {
-        std::fputs("warning: exception while saving pipeline cache\n", stderr);
-    }
-}
-
 void VulkanRenderer::create_pipeline() {
     const VkBool32 gi_compiled = gi_provisioned_ ? VK_TRUE : VK_FALSE;
     const VkSpecializationMapEntry gi_entry{0, 0, sizeof(gi_compiled)};
@@ -7732,8 +7662,8 @@ void VulkanRenderer::create_pipeline() {
         nullptr,
         &hud_pipeline_layout_));
 
-    std::vector<std::pair<std::filesystem::path, ShaderModule>> shader_cache;
-    shader_cache.reserve(64U);
+    auto& shader_cache = pipeline_shaders_;
+    shader_cache.reserve(128U);
     const auto cached_shader = [this, &shader_cache](
                                    const std::filesystem::path& path) -> VkShaderModule {
         for (const auto& [cached_path, module] : shader_cache) {
@@ -7802,23 +7732,17 @@ void VulkanRenderer::create_pipeline() {
         };
     }
 #endif
-    // Prewarm fixed grass and Early-Z opaque geometry families for every
-    // relevant render pass without dynamic vertex/fragment branches.
-    const auto create_graphics_pipelines =
-        [this, &grass_capable_modules, &opaque_fragment_modules, &depth_coverage_modules](
-        VkDevice device, VkPipelineCache cache, std::uint32_t count,
-        const VkGraphicsPipelineCreateInfo *infos, const VkAllocationCallbacks *allocator,
-        VkPipeline *pipelines) -> VkResult {
-        const auto result = vkCreateGraphicsPipelines(device, cache, count, infos, allocator, pipelines);
-        if (result != VK_SUCCESS) return result;
+    const auto define_pipeline = [this](const VkGraphicsPipelineCreateInfo& info, std::string_view name) {
+        return &graphics_pipelines_.emplace_back(*context_, pipeline_cache_, info, name);
+    };
+    const auto define_geometry =
+        [&define_pipeline, &grass_capable_modules, &opaque_fragment_modules, &depth_coverage_modules](
+            const VkGraphicsPipelineCreateInfo& source, std::string_view name) {
+            auto* ordinary = define_pipeline(source, name);
 #if NANE_EDITOR_ENABLED
-        for (std::uint32_t i = 0; i < count; ++i) {
-            const auto &source = infos[i];
             if (source.stageCount > 0 && source.stageCount <= 2 &&
                 std::ranges::find(grass_capable_modules, source.pStages[0].module) !=
                     grass_capable_modules.end()) {
-                if (grass_pipeline_variant_count_ == grass_pipeline_variants_.size())
-                    return VK_ERROR_TOO_MANY_OBJECTS;
                 // None of the model vertex stages has another specialization.
                 assert(source.pStages[0].pSpecializationInfo == nullptr);
                 const VkBool32 enabled = VK_TRUE;
@@ -7829,13 +7753,7 @@ void VulkanRenderer::create_pipeline() {
                 stages[0].pSpecializationInfo = &specialization;
                 auto info = source;
                 info.pStages = stages.data();
-                auto &variant = grass_pipeline_variants_[grass_pipeline_variant_count_++];
-                variant.ordinary = pipelines[i];
-                const auto grass_result = vkCreateGraphicsPipelines(device, cache, 1U, &info, allocator,
-                    variant.grass.put(device, vkDestroyPipeline));
-                if (grass_result != VK_SUCCESS) return grass_result;
-                context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(variant.grass.get()),
-                    "prewarmed GPU grass geometry pipeline");
+                ordinary->grass = define_pipeline(info, "GPU grass geometry pipeline");
             }
             if (source.stageCount >= 2U && source.stageCount <= 4U) {
                 const auto &last_stage = source.pStages[source.stageCount - 1U];
@@ -7854,8 +7772,6 @@ void VulkanRenderer::create_pipeline() {
                         omit_fragment = true;
                     }
                     if (replacement_fragment != VK_NULL_HANDLE || omit_fragment) {
-                        if (opaque_pipeline_variant_count_ == opaque_pipeline_variants_.size())
-                            return VK_ERROR_TOO_MANY_OBJECTS;
                         std::array<VkPipelineShaderStageCreateInfo, 4> opaque_stages{};
                         std::copy_n(source.pStages, source.stageCount, opaque_stages.begin());
                         auto info = source;
@@ -7877,7 +7793,7 @@ void VulkanRenderer::create_pipeline() {
                             if (const auto* previous = last_stage.pSpecializationInfo) {
                                 if (previous->mapEntryCount > 2U ||
                                     previous->dataSize > 2U * sizeof(std::uint32_t))
-                                    return VK_ERROR_INITIALIZATION_FAILED;
+                                    fatal("Unsupported model specialization constants.");
                                 entry_count = previous->mapEntryCount;
                                 std::copy_n(previous->pMapEntries, entry_count, entries.begin());
                                 std::memcpy(values.data(), previous->pData, previous->dataSize);
@@ -7890,35 +7806,20 @@ void VulkanRenderer::create_pipeline() {
                             fragment.pSpecializationInfo = &specialization;
                         }
                         info.pStages = opaque_stages.data();
-                        auto &variant = opaque_pipeline_variants_[opaque_pipeline_variant_count_++];
-                        variant.ordinary = pipelines[i];
-                        const auto opaque_result = vkCreateGraphicsPipelines(
-                            device, cache, 1U, &info, allocator,
-                            variant.opaque.put(device, vkDestroyPipeline));
-                        if (opaque_result != VK_SUCCESS) return opaque_result;
-                        context_->set_debug_name(
-                            VK_OBJECT_TYPE_PIPELINE, handle_value(variant.opaque.get()),
-                            omit_fragment ? "prewarmed opaque depth-only model pipeline"
-                                          : "prewarmed Early-Z opaque model pipeline");
-                        if (omit_fragment) continue;
-                        for (const auto surface : {OpaqueSurface::standard, OpaqueSurface::skin}) {
-                            const bool skin = surface == OpaqueSurface::skin;
-                            auto& pipeline = skin ? variant.skin : variant.standard;
-                            values.back() = static_cast<std::uint32_t>(surface);
-                            const auto specialized_result = vkCreateGraphicsPipelines(
-                                device, cache, 1U, &info, allocator, pipeline.put(device, vkDestroyPipeline));
-                            if (specialized_result != VK_SUCCESS) return specialized_result;
-                            context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(pipeline.get()),
-                                skin ? "prewarmed Early-Z opaque skin pipeline"
-                                     : "prewarmed Early-Z standard PBR pipeline");
+                        ordinary->opaque = define_pipeline(info, omit_fragment ? "opaque depth-only model pipeline"
+                                                                               : "Early-Z opaque model pipeline");
+                        if (!omit_fragment) {
+                            values.back() = static_cast<std::uint32_t>(OpaqueSurface::standard);
+                            ordinary->standard = define_pipeline(info, "Early-Z standard PBR pipeline");
+                            values.back() = static_cast<std::uint32_t>(OpaqueSurface::skin);
+                            ordinary->skin = define_pipeline(info, "Early-Z opaque skin pipeline");
                         }
                     }
                 }
             }
-        }
 #endif
-        return result;
-    };
+            return ordinary;
+        };
 
     const VkShaderModule vertex_module =
         cached_shader("cube.vert.spv");
@@ -8167,11 +8068,11 @@ void VulkanRenderer::create_pipeline() {
     };
     const auto create_prepass_variants =
         [this, &depth_stencil, &cached_shader, &model_dynamic_state, &equal_fragment_modules,
-         &editor_model_depth_vertex_input, &create_graphics_pipelines](
+         &editor_model_depth_vertex_input, &define_geometry](
             const VkGraphicsPipelineCreateInfo &source,
-            DeviceObject<VkPipeline> &equal,
-            DeviceObject<VkPipeline> &depth,
-            DeviceObject<VkPipeline> *fade_depth = nullptr) {
+            GraphicsPipeline*& equal,
+            GraphicsPipeline*& depth,
+            GraphicsPipeline** fade_depth = nullptr) {
             VkPipelineDepthStencilStateCreateInfo equal_state = depth_stencil;
             equal_state.depthCompareOp = VK_COMPARE_OP_EQUAL;
             equal_state.depthWriteEnable = VK_FALSE;
@@ -8190,12 +8091,9 @@ void VulkanRenderer::create_pipeline() {
                     }
                 }
             }
-            VK_CHECK(create_graphics_pipelines(context_->device(), pipeline_cache_, 1, &info,
-                                               nullptr, equal.put(context_->device(), vkDestroyPipeline)));
-            context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(equal.get()),
-                                     "prepassed opaque EQUAL color pipeline");
+            equal = define_geometry(info, "prepassed opaque EQUAL color pipeline");
             // Direct and spatial color paths share the same vertex shader.
-            if (depth.get() != VK_NULL_HANDLE) return;
+            if (depth) return;
             VkPipelineMultisampleStateCreateInfo depth_multisampling{};
             if (source.pMultisampleState != nullptr) {
                 depth_multisampling = *source.pMultisampleState;
@@ -8242,15 +8140,9 @@ void VulkanRenderer::create_pipeline() {
                 info.pStages = stages.data();
                 info.pDepthStencilState = &depth_stencil;
                 info.pColorBlendState = &no_color;
-                VK_CHECK(create_graphics_pipelines(context_->device(), pipeline_cache_, 1, &info,
-                    nullptr, depth.put(context_->device(), vkDestroyPipeline)));
-                context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(depth.get()),
-                                        "model alpha and LOD depth coverage pipeline");
+                depth = define_geometry(info, "model alpha and LOD depth coverage pipeline");
                 if (fade_depth != nullptr) {
-                    VK_CHECK(create_graphics_pipelines(context_->device(), pipeline_cache_, 1, &info,
-                        nullptr, fade_depth->put(context_->device(), vkDestroyPipeline)));
-                    context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(fade_depth->get()),
-                                            "model LOD and alpha depth coverage pipeline");
+                    *fade_depth = define_geometry(info, "model LOD and alpha depth coverage pipeline");
                 }
                 return;
             }
@@ -8271,10 +8163,7 @@ void VulkanRenderer::create_pipeline() {
             }
             info.pDepthStencilState = &depth_stencil;
             info.pColorBlendState = &no_color;
-            VK_CHECK(create_graphics_pipelines(context_->device(), pipeline_cache_, 1, &info,
-                                               nullptr, depth.put(context_->device(), vkDestroyPipeline)));
-            context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(depth.get()),
-                                     "opaque depth-only prepass pipeline");
+            depth = define_geometry(info, "opaque depth-only prepass pipeline");
             if (fade_depth != nullptr) {
                 const VkShaderModule coverage = cached_shader("lod_depth.frag.spv");
                 std::array<VkPipelineShaderStageCreateInfo, 4U> coverage_stages{};
@@ -8297,20 +8186,11 @@ void VulkanRenderer::create_pipeline() {
                     .module = coverage, .pName = "main"};
                 info.stageCount = coverage_stage_count;
                 info.pStages = coverage_stages.data();
-                VK_CHECK(create_graphics_pipelines(context_->device(), pipeline_cache_, 1, &info,
-                    nullptr, fade_depth->put(context_->device(), vkDestroyPipeline)));
-                context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(fade_depth->get()),
-                                         "complementary LOD depth coverage pipeline");
+                *fade_depth = define_geometry(info, "complementary LOD depth coverage pipeline");
             }
         };
     create_prepass_variants(pipeline_info, equal_direct_.cubes, depth_geometry_.cubes);
-    VK_CHECK(create_graphics_pipelines(
-        context_->device(),
-        pipeline_cache_,
-        1,
-        &pipeline_info,
-        nullptr,
-        &pipeline_));
+    pipeline_ = define_geometry(pipeline_info, "instancing graphics pipeline");
 
     const char* scene_vertex_shader = "scene.vert.spv";
 #if NANE_EDITOR_ENABLED
@@ -8360,17 +8240,7 @@ void VulkanRenderer::create_pipeline() {
         static_cast<std::uint32_t>(scene_stages.size());
     scene_pipeline_info.pStages = scene_stages.data();
     create_prepass_variants(scene_pipeline_info, equal_direct_.scene, depth_geometry_.scene);
-    VK_CHECK(create_graphics_pipelines(
-        context_->device(),
-        pipeline_cache_,
-        1,
-        &scene_pipeline_info,
-        nullptr,
-        &scene_pipeline_));
-    context_->set_debug_name(
-        VK_OBJECT_TYPE_PIPELINE,
-        handle_value(scene_pipeline_),
-        "shadowed scene graphics pipeline");
+    scene_pipeline_ = define_geometry(scene_pipeline_info, "shadowed scene graphics pipeline");
 #if NANE_EDITOR_ENABLED
     if (authored_scene_enabled_) {
         const VkShaderModule editor_model_vertex_module =
@@ -8403,17 +8273,7 @@ void VulkanRenderer::create_pipeline() {
         editor_model_pipeline_info.pDynamicState = &model_dynamic_state;
         create_prepass_variants(editor_model_pipeline_info, equal_direct_.models,
                                 depth_geometry_.models, &lod_depth_model_);
-        VK_CHECK(create_graphics_pipelines(
-            context_->device(),
-            pipeline_cache_,
-            1U,
-            &editor_model_pipeline_info,
-            nullptr,
-            &editor_model_pipeline_));
-        context_->set_debug_name(
-            VK_OBJECT_TYPE_PIPELINE,
-            handle_value(editor_model_pipeline_),
-            "textured editor model graphics pipeline");
+        editor_model_pipeline_ = define_geometry(editor_model_pipeline_info, "textured editor model graphics pipeline");
 
         if (model_tessellation_enabled_) {
             const VkShaderModule tessellated_vertex =
@@ -8460,13 +8320,7 @@ void VulkanRenderer::create_pipeline() {
                 tessellated_info, equal_direct_.tessellated_models,
                 depth_geometry_.tessellated_models,
                 &lod_depth_tessellated_model_);
-            VK_CHECK(create_graphics_pipelines(
-                context_->device(), pipeline_cache_, 1U, &tessellated_info,
-                nullptr, &tessellated_editor_model_pipeline_));
-            context_->set_debug_name(
-                VK_OBJECT_TYPE_PIPELINE,
-                handle_value(tessellated_editor_model_pipeline_),
-                "tessellated editor model graphics pipeline");
+            tessellated_editor_model_pipeline_ = define_geometry(tessellated_info, "tessellated editor model graphics pipeline");
         }
     }
 #endif
@@ -8482,17 +8336,7 @@ void VulkanRenderer::create_pipeline() {
     terrain_pipeline_info.pVertexInputState = &terrain_vertex_input;
     terrain_pipeline_info.pInputAssemblyState = &terrain_input_assembly;
     create_prepass_variants(terrain_pipeline_info, equal_direct_.terrain, depth_geometry_.terrain);
-    VK_CHECK(create_graphics_pipelines(
-        context_->device(),
-        pipeline_cache_,
-        1,
-        &terrain_pipeline_info,
-        nullptr,
-        &terrain_pipeline_));
-    context_->set_debug_name(
-        VK_OBJECT_TYPE_PIPELINE,
-        handle_value(terrain_pipeline_),
-        "indexed heightfield graphics pipeline");
+    terrain_pipeline_ = define_geometry(terrain_pipeline_info, "indexed heightfield graphics pipeline");
 
     const std::array aa_color_formats{
         aa_color_format,
@@ -8524,14 +8368,14 @@ void VulkanRenderer::create_pipeline() {
         [this, &gi_specialization, &coverage_specialization, &pipeline_info, &aa_rendering_info, &aa_color_blend,
          &spatial_rendering_info, &color_blend, &create_prepass_variants,
          &patch_input_assembly, &tessellation_state, &cached_shader, &model_dynamic_state,
-         &create_graphics_pipelines](
+         &define_geometry](
             const std::filesystem::path &vertex_path, const std::filesystem::path &fragment_path,
             const VkPipelineVertexInputStateCreateInfo &vertex_input_state,
             const VkPipelineInputAssemblyStateCreateInfo &input_assembly_state,
-            const char *const debug_name, DeviceObject<VkPipeline> &equal,
-            DeviceObject<VkPipeline> &depth, const bool temporal = true,
+            const char *const debug_name, GraphicsPipeline*& equal,
+            GraphicsPipeline*& depth, const bool temporal = true,
             const VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
-            DeviceObject<VkPipeline>* const fade_depth = nullptr,
+            GraphicsPipeline** const fade_depth = nullptr,
             const bool tessellated_model = false,
             const bool alpha_to_coverage = false) {
             const VkShaderModule vertex =
@@ -8603,19 +8447,7 @@ void VulkanRenderer::create_pipeline() {
             }
             info.pColorBlendState = temporal ? &aa_color_blend : &color_blend;
             create_prepass_variants(info, equal, depth, fade_depth);
-            DeviceObject<VkPipeline> result;
-            VK_CHECK(create_graphics_pipelines(
-                context_->device(),
-                pipeline_cache_,
-                1,
-                &info,
-                nullptr,
-                result.put(context_->device(), vkDestroyPipeline)));
-            context_->set_debug_name(
-                VK_OBJECT_TYPE_PIPELINE,
-                handle_value(result.get()),
-                debug_name);
-            return result;
+            return define_geometry(info, debug_name);
         };
     aa_pipeline_ = create_aa_geometry_pipeline(
         "cube_aa.vert.spv",
@@ -8775,7 +8607,7 @@ void VulkanRenderer::create_pipeline() {
         .depthAttachmentFormat = swapchain_.depth_format(),
     };
     const auto create_subsurface_geometry_pipeline =
-        [this, &gi_specialization, &pipeline_info, &create_prepass_variants, &create_graphics_pipelines,
+        [this, &gi_specialization, &pipeline_info, &create_prepass_variants, &define_geometry,
          &sss_spatial_rendering, &sss_temporal_rendering,
          &sss_spatial_blend, &sss_temporal_blend,
          &patch_input_assembly, &tessellation_state, &cached_shader, &model_dynamic_state](
@@ -8784,8 +8616,8 @@ void VulkanRenderer::create_pipeline() {
             const VkPipelineVertexInputStateCreateInfo& vertex_input_state,
             const VkPipelineInputAssemblyStateCreateInfo& input_assembly_state,
             const bool temporal,
-            DeviceObject<VkPipeline>& equal,
-            DeviceObject<VkPipeline>& existing_depth,
+            GraphicsPipeline*& equal,
+            GraphicsPipeline*& existing_depth,
             const char* debug_name,
             const bool tessellated_model = false) {
             const VkShaderModule vertex = cached_shader(
@@ -8848,13 +8680,7 @@ void VulkanRenderer::create_pipeline() {
             }
             info.pColorBlendState = temporal ? &sss_temporal_blend : &sss_spatial_blend;
             create_prepass_variants(info, equal, existing_depth);
-            DeviceObject<VkPipeline> result;
-            VK_CHECK(create_graphics_pipelines(
-                context_->device(), pipeline_cache_, 1U, &info, nullptr,
-                result.put(context_->device(), vkDestroyPipeline)));
-            context_->set_debug_name(
-                VK_OBJECT_TYPE_PIPELINE, handle_value(result.get()), debug_name);
-            return result;
+            return define_geometry(info, debug_name);
         };
     subsurface_spatial_.cubes = create_subsurface_geometry_pipeline(
         "cube.vert.spv", "cube_sss.frag.spv", vertex_input, input_assembly,
@@ -8917,20 +8743,18 @@ void VulkanRenderer::create_pipeline() {
     }
 #endif
 
-    const ShaderModule sky_vertex_module =
-        load_shader("sky.vert.spv");
-    const ShaderModule sky_fragment_module =
-        load_shader("sky.frag.spv");
+    const VkShaderModule sky_vertex_module = cached_shader("sky.vert.spv");
+    const VkShaderModule sky_fragment_module = cached_shader("sky.frag.spv");
     std::array<VkPipelineShaderStageCreateInfo, 2> sky_stages{};
     sky_stages[0].sType =
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     sky_stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
-    sky_stages[0].module = sky_vertex_module.get();
+    sky_stages[0].module = sky_vertex_module;
     sky_stages[0].pName = "main";
     sky_stages[1].sType =
         VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     sky_stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
-    sky_stages[1].module = sky_fragment_module.get();
+    sky_stages[1].module = sky_fragment_module;
     sky_stages[1].pName = "main";
 
     VkPipelineVertexInputStateCreateInfo sky_vertex_input{};
@@ -8951,26 +8775,11 @@ void VulkanRenderer::create_pipeline() {
     sky_pipeline_info.pVertexInputState = &sky_vertex_input;
     sky_pipeline_info.pRasterizationState = &sky_rasterization;
     sky_pipeline_info.pDepthStencilState = &sky_depth_stencil;
-    VK_CHECK(vkCreateGraphicsPipelines(
-        context_->device(),
-        pipeline_cache_,
-        1,
-        &sky_pipeline_info,
-        nullptr,
-        &sky_pipeline_));
-    context_->set_debug_name(
-        VK_OBJECT_TYPE_PIPELINE,
-        handle_value(sky_pipeline_),
-        "sky graphics pipeline");
+    sky_pipeline_ = define_pipeline(sky_pipeline_info, "sky graphics pipeline");
 
     VkGraphicsPipelineCreateInfo spatial_sky_info = sky_pipeline_info;
     spatial_sky_info.pNext = &spatial_rendering_info;
-    VK_CHECK(vkCreateGraphicsPipelines(
-        context_->device(), pipeline_cache_, 1, &spatial_sky_info,
-        nullptr, smaa_geometry_.sky.put(context_->device(), vkDestroyPipeline)));
-    context_->set_debug_name(
-        VK_OBJECT_TYPE_PIPELINE, handle_value(smaa_geometry_.sky.get()),
-        "SMAA color-only sky pipeline");
+    smaa_geometry_.sky = define_pipeline(spatial_sky_info, "SMAA color-only sky pipeline");
 
     for (std::size_t index = 0U; index < msaa_samples.size(); ++index) {
         if ((msaa_supported_sample_counts_ & msaa_samples[index]) == 0U) continue;
@@ -8979,65 +8788,37 @@ void VulkanRenderer::create_pipeline() {
         sample_state.sampleShadingEnable = VK_FALSE;
         VkGraphicsPipelineCreateInfo msaa_sky_info = spatial_sky_info;
         msaa_sky_info.pMultisampleState = &sample_state;
-        VK_CHECK(vkCreateGraphicsPipelines(
-            context_->device(), pipeline_cache_, 1U, &msaa_sky_info, nullptr,
-            msaa_geometry_[index].sky.put(context_->device(), vkDestroyPipeline)));
-        context_->set_debug_name(
-            VK_OBJECT_TYPE_PIPELINE, handle_value(msaa_geometry_[index].sky.get()),
-            index == 0U ? "MSAA 2x sky pipeline" : "MSAA 4x sky pipeline");
+        msaa_geometry_[index].sky = define_pipeline(msaa_sky_info, index == 0U ? "MSAA 2x sky pipeline" : "MSAA 4x sky pipeline");
     }
 
-    const ShaderModule aa_sky_fragment_module =
-        load_shader("sky_aa.frag.spv");
+    const VkShaderModule aa_sky_fragment_module = cached_shader("sky_aa.frag.spv");
     std::array<VkPipelineShaderStageCreateInfo, 2> aa_sky_stages =
         sky_stages;
-    aa_sky_stages[1].module = aa_sky_fragment_module.get();
+    aa_sky_stages[1].module = aa_sky_fragment_module;
     VkGraphicsPipelineCreateInfo aa_sky_pipeline_info =
         sky_pipeline_info;
     aa_sky_pipeline_info.pNext = &aa_rendering_info;
     aa_sky_pipeline_info.pStages = aa_sky_stages.data();
     aa_sky_pipeline_info.pColorBlendState = &aa_color_blend;
-    VK_CHECK(vkCreateGraphicsPipelines(
-        context_->device(),
-        pipeline_cache_,
-        1,
-        &aa_sky_pipeline_info,
-        nullptr,
-        aa_sky_pipeline_.put(context_->device(), vkDestroyPipeline)));
-    context_->set_debug_name(
-        VK_OBJECT_TYPE_PIPELINE,
-        handle_value(aa_sky_pipeline_.get()),
-        "AA sky graphics pipeline");
+    aa_sky_pipeline_ = define_pipeline(aa_sky_pipeline_info, "AA sky graphics pipeline");
 
-    const ShaderModule sss_sky_fragment_module =
-        load_shader("sky_sss.frag.spv");
+    const VkShaderModule sss_sky_fragment_module = cached_shader("sky_sss.frag.spv");
     auto sss_sky_stages = sky_stages;
-    sss_sky_stages[1].module = sss_sky_fragment_module.get();
+    sss_sky_stages[1].module = sss_sky_fragment_module;
     VkGraphicsPipelineCreateInfo sss_spatial_sky_info = sky_pipeline_info;
     sss_spatial_sky_info.pNext = &sss_spatial_rendering;
     sss_spatial_sky_info.pStages = sss_sky_stages.data();
     sss_spatial_sky_info.pColorBlendState = &sss_spatial_blend;
-    VK_CHECK(vkCreateGraphicsPipelines(
-        context_->device(), pipeline_cache_, 1U, &sss_spatial_sky_info,
-        nullptr, subsurface_spatial_.sky.put(context_->device(), vkDestroyPipeline)));
-    context_->set_debug_name(
-        VK_OBJECT_TYPE_PIPELINE, handle_value(subsurface_spatial_.sky.get()),
-        "SSS spatial sky pipeline");
+    subsurface_spatial_.sky = define_pipeline(sss_spatial_sky_info, "SSS spatial sky pipeline");
 
-    const ShaderModule sss_temporal_sky_fragment_module =
-        load_shader("sky_aa_sss.frag.spv");
+    const VkShaderModule sss_temporal_sky_fragment_module = cached_shader("sky_aa_sss.frag.spv");
     auto sss_temporal_sky_stages = sky_stages;
-    sss_temporal_sky_stages[1].module = sss_temporal_sky_fragment_module.get();
+    sss_temporal_sky_stages[1].module = sss_temporal_sky_fragment_module;
     VkGraphicsPipelineCreateInfo sss_temporal_sky_info = sky_pipeline_info;
     sss_temporal_sky_info.pNext = &sss_temporal_rendering;
     sss_temporal_sky_info.pStages = sss_temporal_sky_stages.data();
     sss_temporal_sky_info.pColorBlendState = &sss_temporal_blend;
-    VK_CHECK(vkCreateGraphicsPipelines(
-        context_->device(), pipeline_cache_, 1U, &sss_temporal_sky_info,
-        nullptr, subsurface_temporal_.sky.put(context_->device(), vkDestroyPipeline)));
-    context_->set_debug_name(
-        VK_OBJECT_TYPE_PIPELINE, handle_value(subsurface_temporal_.sky.get()),
-        "SSS temporal sky pipeline");
+    subsurface_temporal_.sky = define_pipeline(sss_temporal_sky_info, "SSS temporal sky pipeline");
 
 #if NANE_EDITOR_ENABLED
     if (authored_scene_enabled_) {
@@ -9083,13 +8864,7 @@ void VulkanRenderer::create_pipeline() {
             info.pStages = stages.data();
             info.pDepthStencilState = &depth;
             info.pColorBlendState = &blend;
-            DeviceObject<VkPipeline> result;
-            VK_CHECK(vkCreateGraphicsPipelines(
-                context_->device(), pipeline_cache_, 1U, &info, nullptr,
-                result.put(context_->device(), vkDestroyPipeline)));
-            context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE,
-                                     handle_value(result.get()), name);
-            return result;
+            return define_pipeline(info, name);
         };
         const auto create_water = [&](VkGraphicsPipelineCreateInfo info, const char* shader,
                                       const char* name, bool subsurface = false) {
@@ -9258,13 +9033,7 @@ void VulkanRenderer::create_pipeline() {
                 info.pDepthStencilState = &depth;
                 info.pColorBlendState = &blend;
                 info.pDynamicState = &model_dynamic_state;
-                DeviceObject<VkPipeline> result;
-                VK_CHECK(vkCreateGraphicsPipelines(
-                    context_->device(), pipeline_cache_, 1U, &info, nullptr,
-                    result.put(context_->device(), vkDestroyPipeline)));
-                context_->set_debug_name(
-                    VK_OBJECT_TYPE_PIPELINE, handle_value(result.get()), debug_name);
-                return result;
+                return define_pipeline(info, debug_name);
             };
         const auto create_transparent_pair =
             [&](TransparentModelPipelines& target,
@@ -9364,38 +9133,26 @@ void VulkanRenderer::create_pipeline() {
     shadow_pipeline_info.pInputAssemblyState = &terrain_input_assembly;
     shadow_pipeline_info.pRasterizationState = &shadow_rasterization;
     shadow_pipeline_info.pColorBlendState = &shadow_color_blend;
-    const ShaderModule terrain_shadow_vertex_module =
-        load_shader("terrain_shadow.vert.spv");
+    const VkShaderModule terrain_shadow_vertex_module = cached_shader("terrain_shadow.vert.spv");
     const VkPipelineShaderStageCreateInfo terrain_shadow_stage{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
         .stage = VK_SHADER_STAGE_VERTEX_BIT,
-        .module = terrain_shadow_vertex_module.get(),
+        .module = terrain_shadow_vertex_module,
         .pName = "main",
     };
     VkGraphicsPipelineCreateInfo terrain_shadow_pipeline_info =
         shadow_pipeline_info;
     terrain_shadow_pipeline_info.pStages = &terrain_shadow_stage;
-    VK_CHECK(vkCreateGraphicsPipelines(
-        context_->device(),
-        pipeline_cache_,
-        1,
-        &terrain_shadow_pipeline_info,
-        nullptr,
-        &terrain_shadow_pipeline_));
-    context_->set_debug_name(
-        VK_OBJECT_TYPE_PIPELINE,
-        handle_value(terrain_shadow_pipeline_),
-        "simplified heightfield shadow pipeline");
+    terrain_shadow_pipeline_ = define_pipeline(terrain_shadow_pipeline_info, "simplified heightfield shadow pipeline");
 
     VkPipelineVertexInputStateCreateInfo scene_shadow_vertex_input =
         vertex_input;
     scene_shadow_vertex_input.vertexAttributeDescriptionCount = 1U;
-    const ShaderModule scene_shadow_vertex_module =
-        load_shader("shadow.vert.spv");
+    const VkShaderModule scene_shadow_vertex_module = cached_shader("shadow.vert.spv");
     const VkPipelineShaderStageCreateInfo scene_shadow_stage{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
         .stage = VK_SHADER_STAGE_VERTEX_BIT,
-        .module = scene_shadow_vertex_module.get(),
+        .module = scene_shadow_vertex_module,
         .pName = "main",
     };
     VkGraphicsPipelineCreateInfo scene_shadow_pipeline_info =
@@ -9404,27 +9161,15 @@ void VulkanRenderer::create_pipeline() {
     scene_shadow_pipeline_info.pVertexInputState =
         &scene_shadow_vertex_input;
     scene_shadow_pipeline_info.pInputAssemblyState = &input_assembly;
-    VK_CHECK(vkCreateGraphicsPipelines(
-        context_->device(),
-        pipeline_cache_,
-        1,
-        &scene_shadow_pipeline_info,
-        nullptr,
-        &scene_shadow_pipeline_));
-    context_->set_debug_name(
-        VK_OBJECT_TYPE_PIPELINE,
-        handle_value(scene_shadow_pipeline_),
-        "PBR demo sample shadow pipeline");
+    scene_shadow_pipeline_ = define_pipeline(scene_shadow_pipeline_info, "PBR demo sample shadow pipeline");
 
 #if NANE_EDITOR_ENABLED
-    const auto authored_shadow_shader = load_shader("editor_shadow.vert.spv");
+    const auto authored_shadow_shader = cached_shader("editor_shadow.vert.spv");
     auto authored_shadow_stage = terrain_shadow_stage;
-    authored_shadow_stage.module = authored_shadow_shader.get();
+    authored_shadow_stage.module = authored_shadow_shader;
     auto authored_shadow_info = scene_shadow_pipeline_info;
     authored_shadow_info.pStages = &authored_shadow_stage;
-    VK_CHECK(vkCreateGraphicsPipelines(
-        context_->device(), pipeline_cache_, 1, &authored_shadow_info, nullptr,
-        authored_shadow_pipeline_.put(context_->device(), vkDestroyPipeline)));
+    authored_shadow_pipeline_ = define_pipeline(authored_shadow_info, "authored cube shadow pipeline");
     auto model_shadow_input = editor_model_vertex_input;
     model_shadow_input.vertexAttributeDescriptionCount = 3U;
     const auto model_shadow_shader = cached_shader("editor_model_shadow.vert.spv");
@@ -9440,33 +9185,28 @@ void VulkanRenderer::create_pipeline() {
     model_shadow_info.stageCount = static_cast<std::uint32_t>(model_shadow_stages.size());
     model_shadow_info.pStages = model_shadow_stages.data();
     model_shadow_info.pDynamicState = &model_dynamic_state;
-    VK_CHECK(create_graphics_pipelines(
-        context_->device(), pipeline_cache_, 1, &model_shadow_info, nullptr,
-        model_shadow_pipeline_.put(context_->device(), vkDestroyPipeline)));
+    model_shadow_pipeline_ = define_geometry(model_shadow_info, "imported model shadow pipeline");
     if (model_tessellation_enabled_) {
-        const ShaderModule model_shadow_vertex =
-            load_shader("editor_model_tess_shadow.vert.spv");
-        const ShaderModule model_shadow_control =
-            load_shader("editor_model_tess_shadow.tesc.spv");
-        const ShaderModule model_shadow_evaluation =
-            load_shader("editor_model_tess_shadow.tese.spv");
+        const VkShaderModule model_shadow_vertex = cached_shader("editor_model_tess_shadow.vert.spv");
+        const VkShaderModule model_shadow_control = cached_shader("editor_model_tess_shadow.tesc.spv");
+        const VkShaderModule model_shadow_evaluation = cached_shader("editor_model_tess_shadow.tese.spv");
         const std::array model_tess_shadow_stages{
             VkPipelineShaderStageCreateInfo{
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 .stage = VK_SHADER_STAGE_VERTEX_BIT,
-                .module = model_shadow_vertex.get(),
+                .module = model_shadow_vertex,
                 .pName = "main",
             },
             VkPipelineShaderStageCreateInfo{
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 .stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
-                .module = model_shadow_control.get(),
+                .module = model_shadow_control,
                 .pName = "main",
             },
             VkPipelineShaderStageCreateInfo{
                 .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                 .stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-                .module = model_shadow_evaluation.get(),
+                .module = model_shadow_evaluation,
                 .pName = "main",
             },
         };
@@ -9478,20 +9218,7 @@ void VulkanRenderer::create_pipeline() {
         model_shadow_info.pVertexInputState = &model_shadow_tess_input;
         model_shadow_info.pInputAssemblyState = &patch_input_assembly;
         model_shadow_info.pTessellationState = &tessellation_state;
-        VK_CHECK(vkCreateGraphicsPipelines(
-            context_->device(), pipeline_cache_, 1, &model_shadow_info, nullptr,
-            tessellated_model_shadow_pipeline_.put(
-                context_->device(), vkDestroyPipeline)));
-    }
-    context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(authored_shadow_pipeline_.get()),
-                             "authored cube shadow pipeline");
-    context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(model_shadow_pipeline_.get()),
-                             "imported model shadow pipeline");
-    if (tessellated_model_shadow_pipeline_.get() != VK_NULL_HANDLE) {
-        context_->set_debug_name(
-            VK_OBJECT_TYPE_PIPELINE,
-            handle_value(tessellated_model_shadow_pipeline_.get()),
-            "tessellated imported model shadow pipeline");
+        tessellated_model_shadow_pipeline_ = define_pipeline(model_shadow_info, "tessellated imported model shadow pipeline");
     }
 #endif
 
@@ -9535,7 +9262,7 @@ void VulkanRenderer::create_pipeline() {
             VK_COLOR_COMPONENT_A_BIT,
     };
     const auto create_fullscreen_pipeline =
-        [this, &gi_specialization, fullscreen_vertex_module, &sky_vertex_input, &input_assembly,
+        [&define_pipeline, &gi_specialization, fullscreen_vertex_module, &sky_vertex_input, &input_assembly,
          &viewport_state, &fullscreen_rasterization, &multisampling, &no_depth_stencil,
          &dynamic_state, &cached_shader](
             const std::filesystem::path &fragment_path, const VkFormat output_format,
@@ -9591,19 +9318,7 @@ void VulkanRenderer::create_pipeline() {
                 .pDynamicState = &dynamic_state,
                 .layout = layout,
             };
-            VkPipeline result = VK_NULL_HANDLE;
-            VK_CHECK(vkCreateGraphicsPipelines(
-                context_->device(),
-                pipeline_cache_,
-                1,
-                &info,
-                nullptr,
-                &result));
-            context_->set_debug_name(
-                VK_OBJECT_TYPE_PIPELINE,
-                handle_value(result),
-                debug_name);
-            return result;
+            return define_pipeline(info, debug_name);
         };
 
     if (fog_supported_) {
@@ -9612,46 +9327,35 @@ void VulkanRenderer::create_pipeline() {
         fog_blend_attachment.colorWriteMask =
             VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT;
 #if NANE_EDITOR_ENABLED
-        if (transparent_wboit_.models.get()) {
-            wboit_composite_ = DeviceObject<VkPipeline>(context_->device(),
-                create_fullscreen_pipeline("wboit_composite.frag.spv", aa_color_format, post_process_pipeline_layout_,
-                    fog_blend_attachment, VK_FORMAT_UNDEFINED, "Composite weighted transparency"), vkDestroyPipeline);
+        if (transparent_wboit_.models) {
+            wboit_composite_ = create_fullscreen_pipeline("wboit_composite.frag.spv", aa_color_format, post_process_pipeline_layout_,
+                    fog_blend_attachment, VK_FORMAT_UNDEFINED, "Composite weighted transparency");
         }
         auto particle_blend = fog_blend_attachment;
         particle_blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
-        particle_pipeline_ = DeviceObject<VkPipeline>(context_->device(),
-            create_fullscreen_pipeline("particle.frag.spv", aa_color_format, effect_layout_.get(), particle_blend,
-                VK_FORMAT_UNDEFINED, "Particle billboards", cached_shader("particle.vert.spv")), vkDestroyPipeline);
+        particle_pipeline_ = create_fullscreen_pipeline("particle.frag.spv", aa_color_format, effect_layout_.get(), particle_blend,
+                VK_FORMAT_UNDEFINED, "Particle billboards", cached_shader("particle.vert.spv"));
         const VkVertexInputBindingDescription binding{0, sizeof(glm::vec4), VK_VERTEX_INPUT_RATE_INSTANCE};
         const VkVertexInputAttributeDescription attribute{0, 0, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
         const VkPipelineVertexInputStateCreateInfo input{.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
             .vertexBindingDescriptionCount = 1, .pVertexBindingDescriptions = &binding,
             .vertexAttributeDescriptionCount = 1, .pVertexAttributeDescriptions = &attribute};
-        cpu_particle_pipeline_ = DeviceObject<VkPipeline>(context_->device(),
-            create_fullscreen_pipeline("particle.frag.spv", aa_color_format, effect_layout_.get(), particle_blend,
-                VK_FORMAT_UNDEFINED, "CPU particle billboards", cached_shader("cpu_particle.vert.spv"), &input), vkDestroyPipeline);
-        decal_pipeline_ = DeviceObject<VkPipeline>(context_->device(),
-            create_fullscreen_pipeline("projected_decal.frag.spv", aa_color_format, effect_layout_.get(), fog_blend_attachment,
-                VK_FORMAT_UNDEFINED, "Projected decals"), vkDestroyPipeline);
+        cpu_particle_pipeline_ = create_fullscreen_pipeline("particle.frag.spv", aa_color_format, effect_layout_.get(), particle_blend,
+                VK_FORMAT_UNDEFINED, "CPU particle billboards", cached_shader("cpu_particle.vert.spv"), &input);
+        decal_pipeline_ = create_fullscreen_pipeline("projected_decal.frag.spv", aa_color_format, effect_layout_.get(), fog_blend_attachment,
+                VK_FORMAT_UNDEFINED, "Projected decals");
 #endif
-        cloud_pipeline_ = DeviceObject<VkPipeline>(context_->device(),
-            create_fullscreen_pipeline("clouds.frag.spv", aa_color_format, post_process_pipeline_layout_,
-                fog_blend_attachment, VK_FORMAT_UNDEFINED, "Volumetric clouds"), vkDestroyPipeline);
-        rain_pipeline_ = DeviceObject<VkPipeline>(context_->device(),
-            create_fullscreen_pipeline("rain.frag.spv", aa_color_format, post_process_pipeline_layout_,
-                fog_blend_attachment, VK_FORMAT_UNDEFINED, "Wind-driven rain", cached_shader("rain.vert.spv")), vkDestroyPipeline);
-        fog_pipeline_ = DeviceObject<VkPipeline>(
-            context_->device(),
-            create_fullscreen_pipeline(
+        cloud_pipeline_ = create_fullscreen_pipeline("clouds.frag.spv", aa_color_format, post_process_pipeline_layout_,
+                fog_blend_attachment, VK_FORMAT_UNDEFINED, "Volumetric clouds");
+        rain_pipeline_ = create_fullscreen_pipeline("rain.frag.spv", aa_color_format, post_process_pipeline_layout_,
+                fog_blend_attachment, VK_FORMAT_UNDEFINED, "Wind-driven rain", cached_shader("rain.vert.spv"));
+        fog_pipeline_ = create_fullscreen_pipeline(
                 "fog.frag.spv", aa_color_format, post_process_pipeline_layout_,
-                fog_blend_attachment, VK_FORMAT_UNDEFINED, "Atmospheric height fog"),
-            vkDestroyPipeline);
+                fog_blend_attachment, VK_FORMAT_UNDEFINED, "Atmospheric height fog");
     }
     if (lens_supported_) {
-        lens_pipeline_ = DeviceObject<VkPipeline>(context_->device(),
-            create_fullscreen_pipeline("camera_lens.frag.spv", aa_color_format, post_process_pipeline_layout_,
-                post_blend_attachment, VK_FORMAT_UNDEFINED, "Camera lens and underwater color"),
-            vkDestroyPipeline);
+        lens_pipeline_ = create_fullscreen_pipeline("camera_lens.frag.spv", aa_color_format, post_process_pipeline_layout_,
+                post_blend_attachment, VK_FORMAT_UNDEFINED, "Camera lens and underwater color");
     }
     constexpr std::array<const char*, 4> edge_shader_paths{
         "smaa_edge_low.frag.spv",
@@ -9671,20 +9375,14 @@ void VulkanRenderer::create_pipeline() {
         "smaa_blend_high.frag.spv",
         "smaa_blend_ultra.frag.spv",
     };
-    subsurface_horizontal_pipeline_ = DeviceObject<VkPipeline>(
-        context_->device(),
-        create_fullscreen_pipeline(
+    subsurface_horizontal_pipeline_ = create_fullscreen_pipeline(
             "subsurface_blur.frag.spv", aa_color_format,
             subsurface_pipeline_layout_, post_blend_attachment,
-            VK_FORMAT_UNDEFINED, "SSS horizontal diffusion"),
-        vkDestroyPipeline);
-    subsurface_vertical_pipeline_ = DeviceObject<VkPipeline>(
-        context_->device(),
-        create_fullscreen_pipeline(
+            VK_FORMAT_UNDEFINED, "SSS horizontal diffusion");
+    subsurface_vertical_pipeline_ = create_fullscreen_pipeline(
             "subsurface_blur_vertical.frag.spv", aa_color_format,
             subsurface_pipeline_layout_, post_blend_attachment,
-            VK_FORMAT_UNDEFINED, "SSS vertical diffusion and composition"),
-        vkDestroyPipeline);
+            VK_FORMAT_UNDEFINED, "SSS vertical diffusion and composition");
     for (std::size_t index = 0;
          index < smaa_edge_pipelines_.size();
          ++index) {
@@ -9795,12 +9493,9 @@ void VulkanRenderer::create_pipeline() {
         post_blend_attachment,
         VK_FORMAT_UNDEFINED,
         "FSR 3 composite pipeline");
-    tonemap_pipeline_ = DeviceObject<VkPipeline>(
-        context_->device(),
-        create_fullscreen_pipeline("tonemap.frag.spv", swapchain_.color_format(),
+    tonemap_pipeline_ = create_fullscreen_pipeline("tonemap.frag.spv", swapchain_.color_format(),
                                    post_process_pipeline_layout_, post_blend_attachment,
-                                   VK_FORMAT_UNDEFINED, "HDR display mapping"),
-        vkDestroyPipeline);
+                                   VK_FORMAT_UNDEFINED, "HDR display mapping");
     const auto create_exposure_pipeline = [this](
                                              const char* shader_path,
                                              DeviceObject<VkPipeline>& destination,
@@ -9892,7 +9587,7 @@ void VulkanRenderer::create_pipeline() {
         };
         const VkFormat ui_color_format = swapchain_.color_format();
         const auto build_ui_pipeline =
-            [&](const VkFormat depth_format, DeviceObject<VkPipeline>& target, const char* debug_name) {
+            [&](const VkFormat depth_format, GraphicsPipeline*& target, const char* debug_name) {
                 const VkPipelineRenderingCreateInfo rendering_info{
                     .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
                     .colorAttachmentCount = 1U,
@@ -9914,15 +9609,7 @@ void VulkanRenderer::create_pipeline() {
                     .pDynamicState = &dynamic_state,
                     .layout = game_ui_pipeline_layout_.get(),
                 };
-                VK_CHECK(vkCreateGraphicsPipelines(
-                    context_->device(),
-                    pipeline_cache_,
-                    1U,
-                    &pipeline_info,
-                    nullptr,
-                    target.put(context_->device(), vkDestroyPipeline)));
-                context_->set_debug_name(
-                    VK_OBJECT_TYPE_PIPELINE, handle_value(target.get()), debug_name);
+                target = define_pipeline(pipeline_info, debug_name);
             };
         build_ui_pipeline(
             swapchain_.depth_format(),
@@ -9974,58 +9661,47 @@ void VulkanRenderer::create_pipeline() {
 }
 
 void VulkanRenderer::destroy_pipeline() noexcept {
+    graphics_pipelines_.clear();
+    pipeline_shaders_.clear();
 #if NANE_EDITOR_ENABLED
-    grass_pipeline_variants_ = {};
-    grass_pipeline_variant_count_ = 0;
-    opaque_pipeline_variants_ = {};
-    opaque_pipeline_variant_count_ = 0;
-#endif
-#if NANE_EDITOR_ENABLED
-    cpu_particle_pipeline_.reset();
-    particle_pipeline_.reset();
-    decal_pipeline_.reset();
+    cpu_particle_pipeline_ = nullptr;
+    particle_pipeline_ = nullptr;
+    decal_pipeline_ = nullptr;
     effect_layout_.reset();
 #endif
-    lens_pipeline_.reset();
-    cloud_pipeline_.reset();
-    rain_pipeline_.reset();
-    fog_pipeline_.reset();
+    lens_pipeline_ = nullptr;
+    cloud_pipeline_ = nullptr;
+    rain_pipeline_ = nullptr;
+    fog_pipeline_ = nullptr;
     for (std::size_t index = 0U; index < msaa_geometry_.size(); ++index) {
         msaa_geometry_[index] = {};
         depth_msaa_geometry_[index] = {};
         equal_msaa_[index] = {};
-        lod_depth_msaa_model_[index].reset();
-        lod_depth_msaa_tessellated_model_[index].reset();
+        lod_depth_msaa_model_[index] = {};
+        lod_depth_msaa_tessellated_model_[index] = {};
     }
-    subsurface_horizontal_pipeline_.reset();
-    subsurface_vertical_pipeline_.reset();
+    subsurface_horizontal_pipeline_ = nullptr;
+    subsurface_vertical_pipeline_ = nullptr;
     subsurface_spatial_ = {};
     subsurface_temporal_ = {};
     equal_subsurface_spatial_ = {};
     equal_subsurface_temporal_ = {};
     depth_geometry_ = {};
     depth_temporal_geometry_ = {};
-    lod_depth_model_.reset();
-    lod_depth_temporal_model_.reset();
-    lod_depth_tessellated_model_.reset();
-    lod_depth_temporal_tessellated_model_.reset();
+    lod_depth_model_ = {};
+    lod_depth_temporal_model_ = {};
+    lod_depth_tessellated_model_ = {};
+    lod_depth_temporal_tessellated_model_ = {};
     equal_direct_ = {};
     equal_spatial_ = {};
     equal_temporal_ = {};
     exposure_adapt_pipeline_.reset();
     exposure_histogram_pipeline_.reset();
-    tonemap_pipeline_.reset();
-    authored_shadow_pipeline_.reset();
-    model_shadow_pipeline_.reset();
-    tessellated_model_shadow_pipeline_.reset();
-    for (auto* const pipeline : {
-             &smaa_geometry_.cubes, &smaa_geometry_.scene,
-             &smaa_geometry_.models,
-             &smaa_geometry_.tessellated_models,
-             &smaa_geometry_.terrain,
-             &smaa_geometry_.sky}) {
-        pipeline->reset();
-    }
+    tonemap_pipeline_ = nullptr;
+    authored_shadow_pipeline_ = {};
+    model_shadow_pipeline_ = {};
+    tessellated_model_shadow_pipeline_ = {};
+    smaa_geometry_ = {};
     if (compute_pipeline_ != VK_NULL_HANDLE) {
         vkDestroyPipeline(context_->device(), compute_pipeline_, nullptr);
         compute_pipeline_ = VK_NULL_HANDLE;
@@ -10036,45 +9712,16 @@ void VulkanRenderer::destroy_pipeline() noexcept {
         compute_pipeline_layout_ = VK_NULL_HANDLE;
     }
 #if NANE_EDITOR_ENABLED
-    game_ui_direct_pipeline_.reset();
-    game_ui_post_pipeline_.reset();
+    game_ui_direct_pipeline_ = nullptr;
+    game_ui_post_pipeline_ = nullptr;
 #endif
-    if (hud_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(context_->device(), hud_pipeline_, nullptr);
-        hud_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (fsr_composite_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(
-            context_->device(), fsr_composite_pipeline_, nullptr);
-        fsr_composite_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (smaa_neighborhood_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(
-            context_->device(),
-            smaa_neighborhood_pipeline_,
-            nullptr);
-        smaa_neighborhood_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (smaa_blurred_neighborhood_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(
-            context_->device(),
-            smaa_blurred_neighborhood_pipeline_,
-            nullptr);
-        smaa_blurred_neighborhood_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (motion_blur_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(context_->device(), motion_blur_pipeline_, nullptr);
-        motion_blur_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (motion_blur_reconstructed_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(
-            context_->device(), motion_blur_reconstructed_pipeline_, nullptr);
-        motion_blur_reconstructed_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (motion_blur_hdr_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(context_->device(), motion_blur_hdr_pipeline_, nullptr);
-        motion_blur_hdr_pipeline_ = VK_NULL_HANDLE;
-    }
+    hud_pipeline_ = nullptr;
+    fsr_composite_pipeline_ = nullptr;
+    smaa_neighborhood_pipeline_ = nullptr;
+    smaa_blurred_neighborhood_pipeline_ = nullptr;
+    motion_blur_pipeline_ = nullptr;
+    motion_blur_reconstructed_pipeline_ = nullptr;
+    motion_blur_hdr_pipeline_ = nullptr;
     if (motion_tile_max_pipeline_ != VK_NULL_HANDLE) {
         vkDestroyPipeline(context_->device(), motion_tile_max_pipeline_, nullptr);
         motion_tile_max_pipeline_ = VK_NULL_HANDLE;
@@ -10083,95 +9730,42 @@ void VulkanRenderer::destroy_pipeline() noexcept {
         vkDestroyPipeline(context_->device(), motion_neighbor_max_pipeline_, nullptr);
         motion_neighbor_max_pipeline_ = VK_NULL_HANDLE;
     }
-    if (smaa_temporal_resolve_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(
-            context_->device(), smaa_temporal_resolve_pipeline_, nullptr);
-        smaa_temporal_resolve_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (smaa_neighborhood_history_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(
-            context_->device(), smaa_neighborhood_history_pipeline_, nullptr);
-        smaa_neighborhood_history_pipeline_ = VK_NULL_HANDLE;
-    }
-    for (auto& pipeline : smaa_blend_pipelines_) {
-        if (pipeline != VK_NULL_HANDLE) {
-            vkDestroyPipeline(context_->device(), pipeline, nullptr);
-            pipeline = VK_NULL_HANDLE;
-        }
-    }
-    for (auto& pipeline : smaa_edge_pipelines_) {
-        if (pipeline != VK_NULL_HANDLE) {
-            vkDestroyPipeline(context_->device(), pipeline, nullptr);
-            pipeline = VK_NULL_HANDLE;
-        }
-    }
-    for (auto& pipeline : smaa_blurred_edge_pipelines_) {
-        if (pipeline != VK_NULL_HANDLE) {
-            vkDestroyPipeline(context_->device(), pipeline, nullptr);
-            pipeline = VK_NULL_HANDLE;
-        }
-    }
-    aa_sky_pipeline_.reset();
-    smaa_geometry_.ocean.reset();
-    ocean_pipeline_.reset();
-    aa_ocean_pipeline_.reset();
+    smaa_temporal_resolve_pipeline_ = nullptr;
+    smaa_neighborhood_history_pipeline_ = nullptr;
+    smaa_blend_pipelines_ = {};
+    smaa_edge_pipelines_ = {};
+    smaa_blurred_edge_pipelines_ = {};
+    aa_sky_pipeline_ = {};
+    smaa_geometry_.ocean = {};
+    ocean_pipeline_ = {};
+    aa_ocean_pipeline_ = {};
 #if NANE_EDITOR_ENABLED
-    aa_editor_model_pipeline_.reset();
-    aa_tessellated_editor_model_pipeline_.reset();
-    transparent_wboit_.reset();
-    wboit_composite_.reset();
-    transparent_direct_.reset();
-    transparent_spatial_.reset();
-    transparent_temporal_.reset();
-    transparent_subsurface_spatial_.reset();
-    transparent_subsurface_temporal_.reset();
+    aa_editor_model_pipeline_ = {};
+    aa_tessellated_editor_model_pipeline_ = {};
+    transparent_wboit_ = {};
+    wboit_composite_ = nullptr;
+    transparent_direct_ = {};
+    transparent_spatial_ = {};
+    transparent_temporal_ = {};
+    transparent_subsurface_spatial_ = {};
+    transparent_subsurface_temporal_ = {};
     for (auto& transparent : transparent_msaa_) {
-        transparent.reset();
+        transparent = {};
     }
 #endif
-    aa_scene_pipeline_.reset();
-    aa_terrain_pipeline_.reset();
-    aa_pipeline_.reset();
-    if (sky_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(context_->device(), sky_pipeline_, nullptr);
-        sky_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (terrain_shadow_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(
-            context_->device(), terrain_shadow_pipeline_, nullptr);
-        terrain_shadow_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (scene_shadow_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(
-            context_->device(), scene_shadow_pipeline_, nullptr);
-        scene_shadow_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (scene_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(context_->device(), scene_pipeline_, nullptr);
-        scene_pipeline_ = VK_NULL_HANDLE;
-    }
+    aa_scene_pipeline_ = {};
+    aa_terrain_pipeline_ = {};
+    aa_pipeline_ = {};
+    sky_pipeline_ = nullptr;
+    terrain_shadow_pipeline_ = nullptr;
+    scene_shadow_pipeline_ = nullptr;
+    scene_pipeline_ = nullptr;
 #if NANE_EDITOR_ENABLED
-    if (tessellated_editor_model_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(
-            context_->device(), tessellated_editor_model_pipeline_, nullptr);
-        tessellated_editor_model_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (editor_model_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(
-            context_->device(),
-            editor_model_pipeline_,
-            nullptr);
-        editor_model_pipeline_ = VK_NULL_HANDLE;
-    }
+    tessellated_editor_model_pipeline_ = nullptr;
+    editor_model_pipeline_ = nullptr;
 #endif
-    if (terrain_pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(context_->device(), terrain_pipeline_, nullptr);
-        terrain_pipeline_ = VK_NULL_HANDLE;
-    }
-    if (pipeline_ != VK_NULL_HANDLE) {
-        vkDestroyPipeline(context_->device(), pipeline_, nullptr);
-        pipeline_ = VK_NULL_HANDLE;
-    }
+    terrain_pipeline_ = nullptr;
+    pipeline_ = nullptr;
     if (pipeline_layout_ != VK_NULL_HANDLE) {
         vkDestroyPipelineLayout(context_->device(), pipeline_layout_, nullptr);
         pipeline_layout_ = VK_NULL_HANDLE;
@@ -10264,6 +9858,11 @@ bool VulkanRenderer::draw_frame(
     VK_CHECK(vkWaitForFences(
         context_->device(), 1, &frame.fence, VK_TRUE, UINT64_MAX));
     timings.fence_wait_ms = milliseconds(begin, Clock::now());
+    if (mode_ == RunMode::instancing) {
+        const auto capacity = static_cast<std::uint32_t>(instance_buffer_.size() / sizeof(InstanceData));
+        if (instancing_count_ > capacity)
+            prepare_instance_buffer(std::max(instancing_count_, std::min(max_instance_capacity_, capacity * 2U)));
+    }
     complete_screenshot(frame);
     read_gpu_timestamps(frame, timings);
     read_gpu_visibility(frame);
@@ -10416,6 +10015,10 @@ bool VulkanRenderer::draw_frame(
     const VkResult present =
         !present_surface ? VK_SUCCESS : vkQueuePresentKHR(context_->present_queue(), &present_info);
     timings.present_ms = milliseconds(begin, Clock::now());
+    if (first_present_pending_ && present_surface && (present == VK_SUCCESS || present == VK_SUBOPTIMAL_KHR)) {
+        first_present_pending_ = false;
+        trace_startup("first frame presented");
+    }
     if (present == VK_ERROR_OUT_OF_DATE_KHR ||
         present == VK_SUBOPTIMAL_KHR ||
         resize_requested_) {
@@ -10960,17 +10563,17 @@ void VulkanRenderer::record_commands(
          &set_viewport,
          active_depth_prepass](
             const VkExtent2D extent,
-            const VkPipeline cube_pipeline,
-            const VkPipeline scene_pipeline,
-            const VkPipeline editor_model_pipeline,
-            const VkPipeline tessellated_editor_model_pipeline,
-            const VkPipeline terrain_pipeline,
-            const VkPipeline sky_pipeline,
+            GraphicsPipeline* const cube_pipeline,
+            GraphicsPipeline* const scene_pipeline,
+            GraphicsPipeline* const editor_model_pipeline,
+            GraphicsPipeline* const tessellated_editor_model_pipeline,
+            GraphicsPipeline* const terrain_pipeline,
+            GraphicsPipeline* const sky_pipeline,
             const WaterPipelines* water_pipelines,
             const bool depth_only = false,
             const TransparentModelPipelines* const transparent_pipelines = nullptr,
-            const VkPipeline depth_write_editor_model_pipeline = VK_NULL_HANDLE,
-            const VkPipeline depth_write_tessellated_editor_model_pipeline = VK_NULL_HANDLE) {
+            GraphicsPipeline* const depth_write_editor_model_pipeline = nullptr,
+            GraphicsPipeline* const depth_write_tessellated_editor_model_pipeline = nullptr) {
 #if !NANE_EDITOR_ENABLED
             static_cast<void>(editor_model_pipeline);
             static_cast<void>(tessellated_editor_model_pipeline);
@@ -10978,6 +10581,57 @@ void VulkanRenderer::record_commands(
             static_cast<void>(depth_write_editor_model_pipeline);
             static_cast<void>(depth_write_tessellated_editor_model_pipeline);
 #endif
+            const bool instancing = mode_ == RunMode::instancing;
+            bool draw_sky = !depth_only && !instancing;
+            bool draw_terrain = !instancing && fixture_ != RenderFixture::material_spheres &&
+                                fixture_ != RenderFixture::subsurface_profiles;
+#if NANE_EDITOR_ENABLED
+            draw_sky &= !authored_scene_enabled_ || editor_sky_visible_;
+            draw_terrain &= !authored_scene_enabled_ || editor_terrain_visible_;
+            const auto& model_draws = gpu_visibility_active_ ? editor_model_draws_ : visible_model_draws_;
+            const bool include_models = !depth_only || active_depth_prepass == DepthPrepass::full;
+            const auto skip_model_prepass = [&](const EditorModelDraw& draw, bool strand_hair) {
+                return strand_hair || (is_msaa(anti_aliasing_.method) && (draw.coverage & material_coverage_alpha_mask_bit));
+            };
+            const auto select_model_pipeline = [&](bool tessellated, bool skip_prepass, const EditorModelDraw& draw) {
+                auto* base = tessellated ? tessellated_editor_model_pipeline : editor_model_pipeline;
+                auto* write = tessellated ? depth_write_tessellated_editor_model_pipeline : depth_write_editor_model_pipeline;
+                return model_geometry_pipeline(!depth_only && skip_prepass && write ? write : base, draw);
+            };
+#endif
+            auto* primary = instancing ? cube_pipeline : scene_pipeline;
+            if (!primary->ready()) {
+                // Only on first use of this attachment/prepass configuration.
+                // A streamed or edited material can still compile on its first bind.
+                std::vector<GraphicsPipeline*> pending;
+                const auto add = [&](GraphicsPipeline* pipeline) {
+                    if (pipeline && !pipeline->ready() && std::ranges::find(pending, pipeline) == pending.end())
+                        pending.push_back(pipeline);
+                };
+                add(primary);
+                if (draw_sky) add(sky_pipeline);
+                if (draw_terrain) add(terrain_pipeline);
+#if NANE_EDITOR_ENABLED
+                if (authored_scene_enabled_ && !instancing) {
+                    if (!depth_only && editor_ocean_visible_) add(water_pipelines->ocean);
+                    if (!depth_only && inland_water_count_) add(water_pipelines->inland);
+                    if (include_models) for (const auto& draw : model_draws) {
+                        const bool tessellated = model_tessellation_enabled_ && draw.tessellation.enabled();
+                        if (draw.coverage & material_coverage_transparent_mask) {
+                            if (transparent_pipelines)
+                                add(tessellated ? transparent_pipelines->tessellated_models : transparent_pipelines->models);
+                        } else {
+                            const auto& material = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index].material;
+                            const bool skip = skip_model_prepass(draw, material.model == MaterialModel::strand_hair);
+                            if (!depth_only || !skip) add(select_model_pipeline(tessellated, skip, draw));
+                        }
+                    }
+                }
+#endif
+                run_loading_job([&] {
+                    parallel_for_jobs(pending.size(), [&](std::size_t i) { pending[i]->compile(); }, 8U);
+                }, []() noexcept { SDL_PumpEvents(); });
+            }
             set_viewport(extent);
             const VkDescriptorSet descriptor_set =
                 mode_ == RunMode::instancing
@@ -10992,12 +10646,7 @@ void VulkanRenderer::record_commands(
                 &descriptor_set,
                 0,
                 nullptr);
-            vkCmdBindPipeline(
-                command_buffer,
-                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                mode_ == RunMode::instancing
-                    ? cube_pipeline
-                    : scene_pipeline);
+            primary->bind(command_buffer);
             vkCmdPushConstants(
                 command_buffer,
                 pipeline_layout_,
@@ -11008,7 +10657,7 @@ void VulkanRenderer::record_commands(
             const VkDeviceSize vertex_offset = 0;
 #if NANE_EDITOR_ENABLED
             struct ModelDrawState {
-                VkPipeline pipeline = VK_NULL_HANDLE;
+                GraphicsPipeline* pipeline = nullptr;
                 VkDescriptorSet material_set = VK_NULL_HANDLE;
                 std::size_t asset_bind_key = std::numeric_limits<std::size_t>::max();
                 std::size_t tessellation_asset = std::numeric_limits<std::size_t>::max();
@@ -11018,7 +10667,7 @@ void VulkanRenderer::record_commands(
                 [this, command_buffer, &frame, extent, vertex_offset](
                     const EditorModelDraw& draw,
                     const std::size_t draw_index,
-                    const VkPipeline desired_pipeline,
+                    GraphicsPipeline* const desired_pipeline,
                     const VkCullModeFlags cull_mode,
                     const bool tessellated_draw,
                     const bool interleave_masked_lods,
@@ -11036,10 +10685,7 @@ void VulkanRenderer::record_commands(
                     }
                     vkCmdSetCullMode(command_buffer, cull_mode);
                     if (desired_pipeline != state.pipeline) {
-                        vkCmdBindPipeline(
-                            command_buffer,
-                            VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            desired_pipeline);
+                        desired_pipeline->bind(command_buffer);
                         state.pipeline = desired_pipeline;
                     }
                     const auto coverage = (draw.coverage & material_coverage_detail_aa_bit) &&
@@ -11195,17 +10841,8 @@ void VulkanRenderer::record_commands(
                     0,
                     0);
             } else {
-                bool draw_terrain = fixture_ != RenderFixture::material_spheres &&
-                    fixture_ != RenderFixture::subsurface_profiles;
-#if NANE_EDITOR_ENABLED
-                draw_terrain =
-                    draw_terrain && (!authored_scene_enabled_ || editor_terrain_visible_);
-#endif
                 const auto emit_terrain = [&]() {
-                    vkCmdBindPipeline(
-                        command_buffer,
-                        VK_PIPELINE_BIND_POINT_GRAPHICS,
-                        terrain_pipeline);
+                    terrain_pipeline->bind(command_buffer);
                     const VkBuffer terrain_vertex_buffer =
                         terrain_vertex_buffer_.handle();
                     vkCmdBindVertexBuffers(
@@ -11259,10 +10896,6 @@ void VulkanRenderer::record_commands(
                             command_buffer, cube_index_count, frame.scene_cube_count, 0U, 0,
                             frame.scene_color_first_instance + frame.scene_ground_count);
                     }
-                    const auto &model_draws =
-                        gpu_visibility_active_ ? editor_model_draws_ : visible_model_draws_;
-                    const bool include_models =
-                        !depth_only || active_depth_prepass == DepthPrepass::full;
                     ModelDrawState opaque_draw_state{};
                     const bool profile = profile_hair_ && !depth_only && frame.timestamp_queries != VK_NULL_HANDLE;
                     for (std::uint32_t coverage_pass = 0U; coverage_pass < (profile ? 3U : 2U); ++coverage_pass) {
@@ -11289,10 +10922,7 @@ void VulkanRenderer::record_commands(
                                     editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
                                 const bool is_strand_hair =
                                     submesh.material.model == MaterialModel::strand_hair;
-                                const bool skip_depth_prepass_for_draw =
-                                    is_strand_hair ||
-                                    (is_msaa(anti_aliasing_.method) &&
-                                     (draw.coverage & material_coverage_alpha_mask_bit) != 0U);
+                                const bool skip_depth_prepass_for_draw = skip_model_prepass(draw, is_strand_hair);
                                 if (depth_only && skip_depth_prepass_for_draw) {
                                     continue;
                                 }
@@ -11306,18 +10936,7 @@ void VulkanRenderer::record_commands(
                                 const bool tessellated_draw =
                                     model_tessellation_enabled_ &&
                                     draw.tessellation.enabled();
-                                const VkPipeline base_pipeline = tessellated_draw
-                                    ? (!depth_only && skip_depth_prepass_for_draw &&
-                                               depth_write_tessellated_editor_model_pipeline != VK_NULL_HANDLE
-                                           ? depth_write_tessellated_editor_model_pipeline
-                                           : tessellated_editor_model_pipeline)
-                                    : (!depth_only && skip_depth_prepass_for_draw &&
-                                               depth_write_editor_model_pipeline != VK_NULL_HANDLE
-                                           ? depth_write_editor_model_pipeline
-                                           : editor_model_pipeline);
-                                const VkPipeline desired_pipeline = model_geometry_pipeline(
-                                    base_pipeline,
-                                    draw);
+                                auto* desired_pipeline = select_model_pipeline(tessellated_draw, skip_depth_prepass_for_draw, draw);
                                 const VkCullModeFlags cull_mode =
                                     (draw.coverage & material_coverage_two_sided_bit) != 0U
                                         ? VK_CULL_MODE_NONE
@@ -11383,38 +11002,25 @@ void VulkanRenderer::record_commands(
                     emit_terrain();
                 }
             }
-            bool draw_sky = mode_ != RunMode::instancing;
-#if NANE_EDITOR_ENABLED
-            draw_sky =
-                draw_sky &&
-                (!authored_scene_enabled_ ||
-                 editor_sky_visible_);
-#endif
-            if (draw_sky && !depth_only) {
+            if (draw_sky) {
                 // Fill the background before compositing translucent water.
-                vkCmdBindPipeline(
-                    command_buffer,
-                    VK_PIPELINE_BIND_POINT_GRAPHICS,
-                    sky_pipeline);
+                sky_pipeline->bind(command_buffer);
                 vkCmdDraw(command_buffer, 3, 1, 0, 0);
             }
 #if NANE_EDITOR_ENABLED
             if (!depth_only && mode_ != RunMode::instancing &&
                 authored_scene_enabled_ && editor_ocean_visible_) {
-                vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                  water_pipelines->ocean.get());
+                water_pipelines->ocean->bind(command_buffer);
                 vkCmdDraw(command_buffer, 3, 1, 0, 0);
             }
             if (!depth_only && mode_ != RunMode::instancing && authored_scene_enabled_ && inland_water_count_) {
-                vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, water_pipelines->inland.get());
+                water_pipelines->inland->bind(command_buffer);
                 vkCmdDraw(command_buffer, inland_grid_vertices, inland_water_count_, 0, 0);
             }
             if (!depth_only && mode_ != RunMode::instancing &&
                 authored_scene_enabled_ &&
                 transparent_pipelines != nullptr &&
-                transparent_pipelines->models.get() != VK_NULL_HANDLE) {
-                const auto& model_draws =
-                    gpu_visibility_active_ ? editor_model_draws_ : visible_model_draws_;
+                transparent_pipelines->models != nullptr) {
                 transparent_draw_order_.clear();
                 const auto instance_world_bounds =
                     [this](const std::uint32_t src_instance) noexcept -> Bounds {
@@ -11534,10 +11140,10 @@ void VulkanRenderer::record_commands(
                         const bool tessellated_draw =
                             model_tessellation_enabled_ &&
                             draw.tessellation.enabled() &&
-                            transparent_pipelines->tessellated_models.get() != VK_NULL_HANDLE;
-                        const VkPipeline desired_pipeline = tessellated_draw
-                            ? transparent_pipelines->tessellated_models.get()
-                            : transparent_pipelines->models.get();
+                            transparent_pipelines->tessellated_models != nullptr;
+                        GraphicsPipeline* const desired_pipeline = tessellated_draw
+                            ? transparent_pipelines->tessellated_models
+                            : transparent_pipelines->models;
                         if (is_strand_hair) {
                             record_model_draw(
                                 draw,
@@ -11587,12 +11193,12 @@ void VulkanRenderer::record_commands(
         };
 
     const auto prepassed_pipeline = [active_depth_prepass](
-                                        VkPipeline normal,
-                                        const DeviceObject<VkPipeline> &equal,
+                                        GraphicsPipeline* normal,
+                                        GraphicsPipeline* equal,
                                         bool imported_model = false) {
         return active_depth_prepass != DepthPrepass::off &&
                        (!imported_model || active_depth_prepass == DepthPrepass::full)
-                   ? equal.get() : normal;
+                   ? equal : normal;
     };
     const auto record_depth_prepass = [&](VkImage image, VkImageView view, VkExtent2D extent,
                                          bool temporal) {
@@ -11619,20 +11225,20 @@ void VulkanRenderer::record_commands(
             : temporal ? depth_temporal_geometry_ : depth_geometry_;
         vkCmdBeginRendering(command_buffer, &rendering);
         const auto model_depth = lod_fade_actual() != LodFadePattern::off
-            ? (multisampled ? lod_depth_msaa_model_[sample_index].get()
-                            : temporal ? lod_depth_temporal_model_.get()
-                                       : lod_depth_model_.get())
-            : pipelines.models.get();
+            ? (multisampled ? lod_depth_msaa_model_[sample_index]
+                            : temporal ? lod_depth_temporal_model_
+                                       : lod_depth_model_)
+            : pipelines.models;
         const auto tessellated_model_depth =
             lod_fade_actual() != LodFadePattern::off
             ? (multisampled
-                   ? lod_depth_msaa_tessellated_model_[sample_index].get()
+                   ? lod_depth_msaa_tessellated_model_[sample_index]
                    : temporal
-                   ? lod_depth_temporal_tessellated_model_.get()
-                   : lod_depth_tessellated_model_.get())
-            : pipelines.tessellated_models.get();
-        draw_geometry(extent, pipelines.cubes.get(), pipelines.scene.get(), model_depth,
-                      tessellated_model_depth, pipelines.terrain.get(),
+                   ? lod_depth_temporal_tessellated_model_
+                   : lod_depth_tessellated_model_)
+            : pipelines.tessellated_models;
+        draw_geometry(extent, pipelines.cubes, pipelines.scene, model_depth,
+                      tessellated_model_depth, pipelines.terrain,
                       VK_NULL_HANDLE, VK_NULL_HANDLE, true);
         vkCmdEndRendering(command_buffer);
         // STORE/LOAD crosses dynamic rendering instances: make depth writes
@@ -11686,7 +11292,7 @@ void VulkanRenderer::record_commands(
         (bloom_enabled_ || camera_focus_state_.active || underwater || shore_reflections > 0.0F);
     bool weighted_transparency = false;
 #if NANE_EDITOR_ENABLED
-    weighted_transparency = use_wboit_ && wboit_composite_.get() && !transparent_model_draw_indices_.empty() &&
+    weighted_transparency = use_wboit_ && wboit_composite_ && !transparent_model_draw_indices_.empty() &&
         mode_ == RunMode::scene && !is_msaa(anti_aliasing_.method) && anti_aliasing_.method != AntiAliasingMethod::fsr3 &&
         !is_temporal_smaa(anti_aliasing_) && motion_blur_mode_actual() == MotionBlurMode::off &&
         subsurface_mode_actual() != SubsurfaceMode::full_resolution;
@@ -11742,14 +11348,11 @@ void VulkanRenderer::record_commands(
          command_buffer,
          &aa_resources,
          &post_process_push](
-            const VkPipeline pipeline,
+            GraphicsPipeline* pipeline,
             const PostProcessPushConstants* const override_push = nullptr) {
             const auto& push = override_push != nullptr
                 ? *override_push : post_process_push;
-            vkCmdBindPipeline(
-                command_buffer,
-                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                pipeline);
+            pipeline->bind(command_buffer);
             vkCmdBindDescriptorSets(
                 command_buffer,
                 VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -11875,10 +11478,7 @@ void VulkanRenderer::record_commands(
                     ? static_cast<std::uint32_t>(anti_aliasing_.smaa_mode)
                     : 0U,
             };
-            vkCmdBindPipeline(
-                command_buffer,
-                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                hud_pipeline_);
+            hud_pipeline_->bind(command_buffer);
             vkCmdPushConstants(
                 command_buffer,
                 hud_pipeline_layout_,
@@ -11907,9 +11507,9 @@ void VulkanRenderer::record_commands(
                 game_ui_pipeline_layout_.get() == VK_NULL_HANDLE) {
                 return;
             }
-            const VkPipeline pipeline = direct_pass
-                ? game_ui_direct_pipeline_.get()
-                : game_ui_post_pipeline_.get();
+            GraphicsPipeline* pipeline = direct_pass
+                ? game_ui_direct_pipeline_
+                : game_ui_post_pipeline_;
             if (pipeline == VK_NULL_HANDLE) {
                 return;
             }
@@ -11920,10 +11520,7 @@ void VulkanRenderer::record_commands(
                 game_ui_sdf_enabled_ ? 1.0F : 0.0F,
                 1.15F,
             };
-            vkCmdBindPipeline(
-                command_buffer,
-                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                pipeline);
+            pipeline->bind(command_buffer);
             vkCmdBindDescriptorSets(
                 command_buffer,
                 VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -12313,30 +11910,30 @@ void VulkanRenderer::record_commands(
                 ? equal_subsurface_temporal_ : equal_subsurface_spatial_;
             draw_geometry(
                 current_render_extent_,
-                prepassed_pipeline(pipelines.cubes.get(), equal.cubes),
-                prepassed_pipeline(pipelines.scene.get(), equal.scene),
+                prepassed_pipeline(pipelines.cubes, equal.cubes),
+                prepassed_pipeline(pipelines.scene, equal.scene),
 #if NANE_EDITOR_ENABLED
                 authored_scene_enabled_
-                    ? prepassed_pipeline(pipelines.models.get(), equal.models, true)
-                    : prepassed_pipeline(pipelines.scene.get(), equal.scene),
+                    ? prepassed_pipeline(pipelines.models, equal.models, true)
+                    : prepassed_pipeline(pipelines.scene, equal.scene),
                 authored_scene_enabled_
                     ? prepassed_pipeline(
-                          pipelines.tessellated_models.get(),
+                          pipelines.tessellated_models,
                           equal.tessellated_models, true)
-                    : prepassed_pipeline(pipelines.scene.get(), equal.scene),
+                    : prepassed_pipeline(pipelines.scene, equal.scene),
 #else
-                prepassed_pipeline(pipelines.scene.get(), equal.scene),
-                prepassed_pipeline(pipelines.scene.get(), equal.scene),
+                prepassed_pipeline(pipelines.scene, equal.scene),
+                prepassed_pipeline(pipelines.scene, equal.scene),
 #endif
 #if NANE_EDITOR_ENABLED
-                prepassed_pipeline(pipelines.terrain.get(), equal.terrain),
-                pipelines.sky.get(), &pipelines.ocean, false,
+                prepassed_pipeline(pipelines.terrain, equal.terrain),
+                pipelines.sky, &pipelines.ocean, false,
                 &(temporal ? transparent_subsurface_temporal_ : transparent_subsurface_spatial_),
-                (authored_scene_enabled_ ? pipelines.models : pipelines.scene).get(),
-                (authored_scene_enabled_ ? pipelines.tessellated_models : pipelines.scene).get());
+                (authored_scene_enabled_ ? pipelines.models : pipelines.scene),
+                (authored_scene_enabled_ ? pipelines.tessellated_models : pipelines.scene));
 #else
-                prepassed_pipeline(pipelines.terrain.get(), equal.terrain),
-                pipelines.sky.get(), &pipelines.ocean, false, nullptr);
+                prepassed_pipeline(pipelines.terrain, equal.terrain),
+                pipelines.sky, &pipelines.ocean, false, nullptr);
 #endif
         } else {
             const auto& pipelines = multisampled
@@ -12346,27 +11943,27 @@ void VulkanRenderer::record_commands(
                 : temporal ? equal_temporal_ : equal_spatial_;
             draw_geometry(
                 current_render_extent_,
-                prepassed_pipeline((temporal ? aa_pipeline_ : pipelines.cubes).get(), equal.cubes),
-                prepassed_pipeline((temporal ? aa_scene_pipeline_ : pipelines.scene).get(), equal.scene),
+                prepassed_pipeline((temporal ? aa_pipeline_ : pipelines.cubes), equal.cubes),
+                prepassed_pipeline((temporal ? aa_scene_pipeline_ : pipelines.scene), equal.scene),
 #if NANE_EDITOR_ENABLED
                 authored_scene_enabled_
-                    ? prepassed_pipeline((temporal ? aa_editor_model_pipeline_ : pipelines.models).get(), equal.models, true)
-                    : prepassed_pipeline((temporal ? aa_scene_pipeline_ : pipelines.scene).get(), equal.scene),
+                    ? prepassed_pipeline((temporal ? aa_editor_model_pipeline_ : pipelines.models), equal.models, true)
+                    : prepassed_pipeline((temporal ? aa_scene_pipeline_ : pipelines.scene), equal.scene),
                 authored_scene_enabled_
                     ? prepassed_pipeline(
                           (temporal
                                ? aa_tessellated_editor_model_pipeline_
-                               : pipelines.tessellated_models).get(),
+                               : pipelines.tessellated_models),
                           equal.tessellated_models, true)
                     : prepassed_pipeline(
-                          (temporal ? aa_scene_pipeline_ : pipelines.scene).get(),
+                          (temporal ? aa_scene_pipeline_ : pipelines.scene),
                           equal.scene),
 #else
-                prepassed_pipeline((temporal ? aa_scene_pipeline_ : pipelines.scene).get(), equal.scene),
-                prepassed_pipeline((temporal ? aa_scene_pipeline_ : pipelines.scene).get(), equal.scene),
+                prepassed_pipeline((temporal ? aa_scene_pipeline_ : pipelines.scene), equal.scene),
+                prepassed_pipeline((temporal ? aa_scene_pipeline_ : pipelines.scene), equal.scene),
 #endif
-                prepassed_pipeline((temporal ? aa_terrain_pipeline_ : pipelines.terrain).get(), equal.terrain),
-                (temporal ? aa_sky_pipeline_ : pipelines.sky).get(),
+                prepassed_pipeline((temporal ? aa_terrain_pipeline_ : pipelines.terrain), equal.terrain),
+                (temporal ? aa_sky_pipeline_ : pipelines.sky),
 #if NANE_EDITOR_ENABLED
                 &(temporal ? aa_ocean_pipeline_ : pipelines.ocean),
                 false,
@@ -12374,11 +11971,11 @@ void VulkanRenderer::record_commands(
                     ? transparent_msaa_[sample_index]
                     : (temporal ? transparent_temporal_ : weighted_transparency ? transparent_wboit_ : transparent_spatial_)),
                 authored_scene_enabled_
-                    ? (temporal ? aa_editor_model_pipeline_ : pipelines.models).get()
-                    : (temporal ? aa_scene_pipeline_ : pipelines.scene).get(),
+                    ? (temporal ? aa_editor_model_pipeline_ : pipelines.models)
+                    : (temporal ? aa_scene_pipeline_ : pipelines.scene),
                 authored_scene_enabled_
-                    ? (temporal ? aa_tessellated_editor_model_pipeline_ : pipelines.tessellated_models).get()
-                    : (temporal ? aa_scene_pipeline_ : pipelines.scene).get());
+                    ? (temporal ? aa_tessellated_editor_model_pipeline_ : pipelines.tessellated_models)
+                    : (temporal ? aa_scene_pipeline_ : pipelines.scene));
 #else
                 &(temporal ? aa_ocean_pipeline_ : pipelines.ocean),
                 false,
@@ -12441,14 +12038,14 @@ void VulkanRenderer::record_commands(
             };
             finish(aa_resources.fsr_output, aa_resources.fsr_output_layout);
             finish(aa_resources.smaa_weights, aa_resources.weights_layout);
-            record_depth_effect(command_buffer, aa_resources, current_render_extent_, wboit_composite_.get(), {}, false);
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_, wboit_composite_, {}, false);
         }
 #endif
         if (scene_effects_active) {
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, VK_NULL_HANDLE, {}, false);
         }
         if (clouds_active()) {
-            record_depth_effect(command_buffer, aa_resources, current_render_extent_, cloud_pipeline_.get(), {}, false);
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_, cloud_pipeline_, {}, false);
         }
         if (fog_active()) {
             const FogPushConstants push{
@@ -12463,12 +12060,12 @@ void VulkanRenderer::record_commands(
                     1.0F / static_cast<float>(current_render_extent_.height), fog_settings_.maximum_opacity,
                     lighting_settings_.dynamic ? fog_settings_.sun_scattering : 0.0F),
             };
-            record_depth_effect(command_buffer, aa_resources, current_render_extent_, fog_pipeline_.get(),
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_, fog_pipeline_,
                 std::as_bytes(std::span{&push, 1U}), false);
         }
         if (rain_active()) {
             const auto drops = static_cast<std::uint32_t>(18'000.0F * weather_.rainfall());
-            record_depth_effect(command_buffer, aa_resources, current_render_extent_, rain_pipeline_.get(), {}, false, 6, drops + 1);
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_, rain_pipeline_, {}, false, 6, drops + 1);
         }
         if (lens_active) {
             const float focal_length = 0.012F / std::tan(glm::radians(vertical_fov_degrees_) * 0.5F);
@@ -12487,7 +12084,7 @@ void VulkanRenderer::record_commands(
 #endif
                 {static_cast<float>(std::fmod(ocean_time_seconds_, 640.0)), shore_reflections, 0, 0}
             }};
-            record_depth_effect(command_buffer, aa_resources, current_render_extent_, lens_pipeline_.get(),
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_, lens_pipeline_,
                 std::as_bytes(std::span{push}), true);
         }
 #if NANE_EDITOR_ENABLED
@@ -12820,7 +12417,7 @@ void VulkanRenderer::record_commands(
                     ? smaa_blurred_neighborhood_pipeline_
                     : smaa_neighborhood_pipeline_)
             : anti_aliasing_.method == AntiAliasingMethod::fsr3 ? fsr_composite_pipeline_
-                                                                 : tonemap_pipeline_.get());
+                                                                 : tonemap_pipeline_);
         if (motion_blur_at_display && frame.timestamp_queries != VK_NULL_HANDLE) {
             vkCmdWriteTimestamp2(
                 command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
@@ -13341,9 +12938,8 @@ bool VulkanRenderer::set_anti_aliasing(const AntiAliasingMethod method) noexcept
         return false;
     }
     if (method == AntiAliasingMethod::fsr3 &&
-        (!fsr3_upscaler_.available() ||
-         (motion_blur_settings_.mode != MotionBlurMode::off &&
-          anti_aliasing_.fsr3_quality != Fsr3Quality::native_aa))) {
+        ((motion_blur_settings_.mode != MotionBlurMode::off &&
+          anti_aliasing_.fsr3_quality != Fsr3Quality::native_aa) || !fsr3_upscaler_.activate())) {
         return false;
     }
     if (method == AntiAliasingMethod::smaa &&
@@ -13682,8 +13278,8 @@ void VulkanRenderer::create_game_ui_resources() {
 }
 
 void VulkanRenderer::destroy_game_ui_resources() noexcept {
-    game_ui_direct_pipeline_.reset();
-    game_ui_post_pipeline_.reset();
+    game_ui_direct_pipeline_ = nullptr;
+    game_ui_post_pipeline_ = nullptr;
     game_ui_pipeline_layout_.reset();
     game_ui_set_ = VK_NULL_HANDLE;
     game_ui_pool_.reset();

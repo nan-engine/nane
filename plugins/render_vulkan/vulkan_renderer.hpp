@@ -1,5 +1,9 @@
 #pragma once
 
+#include "graphics_pipeline.hpp"
+
+#include <deque>
+
 #include "renderer.hpp"
 
 #include "asset_preparation.hpp"
@@ -690,28 +694,8 @@ private:
         OpaqueSurface opaque_surface = OpaqueSurface::generic;
         std::uint8_t lod = 0;
     };
-    [[nodiscard]] VkPipeline model_geometry_pipeline(
-        VkPipeline ordinary, const EditorModelDraw &draw) const;
-
-    struct GrassPipelineVariant {
-        // Observer: the ordinary pipeline is owned by this VulkanRenderer. Variants
-        // retire before those owners when swapchain pipelines are rebuilt.
-        VkPipeline ordinary = VK_NULL_HANDLE;
-        DeviceObject<VkPipeline> grass{};
-    };
-    std::array<GrassPipelineVariant, 96> grass_pipeline_variants_{};
-    std::size_t grass_pipeline_variant_count_ = 0;
-
-    struct OpaquePipelineVariant {
-        // Observer: the ordinary pipeline is owned by this VulkanRenderer. Variants
-        // retire before those owners when swapchain pipelines are rebuilt.
-        VkPipeline ordinary = VK_NULL_HANDLE;
-        DeviceObject<VkPipeline> opaque{};
-        DeviceObject<VkPipeline> standard{};
-        DeviceObject<VkPipeline> skin{};
-    };
-    std::array<OpaquePipelineVariant, 128> opaque_pipeline_variants_{};
-    std::size_t opaque_pipeline_variant_count_ = 0;
+    [[nodiscard]] GraphicsPipeline* model_geometry_pipeline(
+        GraphicsPipeline* ordinary, const EditorModelDraw& draw) const;
 
     struct EditorTextureAsset {
         glm::vec3 average_linear{1};
@@ -769,6 +753,7 @@ private:
     [[nodiscard]] bool validate_pipeline_cache_data(
         std::span<const std::byte> data) const noexcept;
     void create_scene_resources();
+    void prepare_instance_buffer(std::uint32_t count);
     void destroy_scene_resources() noexcept;
     void create_sky_texture();
     void create_shadow_map();
@@ -783,7 +768,7 @@ private:
     void create_display_mapping_resources();
     void destroy_display_mapping_resources() noexcept;
     void record_depth_effect(VkCommandBuffer command_buffer, AntiAliasingFrameResources& resources,
-        VkExtent2D extent, VkPipeline pipeline, std::span<const std::byte> constants, bool sample_color,
+        VkExtent2D extent, GraphicsPipeline* pipeline, std::span<const std::byte> constants, bool sample_color,
         std::uint32_t vertices = 3, std::uint32_t instances = 1);
     void record_auto_exposure(
         VkCommandBuffer command_buffer,
@@ -918,8 +903,8 @@ private:
     glm::vec4 baked_shadow_layer_{}, baked_shadow_sun_{};
     bool cloud_shadow_valid_ = false;
     void record_cloud_cache(VkCommandBuffer command, FrameContext& frame);
-    DeviceObject<VkPipeline> cloud_pipeline_{};
-    DeviceObject<VkPipeline> rain_pipeline_{};
+    GraphicsPipeline* cloud_pipeline_{};
+    GraphicsPipeline* rain_pipeline_{};
     bool rain_sheltered_ = false;
     float shelter_refresh_ = 0;
     glm::vec3 shelter_origin_{};
@@ -956,13 +941,13 @@ private:
     DeviceObject<VkPipeline> voxel_geometry_pipeline_{}, voxel_light_pipeline_{}, voxel_probe_pipeline_{};
     DeviceObject<VkPipeline> local_light_cluster_pipeline_{};
     DeviceObject<VkImageView> voxel_storage_view_{};
-    DeviceObject<VkPipeline> tonemap_pipeline_{};
-    DeviceObject<VkPipeline> fog_pipeline_{};
-    DeviceObject<VkPipeline> lens_pipeline_{};
+    GraphicsPipeline* tonemap_pipeline_{};
+    GraphicsPipeline* fog_pipeline_{};
+    GraphicsPipeline* lens_pipeline_{};
     DeviceObject<VkPipeline> exposure_histogram_pipeline_{};
     DeviceObject<VkPipeline> exposure_adapt_pipeline_{};
-    DeviceObject<VkPipeline> subsurface_horizontal_pipeline_{};
-    DeviceObject<VkPipeline> subsurface_vertical_pipeline_{};
+    GraphicsPipeline* subsurface_horizontal_pipeline_{};
+    GraphicsPipeline* subsurface_vertical_pipeline_{};
     GpuBuffer exposure_state_buffer_{};
     GpuTexture exposure_value_{};
     VkImageLayout exposure_value_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -1022,68 +1007,66 @@ private:
 #endif
     std::uint32_t frame_index_ = 0;
     bool resize_requested_ = false;
+    bool first_present_pending_ = true;
     VkDescriptorSetLayout descriptor_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout pipeline_layout_ = VK_NULL_HANDLE;
-    VkPipeline pipeline_ = VK_NULL_HANDLE;
-    VkPipeline scene_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline terrain_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline sky_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline scene_shadow_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline terrain_shadow_pipeline_ = VK_NULL_HANDLE;
-    DeviceObject<VkPipeline> authored_shadow_pipeline_{};
-    DeviceObject<VkPipeline> model_shadow_pipeline_{};
-    DeviceObject<VkPipeline> tessellated_model_shadow_pipeline_{};
+    std::vector<std::pair<std::filesystem::path, ShaderModule>> pipeline_shaders_;
+    // All GraphicsPipeline* fields observe this table, rebuilt after GPU retirement.
+    std::deque<GraphicsPipeline> graphics_pipelines_;
+    GraphicsPipeline* pipeline_ = nullptr;
+    GraphicsPipeline* scene_pipeline_ = nullptr;
+    GraphicsPipeline* terrain_pipeline_ = nullptr;
+    GraphicsPipeline* sky_pipeline_ = nullptr;
+    GraphicsPipeline* scene_shadow_pipeline_ = nullptr;
+    GraphicsPipeline* terrain_shadow_pipeline_ = nullptr;
+    GraphicsPipeline* authored_shadow_pipeline_{};
+    GraphicsPipeline* model_shadow_pipeline_{};
+    GraphicsPipeline* tessellated_model_shadow_pipeline_{};
     VkImageLayout shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
-    DeviceObject<VkPipeline> aa_pipeline_{};
-    DeviceObject<VkPipeline> aa_scene_pipeline_{};
+    GraphicsPipeline* aa_pipeline_{};
+    GraphicsPipeline* aa_scene_pipeline_{};
 #if NANE_EDITOR_ENABLED
-    VkPipeline editor_model_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline tessellated_editor_model_pipeline_ = VK_NULL_HANDLE;
-    DeviceObject<VkPipeline> aa_editor_model_pipeline_{};
-    DeviceObject<VkPipeline> aa_tessellated_editor_model_pipeline_{};
+    GraphicsPipeline* editor_model_pipeline_ = nullptr;
+    GraphicsPipeline* tessellated_editor_model_pipeline_ = nullptr;
+    GraphicsPipeline* aa_editor_model_pipeline_{};
+    GraphicsPipeline* aa_tessellated_editor_model_pipeline_{};
 #endif
-    DeviceObject<VkPipeline> aa_terrain_pipeline_{};
-    DeviceObject<VkPipeline> aa_sky_pipeline_{};
+    GraphicsPipeline* aa_terrain_pipeline_{};
+    GraphicsPipeline* aa_sky_pipeline_{};
     std::filesystem::path ocean_shader_directory_{};
     struct WaterPipelines {
-        DeviceObject<VkPipeline> ocean{}, inland{};
-        void reset() noexcept { ocean.reset(); inland.reset(); }
+        GraphicsPipeline* ocean{};
+        GraphicsPipeline* inland{};
     };
     WaterPipelines ocean_pipeline_{}, aa_ocean_pipeline_{};
-    // Spatial AA needs only HDR color; temporal AA additionally writes motion
-    // and depth. Prewarm both paths so switching methods does not compile.
+    // Temporal passes also write motion and depth.
     struct SpatialPipelines {
-        DeviceObject<VkPipeline> cubes{};
-        DeviceObject<VkPipeline> scene{};
-        DeviceObject<VkPipeline> models{};
-        DeviceObject<VkPipeline> tessellated_models{};
-        DeviceObject<VkPipeline> terrain{};
-        DeviceObject<VkPipeline> sky{};
+        GraphicsPipeline* cubes{};
+        GraphicsPipeline* scene{};
+        GraphicsPipeline* models{};
+        GraphicsPipeline* tessellated_models{};
+        GraphicsPipeline* terrain{};
+        GraphicsPipeline* sky{};
         WaterPipelines ocean{};
     } smaa_geometry_{};
-    // All variants are prewarmed and retire with the other swapchain pipelines.
     // Depth-only variants use the exact corresponding color-pass vertex module.
     SpatialPipelines depth_geometry_{}, depth_temporal_geometry_{};
-    DeviceObject<VkPipeline> lod_depth_model_{}, lod_depth_temporal_model_{};
-    DeviceObject<VkPipeline> lod_depth_tessellated_model_{},
-        lod_depth_temporal_tessellated_model_{};
+    GraphicsPipeline* lod_depth_model_{};
+    GraphicsPipeline* lod_depth_temporal_model_{};
+    GraphicsPipeline* lod_depth_tessellated_model_{};
+    GraphicsPipeline* lod_depth_temporal_tessellated_model_{};
     SpatialPipelines equal_direct_{}, equal_spatial_{}, equal_temporal_{};
     std::array<SpatialPipelines, 2> msaa_geometry_{};
     std::array<SpatialPipelines, 2> depth_msaa_geometry_{};
     std::array<SpatialPipelines, 2> equal_msaa_{};
-    std::array<DeviceObject<VkPipeline>, 2> lod_depth_msaa_model_{};
-    std::array<DeviceObject<VkPipeline>, 2>
+    std::array<GraphicsPipeline*, 2> lod_depth_msaa_model_{};
+    std::array<GraphicsPipeline*, 2>
         lod_depth_msaa_tessellated_model_{};
     SpatialPipelines subsurface_spatial_{}, subsurface_temporal_{};
     SpatialPipelines equal_subsurface_spatial_{}, equal_subsurface_temporal_{};
     struct TransparentModelPipelines {
-        DeviceObject<VkPipeline> models{};
-        DeviceObject<VkPipeline> tessellated_models{};
-
-        void reset() noexcept {
-            models.reset();
-            tessellated_models.reset();
-        }
+        GraphicsPipeline* models{};
+        GraphicsPipeline* tessellated_models{};
     };
 #if NANE_EDITOR_ENABLED
     struct TransparentDrawOrderEntry {
@@ -1091,7 +1074,7 @@ private:
         float distance_sq = 0.0F;
     };
     TransparentModelPipelines transparent_wboit_{};
-    DeviceObject<VkPipeline> wboit_composite_{};
+    GraphicsPipeline* wboit_composite_{};
     bool use_wboit_ = false, wboit_last_frame_ = false;
     void begin_wboit(VkCommandBuffer command, VkExtent2D extent);
     TransparentModelPipelines transparent_direct_{};
@@ -1109,23 +1092,24 @@ private:
     VkDescriptorSetLayout subsurface_descriptor_set_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout subsurface_pipeline_layout_ = VK_NULL_HANDLE;
     VkPipelineLayout hud_pipeline_layout_ = VK_NULL_HANDLE;
-    std::array<VkPipeline, 4> smaa_edge_pipelines_{};
-    std::array<VkPipeline, 4> smaa_blurred_edge_pipelines_{};
-    std::array<VkPipeline, 4> smaa_blend_pipelines_{};
-    VkPipeline smaa_neighborhood_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline smaa_blurred_neighborhood_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline smaa_neighborhood_history_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline smaa_temporal_resolve_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline motion_blur_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline motion_blur_reconstructed_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline motion_blur_hdr_pipeline_ = VK_NULL_HANDLE;
+    std::array<GraphicsPipeline*, 4> smaa_edge_pipelines_{};
+    std::array<GraphicsPipeline*, 4> smaa_blurred_edge_pipelines_{};
+    std::array<GraphicsPipeline*, 4> smaa_blend_pipelines_{};
+    GraphicsPipeline* smaa_neighborhood_pipeline_{};
+    GraphicsPipeline* smaa_blurred_neighborhood_pipeline_{};
+    GraphicsPipeline* smaa_neighborhood_history_pipeline_{};
+    GraphicsPipeline* smaa_temporal_resolve_pipeline_{};
+    GraphicsPipeline* motion_blur_pipeline_{};
+    GraphicsPipeline* motion_blur_reconstructed_pipeline_{};
+    GraphicsPipeline* motion_blur_hdr_pipeline_{};
     VkPipeline motion_tile_max_pipeline_ = VK_NULL_HANDLE;
     VkPipeline motion_neighbor_max_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline fsr_composite_pipeline_ = VK_NULL_HANDLE;
-    VkPipeline hud_pipeline_ = VK_NULL_HANDLE;
+    GraphicsPipeline* fsr_composite_pipeline_{};
+    GraphicsPipeline* hud_pipeline_{};
     VkPipelineLayout compute_pipeline_layout_ = VK_NULL_HANDLE;
     VkPipeline compute_pipeline_ = VK_NULL_HANDLE;
     VkPipelineCache pipeline_cache_ = VK_NULL_HANDLE;
+    std::filesystem::path pipeline_cache_path_;
     VkDescriptorPool descriptor_pool_ = VK_NULL_HANDLE;
     VkDescriptorPool anti_aliasing_descriptor_pool_ = VK_NULL_HANDLE;
     VkDescriptorPool subsurface_descriptor_pool_ = VK_NULL_HANDLE;
@@ -1400,7 +1384,9 @@ private:
     [[nodiscard]] bool has_scene_effects() const noexcept { return !scene_effects_.empty() || !particle_bursts_.empty(); }
     double particle_time_seconds_ = 0;
     DeviceObject<VkPipelineLayout> effect_layout_{};
-    DeviceObject<VkPipeline> particle_pipeline_{}, cpu_particle_pipeline_{}, decal_pipeline_{};
+    GraphicsPipeline* particle_pipeline_{};
+    GraphicsPipeline* cpu_particle_pipeline_{};
+    GraphicsPipeline* decal_pipeline_{};
     static constexpr std::uint32_t max_cpu_particles = 65536;
     std::array<GpuBuffer, max_frames_in_flight> cpu_particle_buffers_{};
     std::vector<glm::vec4> particle_seeds_{}, cpu_particles_{};
@@ -1422,8 +1408,8 @@ private:
     DeviceObject<VkDescriptorPool> game_ui_pool_{};
     VkDescriptorSet game_ui_set_ = VK_NULL_HANDLE;
     DeviceObject<VkPipelineLayout> game_ui_pipeline_layout_{};
-    DeviceObject<VkPipeline> game_ui_direct_pipeline_{};
-    DeviceObject<VkPipeline> game_ui_post_pipeline_{};
+    GraphicsPipeline* game_ui_direct_pipeline_{};
+    GraphicsPipeline* game_ui_post_pipeline_{};
     std::vector<GameUiVertex> game_ui_pending_vertices_{};
     bool game_ui_sdf_enabled_ = true;
 #endif

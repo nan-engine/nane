@@ -1,3 +1,4 @@
+#include "startup_trace.hpp"
 #include "vulkan_context.hpp"
 #include "model_lod_limits.hpp"
 
@@ -98,14 +99,17 @@ void VulkanContext::initialize(SDL_Window* window, const bool validation_request
     if (volkInitialize() != VK_SUCCESS) {
         fatal("Unable to load the Vulkan loader.");
     }
+    trace_startup("window and project ready");
     create_instance(window, validation_requested);
     volkLoadInstance(instance_);
     create_debug_messenger();
     create_surface(window);
+    trace_startup("instance and surface ready");
     select_physical_device();
     create_device();
     volkLoadDevice(device_);
     create_allocator();
+    trace_startup("Vulkan device ready");
 }
 
 void VulkanContext::shutdown() noexcept {

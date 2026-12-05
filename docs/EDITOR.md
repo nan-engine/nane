@@ -2,6 +2,12 @@
 
 Open a project from Nain Launcher, or run `scripts\run_editor_windows.cmd --project <game-directory>`. The editor and game load the startup scene and its assets from the same project. Save with **Ctrl+S**, open a scene with **Ctrl+O**, and undo or redo with **Ctrl+Z** and **Ctrl+Y**.
 
+## Measuring project startup
+
+Set `NANE_PROFILE_STARTUP=1` before launching the editor or game to print elapsed milliseconds from process entry through the first successful presentation to stderr. The renderer reports device setup, scene resources and pipeline preparation. The first draw of a newly used material or render pass can require driver compilation.
+
+On Windows the editor and games share a per-adapter Vulkan pipeline cache in `%LOCALAPPDATA%\nane\cache\vulkan`. The renderer checks the driver UUID when loading it. Existing project-local `pipeline_cache.bin` files can seed the cache. For an isolated measurement, set `NANE_PIPELINE_CACHE_DIR` to a new directory and use an empty working directory. The GPU driver and the operating system also maintain caches independently.
+
 ## Scene and Play controls
 
 | Action | Control |
