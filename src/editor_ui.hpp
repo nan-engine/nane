@@ -146,7 +146,11 @@ public:
         const PerformanceSnapshot& performance,
         std::chrono::steady_clock::time_point now);
     [[nodiscard]] ImDrawData* end_frame() noexcept;
-    void finish_platform_windows(bool render);
+    void finish_platform_windows(bool ui_updated, bool render, PresentPreference scene_mode);
+    [[nodiscard]] const char* scene_present_mode(const Renderer& renderer) const noexcept;
+    [[nodiscard]] bool main_has_scene() const noexcept;
+    [[nodiscard]] bool has_visible_scene() const noexcept { return scene_window_ || game_window_; }
+    void update_camera_input();
 
     [[nodiscard]] std::optional<RenderExtent>
         consume_viewport_resize(
@@ -443,7 +447,6 @@ private:
     void open_scene(SceneDocument& scene);
     void push_undo_snapshot(SceneDocument snapshot);
     void apply_deferred_scene_commands(SceneDocument& scene);
-    void update_camera_input();
     void set_game_mouse_capture(SDL_Window* window) noexcept;
     void update_game_mouse_capture(bool viewport_clicked);
     void update_play_viewport_mouse(
@@ -538,10 +541,14 @@ private:
     // Resolve the ID on use: ImGui owns and may destroy platform windows.
     SDL_WindowID game_mouse_window_id_ = 0U;
     ImGuiConfigFlags game_mouse_saved_config_ = 0;
-    float pending_game_mouse_delta_x_ = 0.0F;
-    float pending_game_mouse_delta_y_ = 0.0F;
+    float pending_mouse_delta_x_ = 0.0F;
+    float pending_mouse_delta_y_ = 0.0F;
     bool game_mouse_capture_requested_ = false;
     bool external_game_window_open_ = false;
+    ImVec2 main_scene_min_{}, main_scene_max_{};
+    ImGuiID scene_window_ = 0;
+    ImGuiID game_window_ = 0;
+    const char* detached_present_mode_ = "FIFO"; // Static backend mode name.
     bool viewport_hovered_ = false;
     bool viewport_focused_ = false;
     bool external_viewport_hovered_ = false;

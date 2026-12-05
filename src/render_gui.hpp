@@ -31,6 +31,8 @@ public:
     void initialize(Renderer& renderer, bool platform_viewports);
     void shutdown() noexcept;
     void new_frame();
+    void set_main_scene_region(const ImDrawData& data, ImVec2 minimum, ImVec2 maximum, bool scene_visible);
+    static const char* present_platform_window(ImGuiViewport& window, PresentPreference mode, bool panel);
     [[nodiscard]] bool requires_restart(const Renderer& renderer) const noexcept;
     [[nodiscard]] ImTextureID register_viewport(const Renderer& renderer);
     void unregister_texture(ImTextureID& texture) noexcept;

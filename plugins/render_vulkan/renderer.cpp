@@ -707,12 +707,12 @@ void transition_tracked_image(
 
 void transition_acquired_image(
     const VkCommandBuffer command_buffer,
-    const VkImage image) {
+    const VkImage image, VkImageLayout previous = VK_IMAGE_LAYOUT_UNDEFINED) {
     // Chain the layout transition to the acquire semaphore wait in
     // draw_frame(). Discarding contents does not remove the WSI dependency.
     transition_image(
         command_buffer, image, VK_IMAGE_ASPECT_COLOR_BIT,
-        VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+        previous, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_NONE,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
         VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
@@ -814,6 +814,9 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
         fatal("Invalid lighting settings");
 #if NANE_EDITOR_ENABLED
     editor_output_enabled_ = enable_editor_output;
+    editor_scene_visible_ = true;
+    main_scene_rect_ = {};
+    main_ui_revision_ = 0;
     authored_scene_enabled_ =
         enable_authored_scene || enable_editor_output;
     VkFormatProperties packed_properties{};
@@ -886,7 +889,8 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
         window,
         preferred_present_mode,
         enable_screenshot_capture,
-        offscreen && std::string_view(offscreen) == "1" ? max_frames_in_flight : 0U);
+        offscreen && std::string_view(offscreen) == "1" ? max_frames_in_flight : 0U,
+        enable_editor_output);
 #if NANE_EDITOR_ENABLED
     if (editor_output_enabled_) {
         create_editor_viewport(swapchain_.extent());
@@ -1143,6 +1147,9 @@ void VulkanRenderer::create_present_semaphores() {
         fatal("Present semaphores were created more than once.");
     }
     present_complete_semaphores_.resize(swapchain_.images().size());
+#if NANE_EDITOR_ENABLED
+    if (editor_output_enabled_) presented_ui_revisions_.assign(swapchain_.images().size(), 0);
+#endif
     const VkSemaphoreCreateInfo semaphore_info{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
     };
@@ -10215,13 +10222,13 @@ bool VulkanRenderer::draw_frame(
     const glm::mat4& view_matrix
 #if NANE_EDITOR_ENABLED
     ,
-    ImDrawData* const editor_draw_data
+    ImDrawData* editor_draw_data
 #endif
 ) {
     using Clock = std::chrono::steady_clock;
 #if NANE_EDITOR_ENABLED
-    if (editor_output_enabled_ && (!editor_draw_data || !draw_ui)) {
-        fatal("Editor renderer requires valid Dear ImGui draw data.");
+    if (editor_output_enabled_ && !draw_ui) {
+        fatal("Editor renderer requires an initialized GUI backend.");
     }
 #endif
     const auto milliseconds = [](const Clock::time_point begin,
@@ -10279,13 +10286,23 @@ bool VulkanRenderer::draw_frame(
 #endif
 
     // Offscreen color and depth belong to the same frame as the fence just waited on.
-    const bool offscreen = swapchain_.is_offscreen();
-    std::uint32_t image_index = frame_index_;
+    bool present_surface = !swapchain_.is_offscreen();
+#if NANE_EDITOR_ENABLED
+    const bool scene_only = editor_output_enabled_ && !editor_draw_data;
+    if (scene_only) present_surface = false;
+#endif
+    std::uint32_t image_index = swapchain_.is_offscreen() ? frame_index_ : 0;
+    std::uint64_t acquire_timeout = UINT64_MAX;
+#if NANE_EDITOR_ENABLED
+    // An editor host displaying only panels must never stall a detached scene.
+    if (editor_output_enabled_ && main_ui_revision_ && !main_scene_rect_.extent.width && !screenshot_requested_)
+        acquire_timeout = 0;
+#endif
     begin = Clock::now();
-    const VkResult acquire = offscreen ? VK_SUCCESS : vkAcquireNextImageKHR(
+    const VkResult acquire = !present_surface ? VK_SUCCESS : vkAcquireNextImageKHR(
         context_->device(),
         swapchain_.handle(),
-        UINT64_MAX,
+        acquire_timeout,
         frame.image_available,
         VK_NULL_HANDLE,
         &image_index);
@@ -10295,11 +10312,20 @@ bool VulkanRenderer::draw_frame(
         return false;
     }
     if (acquire != VK_SUCCESS && acquire != VK_SUBOPTIMAL_KHR) {
-        VK_CHECK(acquire);
+#if NANE_EDITOR_ENABLED
+        if (!acquire_timeout && (acquire == VK_NOT_READY || acquire == VK_TIMEOUT)) {
+            present_surface = false;
+            editor_draw_data = nullptr;
+            image_index = 0;
+        } else
+#endif
+        {
+            VK_CHECK(acquire);
+        }
     }
 
     begin = Clock::now();
-    update_frame_uniform(frame, view_matrix);
+    if (editor_scene_visible_) update_frame_uniform(frame, view_matrix);
     timings.scene_prepare_ms = milliseconds(begin, Clock::now());
 #if NANE_EDITOR_ENABLED
     frame.game_ui_vertex_count = static_cast<std::uint32_t>(
@@ -10350,11 +10376,11 @@ bool VulkanRenderer::draw_frame(
     };
     const VkSubmitInfo2 submit_info{
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
-        .waitSemaphoreInfoCount = offscreen ? 0U : 1U,
+        .waitSemaphoreInfoCount = present_surface ? 1U : 0U,
         .pWaitSemaphoreInfos = &wait_info,
         .commandBufferInfoCount = 1,
         .pCommandBufferInfos = &command_info,
-        .signalSemaphoreInfoCount = offscreen ? 0U : 1U,
+        .signalSemaphoreInfoCount = present_surface ? 1U : 0U,
         .pSignalSemaphoreInfos = &signal_info,
     };
     begin = Clock::now();
@@ -10362,17 +10388,17 @@ bool VulkanRenderer::draw_frame(
         context_->graphics_queue(), 1, &submit_info, frame.fence));
     timings.queue_submit_ms = milliseconds(begin, Clock::now());
 #if NANE_EDITOR_ENABLED
-    if (authored_scene_enabled_ && mode_ != RunMode::instancing) {
+    if (editor_scene_visible_ && authored_scene_enabled_ && mode_ != RunMode::instancing) {
         prev_committed_runtime_revision_ = runtime_transforms_.revision();
         runtime_transforms_.commit();
     }
 #endif
-    frame.timestamps_valid = frame.timestamp_queries != VK_NULL_HANDLE;
+    frame.timestamps_valid = editor_scene_visible_ && frame.timestamp_queries != VK_NULL_HANDLE;
     frame.workload_was_enabled =
         mode_ == RunMode::gpu_saturation &&
         gpu_workload_iterations_ > 0U;
     ++frame_serial_;
-    if (is_temporal_smaa(anti_aliasing_)) {
+    if (editor_scene_visible_ && is_temporal_smaa(anti_aliasing_)) {
         smaa_t2x_history_valid_ = true;
         smaa_t2x_phase_ ^= 1U;
     }
@@ -10388,7 +10414,7 @@ bool VulkanRenderer::draw_frame(
     };
     begin = Clock::now();
     const VkResult present =
-        offscreen ? VK_SUCCESS : vkQueuePresentKHR(context_->present_queue(), &present_info);
+        !present_surface ? VK_SUCCESS : vkQueuePresentKHR(context_->present_queue(), &present_info);
     timings.present_ms = milliseconds(begin, Clock::now());
     if (present == VK_ERROR_OUT_OF_DATE_KHR ||
         present == VK_SUBOPTIMAL_KHR ||
@@ -10698,6 +10724,15 @@ void VulkanRenderer::record_commands(
     };
     VK_CHECK(vkBeginCommandBuffer(command_buffer, &begin_info));
 
+#if NANE_EDITOR_ENABLED
+    if (!editor_scene_visible_) {
+        auto& slot = frames_[frame_index_];
+        slot.local_light_culling_was_updated = false;
+        slot.exposure_was_updated = false;
+        record_frame_output(command_buffer, image_index, editor_draw_data);
+        return;
+    }
+#endif
     const DepthPrepass active_depth_prepass = depth_prepass_actual();
     auto& frame = frames_[frame_index_];
     frame.postprocess_was_enabled = false;
@@ -11636,8 +11671,7 @@ void VulkanRenderer::record_commands(
     static_assert(sizeof(PostProcessPushConstants) == display_push_constant_bytes);
     const VkExtent2D display_extent = scene_output_extent();
 #if NANE_EDITOR_ENABLED
-    const bool editor_frame =
-        editor_output_enabled_ && editor_draw_data != nullptr;
+    const bool editor_frame = editor_output_enabled_;
 #endif
     bool scene_effects_active = false;
     bool underwater = false;
@@ -12828,10 +12862,43 @@ void VulkanRenderer::record_commands(
 #endif
     }
 
+    record_frame_output(command_buffer, image_index
 #if NANE_EDITOR_ENABLED
+        , editor_draw_data
+#endif
+    );
+}
+
+void VulkanRenderer::record_frame_output(
+    const VkCommandBuffer command_buffer,
+    const std::uint32_t image_index
+#if NANE_EDITOR_ENABLED
+    ,
+    ImDrawData* const editor_draw_data
+#endif
+) {
+    auto& frame = frames_[frame_index_];
+#if NANE_EDITOR_ENABLED
+    const bool editor_frame = editor_output_enabled_;
+    if (editor_frame && !editor_draw_data) {
+        // The detached scene samples editor_viewport_. No main image was acquired.
+        if (editor_scene_visible_ && frame.timestamp_queries != VK_NULL_HANDLE)
+            vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                frame.timestamp_queries, timestamp_frame_end);
+        VK_CHECK(vkEndCommandBuffer(command_buffer));
+        return;
+    }
     if (editor_frame) {
-        transition_acquired_image(
-            command_buffer, swapchain_.images()[image_index]);
+        // Each acquired image retains its own copy of the panels. Repaint the
+        // scene and any overlapping UI until a new layout needs the whole image.
+        const VkExtent2D ui_extent = swapchain_.extent();
+        const bool reuse_panels = main_scene_rect_.extent.width && main_scene_rect_.extent.height &&
+            main_ui_revision_ && presented_ui_revisions_[image_index] == main_ui_revision_ &&
+            !swapchain_.is_offscreen();
+        const VkRect2D redraw = reuse_panels ? main_scene_rect_ : VkRect2D{{0, 0}, ui_extent};
+        presented_ui_revisions_[image_index] = main_ui_revision_;
+        transition_acquired_image(command_buffer, swapchain_.images()[image_index],
+            reuse_panels ? VK_IMAGE_LAYOUT_PRESENT_SRC_KHR : VK_IMAGE_LAYOUT_UNDEFINED);
         const VkRenderingAttachmentInfo ui_attachment{
             .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
             .imageView = swapchain_.image_view(image_index),
@@ -12843,13 +12910,9 @@ void VulkanRenderer::record_commands(
                     {0.025F, 0.03F, 0.04F, 1.0F}},
             },
         };
-        const VkExtent2D ui_extent = swapchain_.extent();
         const VkRenderingInfo ui_rendering{
             .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-            .renderArea = VkRect2D{
-                .offset = {0, 0},
-                .extent = ui_extent,
-            },
+            .renderArea = redraw,
             .layerCount = 1U,
             .colorAttachmentCount = 1U,
             .pColorAttachments = &ui_attachment,
@@ -12866,7 +12929,7 @@ void VulkanRenderer::record_commands(
         const VkRect2D ui_scissor{{0, 0}, ui_extent};
         vkCmdSetViewport(command_buffer, 0U, 1U, &ui_viewport);
         vkCmdSetScissor(command_buffer, 0U, 1U, &ui_scissor);
-        draw_ui(editor_draw_data, command_buffer);
+        draw_ui(editor_draw_data, command_buffer, reuse_panels ? &redraw : nullptr);
         vkCmdEndRendering(command_buffer);
     }
 #endif
@@ -12962,7 +13025,7 @@ void VulkanRenderer::record_commands(
             VK_PIPELINE_STAGE_2_NONE,
             VK_ACCESS_2_NONE);
     }
-    if (frame.timestamp_queries != VK_NULL_HANDLE) {
+    if (editor_scene_visible_ && frame.timestamp_queries != VK_NULL_HANDLE) {
         vkCmdWriteTimestamp2(
             command_buffer,
             VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,

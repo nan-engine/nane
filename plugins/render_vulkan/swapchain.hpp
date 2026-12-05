@@ -28,7 +28,8 @@ public:
         VulkanContext& context,
         SDL_Window* window,
         VkPresentModeKHR preferred_mode,
-        bool enable_screenshot_capture, std::uint32_t offscreen_frame_count = 0);
+        bool enable_screenshot_capture, std::uint32_t offscreen_frame_count = 0,
+        bool preserve_obscured_pixels = false);
     // False means the surface is temporarily empty; the active generation stays owned.
     [[nodiscard]] bool recreate(VkPresentModeKHR preferred_mode);
     void shutdown() noexcept;
@@ -67,6 +68,7 @@ private:
     [[nodiscard]] bool create(VkPresentModeKHR preferred_mode);
     bool create_offscreen();
     void create_views_and_depth(std::uint32_t actual_image_count);
+    bool preserve_obscured_pixels_ = false;
     std::uint32_t offscreen_frame_count_ = 0;
     std::vector<VmaAllocation> offscreen_allocations_{};
     void destroy_resources(VkSwapchainKHR swapchain) noexcept;

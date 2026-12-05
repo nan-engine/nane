@@ -17,7 +17,9 @@ void Swapchain::initialize(
     VulkanContext& context,
     SDL_Window* window,
     const VkPresentModeKHR preferred_mode,
-    const bool enable_screenshot_capture, const std::uint32_t offscreen_frame_count) {
+    const bool enable_screenshot_capture, const std::uint32_t offscreen_frame_count,
+    const bool preserve_obscured_pixels) {
+    preserve_obscured_pixels_ = preserve_obscured_pixels;
     offscreen_frame_count_ = offscreen_frame_count;
     context_ = &context;
     window_ = window;
@@ -143,7 +145,7 @@ bool Swapchain::create(const VkPresentModeKHR preferred_mode) {
         .preTransform = capabilities.currentTransform,
         .compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
         .presentMode = present_mode_,
-        .clipped = VK_TRUE,
+        .clipped = preserve_obscured_pixels_ ? VK_FALSE : VK_TRUE,
         .oldSwapchain = VK_NULL_HANDLE,
     };
     VK_CHECK(vkCreateSwapchainKHR(

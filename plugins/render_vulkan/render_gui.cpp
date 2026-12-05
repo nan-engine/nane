@@ -1,7 +1,10 @@
 #include "render_gui.hpp"
 #include "render_state.hpp"
 #include "gui_resources.hpp"
+#include "imgui_viewport.hpp"
 #include <imgui_impl_sdl3.h>
+#include <algorithm>
+#include <cmath>
 #include <imgui_impl_vulkan.h>
 
 namespace nane {
@@ -61,8 +64,8 @@ void RenderGui::initialize(Renderer& renderer, bool platform_viewports) {
     state_->format = state_->renderer->renderer.swapchain().color_format();
     state_->images = renderer.surface_image_count();
     initialize_gui_pipeline(device, state_->format, state_->images, platform_viewports ? 512U : 256U, platform_viewports);
-    state_->renderer->renderer.draw_ui = [](ImDrawData* data, VkCommandBuffer buffer) {
-        ImGui_ImplVulkan_RenderDrawData(data, buffer);
+    state_->renderer->renderer.draw_ui = [](ImDrawData* data, VkCommandBuffer buffer, const VkRect2D* region) {
+        draw_imgui_region(data, buffer, VK_NULL_HANDLE, region);
     };
 }
 
@@ -79,6 +82,32 @@ void RenderGui::shutdown() noexcept {
     state_->renderer = nullptr;
 }
 
+void RenderGui::set_main_scene_region(const ImDrawData& data, ImVec2 minimum, ImVec2 maximum, bool scene_visible) {
+    auto& renderer = state_->renderer->renderer;
+    const auto extent = renderer.swapchain().extent();
+    const auto pixel = [](float value, float origin, float scale, std::uint32_t limit, bool upper) {
+        const float x = (value - origin) * scale;
+        return static_cast<int32_t>(std::clamp(upper ? std::ceil(x) : std::floor(x), 0.F, static_cast<float>(limit)));
+    };
+    const auto x0 = pixel(minimum.x, data.DisplayPos.x, data.FramebufferScale.x, extent.width, false);
+    const auto y0 = pixel(minimum.y, data.DisplayPos.y, data.FramebufferScale.y, extent.height, false);
+    const auto x1 = pixel(maximum.x, data.DisplayPos.x, data.FramebufferScale.x, extent.width, true);
+    const auto y1 = pixel(maximum.y, data.DisplayPos.y, data.FramebufferScale.y, extent.height, true);
+    renderer.set_editor_ui_region({{x0, y0}, {static_cast<uint32_t>(std::max(0, x1 - x0)),
+        static_cast<uint32_t>(std::max(0, y1 - y0))}}, scene_visible);
+}
+
+const char* RenderGui::present_platform_window(ImGuiViewport& window, PresentPreference mode, bool panel) {
+    const auto present = panel || mode == PresentPreference::fifo ? VK_PRESENT_MODE_FIFO_KHR :
+        mode == PresentPreference::mailbox ? VK_PRESENT_MODE_MAILBOX_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
+    const auto actual = configure_imgui_viewport(window, present, panel);
+    auto& platform = ImGui::GetPlatformIO();
+    if (platform.Platform_RenderWindow) platform.Platform_RenderWindow(&window, nullptr);
+    platform.Renderer_RenderWindow(&window, nullptr);
+    if (platform.Platform_SwapBuffers) platform.Platform_SwapBuffers(&window, nullptr);
+    platform.Renderer_SwapBuffers(&window, nullptr);
+    return Swapchain::present_mode_name(actual);
+}
 void RenderGui::new_frame() { ImGui_ImplVulkan_NewFrame(); }
 
 ImTextureID RenderGui::register_viewport(const Renderer& renderer) {

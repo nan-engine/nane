@@ -1,4 +1,7 @@
-#include <volk.h>
+#include "imgui_viewport.hpp"
+#include <imgui.h>
+
+#include <algorithm>
 
 #include <array>
 #include <cstdint>
@@ -202,8 +205,38 @@ VKAPI_ATTR void VKAPI_CALL imgui_pipeline_barrier2_compat(
 
 } // namespace
 
+namespace nane {
+static void clip_imgui_region(ImVec2& lo, ImVec2& hi, const VkRect2D& rect) noexcept {
+    lo.x = std::max(lo.x, static_cast<float>(rect.offset.x));
+    lo.y = std::max(lo.y, static_cast<float>(rect.offset.y));
+    hi.x = std::min(hi.x, static_cast<float>(rect.offset.x + rect.extent.width));
+    hi.y = std::min(hi.y, static_cast<float>(rect.offset.y + rect.extent.height));
+}
+}
+
 #define vkQueueSubmit imgui_queue_submit2_compat
 #define vkCmdPipelineBarrier imgui_pipeline_barrier2_compat
 #include <imgui_impl_vulkan_nane.cpp>
 #undef vkCmdPipelineBarrier
 #undef vkQueueSubmit
+
+void ImGui_ImplVulkan_RenderDrawData(ImDrawData* data, VkCommandBuffer command, VkPipeline pipeline) {
+    nane::draw_imgui_region(data, command, pipeline, nullptr);
+}
+
+VkPresentModeKHR nane::configure_imgui_viewport(ImGuiViewport& viewport, VkPresentModeKHR requested, bool panel) {
+    auto* data = static_cast<ImGui_ImplVulkan_ViewportData*>(viewport.RendererUserData);
+    if (!data) return VK_PRESENT_MODE_MAX_ENUM_KHR;
+    data->Panel = panel;
+    if (data->RequestedMode == requested) return data->Window.PresentMode;
+    data->RequestedMode = requested;
+    const std::array modes{requested, VK_PRESENT_MODE_MAILBOX_KHR, VK_PRESENT_MODE_FIFO_KHR};
+    const auto& info = ImGui_ImplVulkan_GetBackendData()->VulkanInitInfo;
+    const auto mode = ImGui_ImplVulkanH_SelectPresentMode(
+        info.PhysicalDevice, data->Window.Surface, modes.data(), static_cast<int>(modes.size()));
+    if (data->Window.PresentMode != mode) {
+        data->Window.PresentMode = mode;
+        data->SwapChainNeedRebuild = true;
+    }
+    return mode;
+}

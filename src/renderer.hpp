@@ -109,6 +109,7 @@ public:
         std::array<std::uint32_t, model_lod_count> indirect_index_counts{};
     };
     [[nodiscard]] ModelVertexFormat model_vertex_format_actual() const noexcept;
+    // In editor output mode a null UI packet renders only the scene texture.
     [[nodiscard]] bool draw_frame(
         FrameTimings& timings,
         const glm::mat4& view_matrix,

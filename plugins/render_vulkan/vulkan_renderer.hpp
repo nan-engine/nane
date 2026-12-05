@@ -57,7 +57,13 @@ namespace nane {
 
 class VulkanRenderer final {
 public:
-    void (*draw_ui)(ImDrawData*, VkCommandBuffer) = nullptr;
+    void (*draw_ui)(ImDrawData*, VkCommandBuffer, const VkRect2D*) = nullptr;
+    void set_editor_ui_region(VkRect2D rect, bool visible) noexcept {
+        if (visible && !editor_scene_visible_) invalidate_temporal_history();
+        editor_scene_visible_ = visible;
+        main_scene_rect_ = rect;
+        ++main_ui_revision_;
+    }
     VulkanRenderer() = default;
     explicit VulkanRenderer(SkyPanorama panorama) noexcept : sky_panorama_(std::move(panorama)) {}
     ~VulkanRenderer();
@@ -823,6 +829,14 @@ private:
         ImDrawData* editor_draw_data
 #endif
     );
+    void record_frame_output(
+        VkCommandBuffer command_buffer,
+        std::uint32_t image_index
+#if NANE_EDITOR_ENABLED
+        ,
+        ImDrawData* editor_draw_data
+#endif
+    );
     void record_clustered_lights(VkCommandBuffer command_buffer, FrameContext& frame);
     void rebuild_swapchain();
     void recreate_swapchain(VkPresentModeKHR preferred_mode);
@@ -999,7 +1013,13 @@ private:
     SDL_Window* window_ = nullptr;
     Swapchain swapchain_{};
     std::array<FrameContext, max_frames_in_flight> frames_{};
+    bool editor_scene_visible_ = true;
+    VkRect2D main_scene_rect_{};
+    std::uint64_t main_ui_revision_ = 0;
     std::vector<VkSemaphore> present_complete_semaphores_{};
+#if NANE_EDITOR_ENABLED
+    std::vector<std::uint64_t> presented_ui_revisions_{};
+#endif
     std::uint32_t frame_index_ = 0;
     bool resize_requested_ = false;
     VkDescriptorSetLayout descriptor_set_layout_ = VK_NULL_HANDLE;

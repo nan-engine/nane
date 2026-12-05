@@ -2040,6 +2040,12 @@ void EditorUi::process_event(const SDL_Event& event) {
             gameplay_session_ != nullptr &&
             gameplay_session_->active() &&
             gameplay_session_->game_ui().handles_escape_key();
+        if (play_state_ == EditorPlayState::edit && event.type == SDL_EVENT_MOUSE_MOTION &&
+            (event.motion.state & SDL_BUTTON_RMASK) && scene_window_ &&
+            SDL_GetWindowFromID(event.motion.windowID) == viewport_sdl_window(ImGui::FindViewportByID(scene_window_))) {
+            pending_mouse_delta_x_ += event.motion.xrel;
+            pending_mouse_delta_y_ += event.motion.yrel;
+        }
         if (game_mouse_window_id_ != 0U) {
             if ((event.type == SDL_EVENT_WINDOW_FOCUS_LOST ||
                  event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) &&
@@ -2056,8 +2062,8 @@ void EditorUi::process_event(const SDL_Event& event) {
                 return;
             } else if (event.type == SDL_EVENT_MOUSE_MOTION &&
                        event.motion.windowID == game_mouse_window_id_) {
-                pending_game_mouse_delta_x_ += event.motion.xrel;
-                pending_game_mouse_delta_y_ += event.motion.yrel;
+                pending_mouse_delta_x_ += event.motion.xrel;
+                pending_mouse_delta_y_ += event.motion.yrel;
                 if (play_state_ == EditorPlayState::playing &&
                     input_actions_ != nullptr) {
                     input_actions_->add_mouse_delta(
@@ -2376,7 +2382,9 @@ void EditorUi::begin_frame(
     ImGui_ImplSDL3_NewFrame();
     ImGui::NewFrame();
     ImGuizmo::BeginFrame();
-    camera_input_ = {};
+    scene_window_ = game_window_ = 0;
+    main_scene_min_ = main_scene_max_ = {};
+    viewport_hovered_ = viewport_focused_ = false;
     external_viewport_hovered_ = false;
     external_viewport_focused_ = false;
     process_import_pipeline();
@@ -2550,21 +2558,37 @@ void EditorUi::begin_frame(
     build_external_game_window(now);
     process_file_commands(scene, renderer, camera);
     apply_deferred_scene_commands(scene);
-    update_camera_input();
 }
 
 ImDrawData* EditorUi::end_frame() noexcept {
     ImGui::Render();
-    return ImGui::GetDrawData();
+    auto* data = ImGui::GetDrawData();
+    gui_.set_main_scene_region(*data, main_scene_min_, main_scene_max_, has_visible_scene());
+    return data;
 }
 
-void EditorUi::finish_platform_windows(const bool render) {
-    if (!platform_windows_enabled_) {
-        return;
-    }
-    ImGui::UpdatePlatformWindows();
-    if (render) {
-        ImGui::RenderPlatformWindowsDefault();
+const char* EditorUi::scene_present_mode(const Renderer& renderer) const noexcept {
+    return has_visible_scene() && !main_has_scene() ? detached_present_mode_ : renderer.present_mode_name();
+}
+
+bool EditorUi::main_has_scene() const noexcept {
+    const auto main_id = ImGui::GetMainViewport()->ID;
+    return main_id == scene_window_ || main_id == game_window_;
+}
+
+void EditorUi::finish_platform_windows(bool ui_updated, bool render, PresentPreference scene_mode) {
+    if (!platform_windows_enabled_) return;
+    if (ui_updated) ImGui::UpdatePlatformWindows();
+    if (!render) return;
+    auto& platform = ImGui::GetPlatformIO();
+    for (int i = 1; i < platform.Viewports.Size; ++i) {
+        auto& window = *platform.Viewports[i];
+        if (window.Flags & ImGuiViewportFlags_IsMinimized) continue;
+        const bool live = window.ID == scene_window_ || window.ID == game_window_;
+        if (live || ui_updated) {
+            const auto* actual = RenderGui::present_platform_window(window, scene_mode, !live);
+            if (live) detached_present_mode_ = actual;
+        }
     }
 }
 
@@ -7069,6 +7093,13 @@ void EditorUi::build_viewport(
         available,
         ImVec2(0.0F, 0.0F),
         ImVec2(1.0F, 1.0F));
+    if (ImGui::IsItemVisible()) {
+        scene_window_ = ImGui::GetWindowViewport()->ID;
+        if (scene_window_ == ImGui::GetMainViewport()->ID) {
+            main_scene_min_ = ImGui::GetItemRectMin();
+            main_scene_max_ = ImGui::GetItemRectMax();
+        }
+    }
     const bool viewport_clicked =
         ImGui::IsItemClicked(ImGuiMouseButton_Left);
     const bool viewport_hovered_now = ImGui::IsItemHovered();
@@ -7528,6 +7559,7 @@ void EditorUi::build_external_game_window(
             available,
             ImVec2(0.0F, 0.0F),
             ImVec2(1.0F, 1.0F));
+        if (ImGui::IsItemVisible()) game_window_ = ImGui::GetWindowViewport()->ID;
         const bool ext_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
         const bool ext_hovered = ImGui::IsItemHovered();
         update_play_viewport_mouse(
@@ -13470,8 +13502,9 @@ void EditorUi::apply_deferred_scene_commands(
 }
 
 void EditorUi::update_camera_input() {
-    const float mouse_delta_x = std::exchange(pending_game_mouse_delta_x_, 0.0F);
-    const float mouse_delta_y = std::exchange(pending_game_mouse_delta_y_, 0.0F);
+    camera_input_ = {};
+    const float mouse_delta_x = std::exchange(pending_mouse_delta_x_, 0.0F);
+    const float mouse_delta_y = std::exchange(pending_mouse_delta_y_, 0.0F);
     if (play_state_ != EditorPlayState::edit) {
         if (play_state_ != EditorPlayState::playing ||
             game_mouse_window_id_ == 0U) {
@@ -13505,15 +13538,9 @@ void EditorUi::update_camera_input() {
         return;
     }
     const ImGuiIO& io = ImGui::GetIO();
-    const bool navigate =
-        ImGui::IsMouseDown(ImGuiMouseButton_Right);
-    if (navigate) {
-        camera_input_.mouse_delta_x = io.MouseDelta.x;
-        camera_input_.mouse_delta_y = io.MouseDelta.y;
-    }
-    if (!navigate) {
-        return;
-    }
+    if (!(SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_RMASK)) return;
+    camera_input_.mouse_delta_x = mouse_delta_x;
+    camera_input_.mouse_delta_y = mouse_delta_y;
     if (io.WantTextInput) {
         return;
     }
@@ -13553,8 +13580,8 @@ void EditorUi::set_game_mouse_capture(SDL_Window* const window) noexcept {
         game_mouse_window_id_ = 0U;
     }
     camera_input_ = {};
-    pending_game_mouse_delta_x_ = 0.0F;
-    pending_game_mouse_delta_y_ = 0.0F;
+    pending_mouse_delta_x_ = 0.0F;
+    pending_mouse_delta_y_ = 0.0F;
     if (window == nullptr) {
         if (input_actions_ != nullptr) {
             input_actions_->release_all();

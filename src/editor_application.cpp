@@ -893,7 +893,19 @@ void EditorApplication::initialize(const CliOptions& options) {
 
 void EditorApplication::main_loop(FramePlugins& plugins) {
     using Clock = std::chrono::steady_clock;
+    constexpr auto ui_interval = std::chrono::nanoseconds(1'000'000'000 / 60);
+    auto next_ui = Clock::time_point::min();
+    ImDrawData* draw_data = nullptr; // Owned by ImGui until its next NewFrame.
+    std::uint64_t draw_swapchain = 0, draw_viewport = 0;
+    auto last_input = Clock::now();
+    auto last_frame_end = last_input;
+    auto main_mode = options_.present;
     while (running_) {
+        if (draw_data && !ui_.has_visible_scene()) {
+            const auto delay = next_ui - Clock::now();
+            if (delay > Clock::duration::zero())
+                SDL_DelayNS(std::chrono::duration_cast<std::chrono::nanoseconds>(delay).count());
+        }
         const auto frame_begin = Clock::now();
         const float delta_seconds = static_cast<float>(
             std::chrono::duration<double>(
@@ -903,31 +915,40 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
         SDL_Event event{};
         while (SDL_PollEvent(&event)) {
             process_event(event);
+            last_input = frame_begin;
         }
         ui_.tick_agents(scene_);
         if (options_.mcp_stdio) {
             process_mcp_commands();
             complete_mcp_screenshot();
         }
-        if (!running_) {
-            break;
-        }
+        if (!running_ || ui_.wants_quit()) break;
 
         int pixel_width = 0;
         int pixel_height = 0;
         SDL_GetWindowSizeInPixels(
             window_.get(), &pixel_width, &pixel_height);
-        if (pixel_width <= 0 || pixel_height <= 0) {
+        if (pixel_width <= 0 || pixel_height <= 0 ||
+            ((SDL_GetWindowFlags(window_.get()) & SDL_WINDOW_MINIMIZED) &&
+             ImGui::GetPlatformIO().Viewports.Size <= 1)) {
             SDL_WaitEventTimeout(nullptr, 50);
+            last_frame_end = Clock::now();
             continue;
         }
 
+        if (draw_data) {
+            const auto desired = ui_.main_has_scene() ? options_.present : PresentPreference::fifo;
+            if (main_mode != desired) {
+                renderer_.set_present_mode(desired);
+                main_mode = desired;
+            }
+        }
         if (const auto extent =
                 ui_.consume_viewport_resize(frame_begin)) {
             static_cast<void>(
                 renderer_.prepare_editor_viewport(*extent));
         }
-        ui_.synchronize_renderer(renderer_);
+
         if (renderer_.poll_assets()) {
             if (sublevels_.enabled() && ui_.play_state() == EditorPlayState::playing) scene_.mark_content_changed();
             submitted_scene_revision_ = 0;
@@ -936,14 +957,19 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             ui_metrics_ = renderer_.metrics_snapshot();
             last_metrics_update_ = frame_begin;
         }
-        ui_.begin_frame(
-            scene_,
-            renderer_,
-            camera_,
-            ui_metrics_,
-            frame_begin);
+        const bool ui_updated = !draw_data || frame_begin >= next_ui ||
+            draw_swapchain != renderer_.swapchain_generation() ||
+            draw_viewport != renderer_.editor_viewport_generation();
+        if (ui_updated) {
+            next_ui = frame_begin + ui_interval;
+            ui_.synchronize_renderer(renderer_);
+            ui_.begin_frame(scene_, renderer_, camera_, ui_metrics_, frame_begin);
+            draw_data = ui_.end_frame();
+            draw_swapchain = renderer_.swapchain_generation();
+            draw_viewport = renderer_.editor_viewport_generation();
+        }
+        ui_.update_camera_input();
         if (ui_.wants_quit()) {
-            static_cast<void>(ui_.end_frame());
             running_ = false;
             break;
         }
@@ -1067,7 +1093,6 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
         if (renderer_.editor_scene_needs_sync()) {
             update_scene_snapshot();
         }
-        ImDrawData* const draw_data = ui_.end_frame();
 
         FrameTimings timings{};
         const std::uint64_t viewport_generation_before =
@@ -1077,7 +1102,8 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             renderer_.update_rain_shelters(scene_, camera_.position());
         }
         const bool rendered = renderer_.draw_frame(
-            timings, camera_.view_matrix(), draw_data);
+            timings, camera_.view_matrix(),
+            (ui_updated || ui_.main_has_scene() || renderer_.screenshot_pending()) ? draw_data : nullptr);
         plugins.after_render({.editor_preview = ui_.play_state() == EditorPlayState::edit, .submitted = rendered});
         if (options_.mcp_stdio) {
             complete_mcp_screenshot();
@@ -1090,15 +1116,19 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             viewport_generation_before ==
             renderer_.editor_viewport_generation();
         ui_.finish_platform_windows(
-            rendered && scene_texture_still_valid);
+            ui_updated, rendered && scene_texture_still_valid, options_.present);
         if (!rendered) {
             continue;
         }
         update_window_title();
-        timings.cpu_frame_ms =
-            std::chrono::duration<double, std::milli>(
-                Clock::now() - frame_begin).count();
+        const auto frame_end = Clock::now();
+        timings.cpu_frame_ms = std::chrono::duration<double, std::milli>(frame_end - last_frame_end).count();
+        last_frame_end = frame_end;
         renderer_.record_metrics(timings);
+        if (!ui_.has_visible_scene() && ui_.play_state() == EditorPlayState::edit &&
+            frame_begin - last_input > std::chrono::milliseconds(750) && !ImGui::IsAnyItemActive()) {
+            SDL_WaitEventTimeout(nullptr, 250);
+        }
     }
 }
 
@@ -1108,7 +1138,7 @@ void EditorApplication::bind_game_ui_callbacks() noexcept {
         .query_host_state = [](void* const ud, GameUiHostState& out_state) noexcept {
             auto* const self = static_cast<EditorApplication*>(ud);
             out_state.set_present_mode_label(
-                self->renderer_.present_mode_name());
+                self->ui_.scene_present_mode(self->renderer_));
             out_state.fullscreen = false;
             out_state.set_anti_aliasing_label(
                 to_string(self->renderer_.anti_aliasing()));
@@ -1136,7 +1166,7 @@ void EditorApplication::bind_game_ui_callbacks() noexcept {
         },
         .cycle_present_mode = [](void* const ud, const int delta) noexcept {
             auto* const self = static_cast<EditorApplication*>(ud);
-            const std::string_view cur = self->renderer_.present_mode_name();
+            const std::string_view cur = self->ui_.scene_present_mode(self->renderer_);
             int idx = cur == "IMMEDIATE" ? 0
                     : (cur == "MAILBOX" ? 1 : 2);
             idx = (idx + (delta >= 0 ? 1 : 2)) % 3;
@@ -1145,7 +1175,7 @@ void EditorApplication::bind_game_ui_callbacks() noexcept {
                 PresentPreference::mailbox,
                 PresentPreference::fifo,
             };
-            self->renderer_.set_present_mode(kPrefs[static_cast<std::size_t>(idx)]);
+            self->options_.present = kPrefs[static_cast<std::size_t>(idx)];
             self->renderer_.reset_metrics();
         },
         .set_fullscreen = [](void* const /*ud*/, const bool /*enabled*/) noexcept {},
