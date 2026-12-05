@@ -1038,6 +1038,11 @@ namespace {
 }
 
 constexpr auto render_manifest_name = "render_runtime.json";
+#if defined(_WIN32)
+constexpr auto platform_manifest_name = "render_runtime.windows.json";
+#else
+constexpr auto platform_manifest_name = "render_runtime.linux.json";
+#endif
 
 struct RenderPayload {
     std::vector<std::filesystem::path> files;
@@ -1107,7 +1112,8 @@ bool read_render_payload(const std::filesystem::path& manifest, RenderPayload& p
 bool renderer_payload_installed(const std::filesystem::path& project) {
     std::error_code ec;
     const auto engine = project / "engine";
-    const auto manifest = engine / render_manifest_name;
+    auto manifest = engine / platform_manifest_name;
+    if (!std::filesystem::exists(manifest, ec)) manifest = engine / render_manifest_name;
     if (!std::filesystem::exists(manifest, ec)) {
         return !ec && std::filesystem::is_directory(engine / "shaders", ec) &&
                std::filesystem::is_regular_file(engine / "assets/sky_clouds.png", ec);
@@ -2902,6 +2908,22 @@ bool bundle_project_runtime(
     }
 
     // 1. Copy the engine runtime executable and shared core engine DLL.
+#if !defined(_WIN32)
+    // A portable .exe name loses its suffix here and can collide with a project document or directory.
+    const auto ownership_file = inspection.project_directory / "engine" / "linux-executable.json";
+    const auto executable_name = path_to_utf8(target_exe.filename());
+    if (std::filesystem::exists(target_exe, ec)) {
+        std::ifstream previous(ownership_file);
+        const auto owned = previous ? Json::parse(previous, nullptr, false) : Json{};
+        if (!owned.is_string() || owned.get<std::string>() != executable_name) {
+            error = "The project already contains '" + executable_name +
+                "'. Choose another executable name in the project manifest.";
+            return false;
+        }
+    }
+    std::filesystem::create_directories(ownership_file.parent_path(), ec);
+    if (ec || !atomic_write_text(ownership_file, Json(executable_name).dump(), error)) return false;
+#endif
     if (!copy_file_atomically(engine_exe, target_exe, error)) {
         return false;
     }
@@ -2979,7 +3001,7 @@ bool bundle_project_runtime(
                 continue;
             }
             const std::filesystem::path ext = entry.path().extension();
-            if (ext != ".hpp" && ext != ".h") {
+            if (ext != ".hpp" && ext != ".h" && ext != ".inl") {
                 continue;
             }
             const std::filesystem::path rel =
@@ -3005,10 +3027,13 @@ bool bundle_project_runtime(
             if (!copy_file_atomically(exe_dir / library, inspection.project_directory / library, error)) return false;
             copied_fsr3 |= library == "amd_fidelityfx_vk.dll";
         }
-        if (!copy_file_atomically(renderer_manifest, engine / render_manifest_name, error)) return false;
+        if (!copy_file_atomically(renderer_manifest, engine / platform_manifest_name, error) ||
+            !copy_file_atomically(renderer_manifest, engine / render_manifest_name, error)) return false;
     } else {
         if (!copy_legacy_render_payload(exe_dir, workspace, inspection.project_directory,
                                         copied_shaders, copied_fsr3, error)) return false;
+        std::filesystem::remove(inspection.project_directory / "engine" / platform_manifest_name, ec);
+        if (ec) { error = "Unable to retire the platform renderer manifest: " + ec.message(); return false; }
         std::filesystem::remove(inspection.project_directory / "engine" / render_manifest_name, ec);
         if (ec) { error = "Unable to retire previous renderer manifest: " + ec.message(); return false; }
     }
@@ -3517,6 +3542,7 @@ bool set_project_icon(
         return false;
     }
 
+#if defined(_WIN32)
     std::error_code ec;
     if (std::filesystem::is_regular_file(inspection.executable_path, ec) &&
         !ec) {
@@ -3531,6 +3557,7 @@ bool set_project_icon(
         return bundle_project_runtime(
             inspection.project_directory, bundled, error);
     }
+#endif
     return true;
 }
 
@@ -3556,12 +3583,14 @@ bool reset_project_icon_to_default(
         return false;
     }
 
+#if defined(_WIN32)
     std::error_code ec;
     if (std::filesystem::is_regular_file(inspection.executable_path, ec) &&
         !ec) {
         return apply_ico_to_pe_executable(
             inspection.executable_path, ico_bytes, error);
     }
+#endif
     return true;
 }
 

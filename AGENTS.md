@@ -4,9 +4,9 @@ This contract applies throughout the engine. Read it before editing source, shad
 
 ## Platform and layout
 
-Build, run and profile the engine **natively on Windows x64**. Use C++23, Vulkan 1.3, SDL3, volk, VMA, GLM, GLSL/SPIR-V, MSVC, CMake and Ninja. WSL may edit files and invoke native Windows commands. Linux builds, tests, sanitizers, analyzers and benchmarks are outside the supported platform.
+Build, run and profile Windows x64 natively. Linux x86-64 supports native Release builds with GCC and Vulkan 1.3. Use C++23, Vulkan 1.3, SDL3, volk, VMA, GLM, GLSL/SPIR-V, MSVC, CMake and Ninja. Use an ext4 checkout for Linux builds in WSL2 and native MSVC for Windows checks.
 
-The only build trees are `build/windows-release`, `build/windows-debug` and `build/windows-asan`. Keep CMake and Ninja manifests in the corresponding tree. Keep normal target executables, libraries, symbols and required resources in its `bin/`. Use a unique directory under `%TEMP%` for logs, playtest projects, screenshots, benchmark JSON, A/B binaries and trial packages. Launch tools from that directory if they write to the working directory. Inspect existing contents before running tools with a fixed output directory.
+The supported build trees are `build/windows-release`, `build/windows-debug`, `build/windows-asan` and `build/linux-release`. Keep CMake and Ninja manifests in the corresponding tree. Keep normal target executables, libraries, symbols and required resources in its `bin/`. Use a unique directory under `%TEMP%` for logs, playtest projects, screenshots, benchmark JSON, A/B binaries and trial packages. Launch tools from that directory if they write to the working directory. Inspect existing contents before running tools with a fixed output directory.
 
 - `src/renderer.hpp` defines the host-facing renderer. `src/application.*` owns the SDL lifecycle, main loop and CLI orchestration.
 - `plugins/render_vulkan/` owns the Vulkan device, swapchain, frame contexts, GPU buffers, resources, pipelines, submission and timings.

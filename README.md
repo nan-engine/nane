@@ -4,7 +4,9 @@
 
 ## Start a project
 
-Open [Nain Launcher](https://github.com/nan-engine/nane-launcher) to install an engine version or create a game. Open the project in the editor, press **F5** to play and save the scene with **Ctrl+S**.
+Open [nane Launcher](https://github.com/nan-engine/nane-launcher) to install an engine version or create a game. Open the project in the editor, press **F5** to play and save the scene with **Ctrl+S**.
+
+In launcher 0.1.2 or later, choose **Engines and studios → Prebuilt release → Refresh releases**, select a version and click **Download and use**. The same Windows x64 and Linux x86-64 ZIPs are available from [GitHub Releases](https://github.com/nan-engine/nane/releases). Extract the complete ZIP and start the editor from `bin`. The editor and runtime require a Vulkan 1.3 driver.
 
 For a source installation, use Windows x64, Visual Studio 2022 with Desktop development with C++, CMake and a Vulkan 1.3-capable driver. The configure script locates MSVC and Ninja. It downloads missing pinned build dependencies when needed. Install the Vulkan SDK to compile and validate shaders.
 
@@ -27,9 +29,9 @@ scripts/build_linux.sh
 build/linux-release/bin/nane_editor --project ../projects/my_game
 ```
 
-The script configures `build/linux-release` once, builds it and runs the tests. The renderer test needs a graphical session. Executables have no `.exe` suffix. They find `libnane_engine.so` and `libSDL3.so.0` beside themselves. Game modules build as `bin/<name>_game.so`. The manifest keeps its Windows names, for example `bin/<name>_game.dll` and `<name>.exe`, and Linux maps them. To use the build from Nain Launcher, choose **Attach local bin** with `build/linux-release/bin`, or run `nane-launcher --catalog-attach nane <bin-directory>`. Linux supports Release builds only. FSR 3, icons embedded in executables and the `--playtest` agent adapter are Windows-only.
+The script configures `build/linux-release` once, builds it and runs the tests. The renderer test needs a graphical session. Executables have no `.exe` suffix. They find `libnane_engine.so` and `libSDL3.so.0` beside themselves. Game modules build as `bin/<name>_game.so`. The manifest keeps its Windows names, for example `bin/<name>_game.dll` and `<name>.exe`, and Linux maps them. To use the build from nane Launcher, choose **Attach local bin** with `build/linux-release/bin`, or run `nane-launcher --catalog-attach nane <bin-directory>`. Linux supports Release builds only. FSR 3, icons embedded in executables and the `--playtest` agent adapter are Windows-only.
 
-To deliver a game, select **Ship** in Nain Launcher and choose a new output directory. The equivalent command is `nane_launcher.exe --ship <project-directory> --output <new-directory>`. **Bundle Runtime** prepares a project for local game-module development. **Ship** produces a standalone game for distribution.
+To deliver a game, select **Ship** in nane Launcher and choose a new output directory. The equivalent command is `nane_launcher.exe --ship <project-directory> --output <new-directory>`. **Bundle Runtime** prepares a project for local game-module development. **Ship** produces a standalone game for distribution.
 
 ## Guides
 

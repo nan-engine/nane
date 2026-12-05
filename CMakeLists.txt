@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(nane VERSION 0.1.0 LANGUAGES C CXX)
+project(nane VERSION 0.1.1 LANGUAGES C CXX)
 
 include(FetchContent)
 include(ExternalProject)
@@ -432,3 +432,4 @@ if(PROJECT_IS_TOP_LEVEL)
         include(cmake/EngineTests.cmake)
     endif()
 endif()
+include(cmake/NaneBinaryRelease.cmake)

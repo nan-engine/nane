@@ -1071,8 +1071,22 @@ bool ship_project(
             return false;
         }
         const auto workspace = find_engine_workspace_root();
-        if (!workspace || within(destination, *workspace / "build")) {
-            error = "Ship requires the engine workspace and an output outside engine/build.";
+        auto installed_bin = configured_engine_bin();
+        if (!installed_bin) installed_bin = executable_directory();
+        std::string package_config;
+        if (installed_bin) {
+            std::ifstream metadata(*installed_bin / "nane-release.json");
+            if (metadata) {
+                const auto info = nlohmann::json::parse(metadata, nullptr, false);
+                if (info.is_object() && info.value("product", "") == "nane")
+                    package_config = info.value("configuration", "");
+            }
+        }
+        const bool packaged = package_config == "Release";
+        if ((!packaged && !workspace) ||
+            (packaged && within(destination, installed_bin->parent_path())) ||
+            (workspace && within(destination, *workspace / "build"))) {
+            error = "Ship requires a Release engine and an output outside its installation.";
             return false;
         }
         // Never fall back to Debug/ASan or a stale runtime bundled in a project.
@@ -1084,12 +1098,12 @@ bool ship_project(
         constexpr std::string_view runtime_label = "Linux Release";
 #endif
         const auto release_tree =
-            *workspace / "build" / (std::string(build_tree_prefix) + "release");
-        const auto release_bin = release_tree / "bin";
+            packaged ? installed_bin->parent_path() : *workspace / "build" / (std::string(build_tree_prefix) + "release");
+        const auto release_bin = packaged ? *installed_bin : release_tree / "bin";
         const auto runtime = release_bin / runtime_name;
         std::ifstream cache(release_tree / "CMakeCache.txt");
         std::string line;
-        bool release = false;
+        bool release = packaged;
         bool instrumented = false;
         while (std::getline(cache, line)) {
             release |= line == "CMAKE_BUILD_TYPE:STRING=Release";

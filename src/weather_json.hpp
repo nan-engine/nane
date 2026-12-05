@@ -75,12 +75,12 @@ bool read_weather_fields(const nlohmann::json& object, Settings& settings, const
     for (const auto& [key, value] : object.items()) {
         if (key == "enabled") {
             if (!value.is_boolean()) return false;
-            settings.enabled = value.get<bool>();
+            settings.enabled = value.template get<bool>();
             continue;
         }
         const auto field = std::find_if(fields.begin(), fields.end(), [&](const auto& f) { return key == f.key; });
         if (field == fields.end() || !value.is_number()) return false;
-        const double x = value.get<double>();
+        const double x = value.template get<double>();
         if (!(x >= field->minimum && x <= field->maximum)) return false;
         settings.*(field->member) = static_cast<float>(x);
     }
@@ -93,10 +93,10 @@ inline bool read_weather(const nlohmann::json& source, WeatherSettings& target) 
     WeatherSettings next = target;
     for (const auto& [key, value] : source.items()) {
         if (key == "sea_state") {
-            if (!value.is_number() || !(value.get<double>() >= 0 && value.get<double>() <= 1)) return false;
+            if (!value.is_number() || !(value.template get<double>() >= 0 && value.template get<double>() <= 1)) return false;
             next.sea_state = value.get<float>();
         } else if (key == "transition_seconds") {
-            if (!value.is_number() || value.get<double>() < 0 || value.get<double>() > 86400) return false;
+            if (!value.is_number() || value.template get<double>() < 0 || value.template get<double>() > 86400) return false;
             next.transition_seconds = value.get<float>();
         } else if (key == "clouds" && value.is_object()) {
             if (!read_weather_fields(value, next.clouds, cloud_fields)) return false;

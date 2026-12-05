@@ -945,6 +945,10 @@ void test_project_bundle_and_icon_workflow() {
     REQUIRE(bundle_res.copied_shaders == 0 && !bundle_res.copied_fsr3_dll);
     REQUIRE(std::filesystem::is_regular_file(created.project_directory / "engine/runtime/frame.bin"));
     REQUIRE(nane::inspect_project_directory(created.project_directory).runtime_bundled);
+    // An older engine on another OS can overwrite the shared legacy manifest.
+    write_text_file(created.project_directory / "engine/render_runtime.json",
+                    R"({"version":1,"provider":"foreign","files":[],"libraries":["foreign-runtime.so"]})");
+    REQUIRE(nane::inspect_project_directory(created.project_directory).runtime_bundled);
     std::filesystem::remove(created.project_directory / "fixture.dll");
     REQUIRE(!nane::inspect_project_directory(created.project_directory).runtime_bundled);
     write_text_file(render_manifest, R"({"version":1,"provider":"fixture","files":["runtime/../outside"],"libraries":[]})");
