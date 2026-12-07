@@ -11,12 +11,12 @@ void Renderer::initialize(SDL_Window* window, bool validation, PresentPreference
                           std::uint32_t instances, std::uint32_t workload, AntiAliasingSettings aa,
                           bool capture, bool editor, bool authored, LightingSettings lighting,
                           RenderFixture fixture, ModelVertexFormat vertices,
-                          const std::filesystem::path& ocean_shader_directory) {
+                          const std::filesystem::path& ocean_shader_directory, bool cluster_lod, std::uint32_t scene_draw_capacity) {
     state_->device.initialize(window, validation);
     const auto preference = present == PresentPreference::mailbox ? VK_PRESENT_MODE_MAILBOX_KHR :
         present == PresentPreference::fifo ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
     state_->renderer.initialize(state_->device, window, preference, mode, instances, workload, aa,
-                                capture, editor, authored, lighting, fixture, vertices, ocean_shader_directory);
+                                capture, editor, authored, lighting, fixture, vertices, ocean_shader_directory, cluster_lod, scene_draw_capacity);
 }
 
 bool Renderer::wait_idle() const noexcept {
@@ -131,6 +131,10 @@ ToneMapper Renderer::tone_mapper() const noexcept {
 DepthPrepass Renderer::depth_prepass() const noexcept {
     return state_->renderer.depth_prepass();
 }
+
+bool Renderer::wireframe_supported() const noexcept { return state_->renderer.wireframe_supported(); }
+bool Renderer::wireframe() const noexcept { return state_->renderer.wireframe(); }
+bool Renderer::set_wireframe(bool enabled) noexcept { return state_->renderer.set_wireframe(enabled); }
 
 DepthPrepass Renderer::depth_prepass_actual() const noexcept {
     return state_->renderer.depth_prepass_actual();
@@ -625,6 +629,18 @@ const VisibilitySettings &Renderer::visibility_settings() const noexcept {
 
 bool Renderer::gpu_visibility_active() const noexcept {
     return state_->renderer.gpu_visibility_active();
+}
+
+bool Renderer::cluster_lod_supported() const noexcept {
+    return state_->renderer.cluster_lod_supported();
+}
+
+bool Renderer::cluster_lod_enabled() const noexcept {
+    return state_->renderer.cluster_lod_enabled();
+}
+
+bool Renderer::set_cluster_lod(bool enabled) {
+    return state_->renderer.set_cluster_lod(enabled);
 }
 
 bool Renderer::gpu_visibility_available() const noexcept {

@@ -124,11 +124,15 @@ struct CliOptions {
     bool benchmark_gameplay = false;
     bool mcp_stdio = false;
     bool no_audio = false;
+    bool wireframe = false;
     bool validation = default_validation_enabled;
     bool show_help = false;
     bool frustum_culling = true;
     bool occlusion_culling = true;
     bool lod = true;
+    std::optional<bool> cluster_lod{};
+    std::optional<bool> spherical_impostors{};
+    std::optional<float> cluster_error_pixels{};
     bool dynamic_shadows = true;
     bool coarse_front_to_back = false;
     bool cpu_hierarchy = false;

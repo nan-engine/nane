@@ -27,6 +27,7 @@ public:
 
     // Observers of sibling entries in the renderer-owned pipeline table.
     GraphicsPipeline* grass{};
+    GraphicsPipeline* wireframe{};
     GraphicsPipeline* opaque{};
     GraphicsPipeline* standard{};
     GraphicsPipeline* skin{};

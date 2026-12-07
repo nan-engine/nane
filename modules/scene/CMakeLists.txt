@@ -19,4 +19,5 @@ target_sources(nane_engine PRIVATE
     scene_visibility.cpp
     sublevel_streaming.cpp
     vegetation_layer.cpp
+    vegetation_preset.cpp
 )

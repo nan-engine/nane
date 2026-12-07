@@ -69,6 +69,8 @@ public:
     [[nodiscard]] bool indirect_first_instance() const noexcept {
         return indirect_first_instance_;
     }
+    [[nodiscard]] bool fill_mode_non_solid() const noexcept { return fill_mode_non_solid_; }
+    [[nodiscard]] bool indirect_count() const noexcept { return indirect_count_; }
     [[nodiscard]] bool multi_draw_indirect() const noexcept {
         return multi_draw_indirect_;
     }
@@ -91,6 +93,8 @@ public:
 private:
   bool indirect_first_instance_ = false;
   bool multi_draw_indirect_ = false;
+  bool indirect_count_ = false;
+  bool fill_mode_non_solid_ = false;
   bool tessellation_shader_enabled_ = false;
   bool independent_blend_enabled_ = false;
   bool sampler_anisotropy_enabled_ = false;

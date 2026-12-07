@@ -36,6 +36,7 @@ inline constexpr std::uint32_t material_stream_water_bit = 1024U;
 inline constexpr std::uint32_t material_stream_bank_probes_bit = 2048U;
 inline constexpr std::uint32_t material_grass_wind_bit = 4096U;
 inline constexpr std::uint32_t material_skin_specular_bit = 8192U;
+inline constexpr std::uint32_t material_impostor_lighting_bit = 16384U;
 inline constexpr std::uint32_t material_coverage_transparent_mask =
     material_coverage_alpha_blend_bit | material_coverage_glass_bit;
 
@@ -139,7 +140,16 @@ struct CookedAnimationReference {
     float duration_seconds = 0.0F;
 };
 
+// A 32-view albedo/coverage atlas baked from this model in normalized local space.
+inline constexpr unsigned spherical_impostor_vertex_count = 12;
+struct SphericalImpostor {
+    std::filesystem::path atlas;
+    glm::vec3 center{}, radii{};
+    std::optional<std::filesystem::path> normal_depth, surface;
+};
+
 struct CookedModelAsset {
+    std::optional<SphericalImpostor> spherical_impostor{};
     std::filesystem::path metadata_relative_path{};
     std::filesystem::path mesh_relative_path{};
     std::filesystem::path skeleton_relative_path{};

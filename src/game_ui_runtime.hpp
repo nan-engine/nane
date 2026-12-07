@@ -61,7 +61,10 @@ struct GameUiHostState {
     std::uint32_t shadow_resolution = 2048U;
     bool sky_enabled = true;
     float exposure_ev = 0.0F;
+    float lod_error_pixels = 1.0F; // Cluster simplification tolerance in pixels.
+    bool spherical_impostors = false;
     bool bloom_enabled = false;
+    bool cluster_lod = false;
 
     void set_present_mode_label(const std::string_view label) noexcept {
         static_cast<void>(component_detail::set_fixed_cstr(present_mode_label, label));
@@ -82,6 +85,8 @@ struct GameUiHostCallbacks {
     void (*set_sky_enabled)(void* user_data, bool enabled) noexcept = nullptr;
     void (*adjust_exposure_ev)(void* user_data, float delta_ev) noexcept = nullptr;
     void (*set_bloom_enabled)(void* user_data, bool enabled) noexcept = nullptr;
+    void (*set_spherical_impostors)(void* user_data, bool enabled) noexcept = nullptr;
+    void (*set_lod_error_pixels)(void* user_data, float pixels) noexcept = nullptr;
     void (*on_new_game)(void* user_data) noexcept = nullptr;
     void (*on_restart_game)(void* user_data) noexcept = nullptr;
     void (*on_quit_requested)(void* user_data) noexcept = nullptr;
@@ -142,6 +147,7 @@ struct GameUiUpdateInput {
     glm::uvec2 viewport_extent{1280U, 720U};
     glm::vec2 mouse_pos_px{-1.0F, -1.0F};
     bool mouse_left_pressed = false;
+    bool mouse_left_down = false;
     float display_fps = 0.0F;
     glm::vec3 camera_pos{0.0F};
     glm::vec3 camera_forward{0.0F, 0.0F, -1.0F};
@@ -271,6 +277,7 @@ private:
 
     GameUiScreen screen_ = GameUiScreen::in_game;
     GameUiScreen settings_return_screen_ = GameUiScreen::pause_menu;
+    bool dragging_lod_slider_ = false;
     GameUiSettingsTab settings_tab_ = GameUiSettingsTab::graphics;
     std::size_t selected_index_ = 0U;
     bool has_started_gameplay_ = false;

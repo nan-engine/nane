@@ -49,7 +49,59 @@ using TransparentStringIndexMap =
     return lut;
 }
 
-[[nodiscard]] bool prepare_model_geometry(PreparedModel &result, CookedModelAsset &out_model) {
+// Circumscribe the normalized source sphere. The atlas mask determines the visible silhouette.
+void append_spherical_impostor(CookedModelAsset& model, ClusterLodForest& clusters) {
+    const auto& proxy = *model.spherical_impostor;
+    constexpr float phi = 1.618033989F;
+    constexpr std::array<glm::vec3, spherical_impostor_vertex_count> points{{{-1,phi,0},{1,phi,0},{-1,-phi,0},{1,-phi,0},
+        {0,-1,phi},{0,1,phi},{0,-1,-phi},{0,1,-phi},{phi,0,-1},{phi,0,1},{-phi,0,-1},{-phi,0,1}}};
+    constexpr std::array<unsigned, 60> faces{0,11,5, 0,5,1, 0,1,7, 0,7,10, 0,10,11,
+        1,5,9, 5,11,4, 11,10,2, 10,7,6, 7,1,8, 3,9,4, 3,4,2, 3,2,6, 3,6,8, 3,8,9,
+        4,9,5, 2,4,11, 6,2,10, 8,6,7, 9,8,1};
+    const auto first_vertex = static_cast<unsigned>(model.vertices.size());
+    for (const auto point : points) {
+        const auto unit = glm::normalize(point);
+        const auto p = proxy.center + unit * 1.259F * proxy.radii;
+        const auto n = glm::normalize(unit / proxy.radii);
+        const auto t = glm::normalize(glm::cross(std::abs(n.y) < .9F ? glm::vec3(0,1,0) : glm::vec3(1,0,0), n));
+        model.vertices.push_back({{p.x,p.y,p.z}, {n.x,n.y,n.z}, {}, {t.x,t.y,t.z,1}});
+    }
+    CookedModelSubmesh part{.first_index = model.indices.size(), .index_count = faces.size(),
+        .material_index = static_cast<unsigned>(model.materials.size()), .name = "Spherical impostor"};
+    part.lod_first[0] = static_cast<unsigned>(part.first_index);
+    part.lod_count[0] = static_cast<unsigned>(part.index_count);
+    part.lod_error.fill(std::numeric_limits<float>::infinity());
+    part.lod_error[0] = 0.F;
+    for (auto index : faces) model.indices.push_back(first_vertex + index);
+    CookedModelMaterial material{};
+    material.name = part.name;
+    material.base_color_texture = proxy.atlas;
+    material.factors.base_color = glm::vec4(1);
+    material.factors.roughness = 1.F;
+    material.coverage = material_coverage_alpha_mask_bit | material_coverage_detail_aa_bit | (32768U << 16U);
+    if (proxy.normal_depth && proxy.surface) {
+        material.normal_texture = proxy.normal_depth;
+        material.metallic_roughness_texture = proxy.surface;
+        material.coverage |= material_impostor_lighting_bit | material_coverage_packed_ao_bit;
+        material.factors.metallic = 1.F; // The surface atlas already contains final material factors.
+        material.factors.model = MaterialModel::subsurface;
+        material.factors.subsurface_profile = SubsurfaceProfile::foliage;
+        material.factors.subsurface_strength = 1.F;
+        const auto leaves = std::ranges::find_if(model.materials, [](const auto& source) {
+            return source.factors.subsurface_profile == SubsurfaceProfile::foliage;
+        });
+        if (leaves != model.materials.end()) material.factors.ior = leaves->factors.ior;
+    }
+    model.materials.push_back(std::move(material));
+    if (!clusters.empty()) {
+        clusters.push_back({ClusterLodNode{.center_error = glm::vec4(proxy.center, 0),
+            .extent = glm::vec4(1.259F * proxy.radii, 0), .first_index = part.lod_first[0],
+            .index_count = part.lod_count[0], .end = 1, .leaves = 1}});
+    }
+    model.submeshes.push_back(std::move(part));
+}
+
+[[nodiscard]] bool prepare_model_geometry(PreparedModel &result, CookedModelAsset &out_model, bool clustered) {
     CookedModelLoadOptions options;
     options.maximum_mesh_file_bytes = maximum_prepared_asset_bytes;
     options.maximum_submeshes = 4096;
@@ -60,7 +112,13 @@ using TransparentStringIndexMap =
         return false;
     }
     auto model = std::move(loaded).value();
-    if (!model.prebaked_lods) {
+    const bool clusterable = !model.is_skinned() && std::ranges::none_of(model.materials, [](const auto& material) {
+        return material.tessellation.enabled() || material.factors.model == MaterialModel::gpu_grass ||
+               (material.coverage & material_coverage_transparent_mask) != 0;
+    });
+    if (clustered && clusterable) {
+        result.clusters = prepare_cluster_lod(model, result.root);
+    } else if (!model.prebaked_lods) {
         if (model.lods.empty()) {
             prepare_model_lods(model, result.root);
         } else {
@@ -97,6 +155,8 @@ using TransparentStringIndexMap =
         }
         optimize_model_geometry(model);
     }
+    if (model.spherical_impostor && !model.is_skinned()) append_spherical_impostor(model, result.clusters);
+    else model.spherical_impostor.reset();
     for (const auto &submesh : model.submeshes) {
         if (submesh.material_index < model.materials.size() &&
             model.materials[submesh.material_index].factors.model == MaterialModel::gpu_grass &&
@@ -273,11 +333,11 @@ void build_texture_mip_chain(
 }
 
 PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
-    const std::span<const std::string> resident_textures) {
+    const std::span<const std::string> resident_textures, bool clustered) {
     PreparedModel result{.root = std::move(root), .path = std::move(path)};
     try {
         CookedModelAsset model{};
-        if (!prepare_model_geometry(result, model)) {
+        if (!prepare_model_geometry(result, model, clustered)) {
             return result;
         }
         std::vector<float> texture_mip_cutoffs;
@@ -348,7 +408,7 @@ PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
 BatchPreparedAssets prepare_model_assets_batch(
     const std::filesystem::path &root,
     const std::span<const std::string> model_paths,
-    const std::span<const std::string> resident_textures) {
+    const std::span<const std::string> resident_textures, bool clustered) {
     BatchPreparedAssets batch{};
     if (model_paths.empty()) {
         return batch;
@@ -371,7 +431,7 @@ BatchPreparedAssets prepare_model_assets_batch(
         entry.path = model_paths[i];
         try {
             CookedModelAsset model{};
-            if (!prepare_model_geometry(entry, model)) {
+            if (!prepare_model_geometry(entry, model, clustered)) {
                 return;
             }
             auto &reqs = per_model_tex_reqs[i];
@@ -507,7 +567,7 @@ void AssetPreparation::start() {
                 request_slot->reset();
             }
             auto result = prepare_model_asset(std::move(request.root), std::move(request.path),
-                                              request.resident_textures);
+                                              request.resident_textures, request.clustered);
             {
                 std::lock_guard lock(mutex_);
                 if (stopping_) {
@@ -542,13 +602,13 @@ void AssetPreparation::stop() noexcept {
     outstanding_ = 0;
 }
 bool AssetPreparation::request(std::filesystem::path root, std::string path,
-    std::vector<std::string> resident_textures) {
+    std::vector<std::string> resident_textures, bool clustered) {
     std::lock_guard lock(mutex_);
     if (stopping_ || !worker_.joinable() || outstanding_ == requests_.size()) {
         return false;
     }
     const auto slot = std::ranges::find_if(requests_, [](const auto &r) { return !r.has_value(); });
-    slot->emplace(Request{std::move(root), std::move(path), std::move(resident_textures)});
+    slot->emplace(Request{std::move(root), std::move(path), std::move(resident_textures), clustered});
     high_water_ = std::max(high_water_, static_cast<std::size_t>(++outstanding_));
     wake_.notify_one();
     return true;

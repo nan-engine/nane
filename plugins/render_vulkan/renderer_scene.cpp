@@ -57,8 +57,10 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
 }
 void VulkanRenderer::set_visibility_settings(VisibilitySettings settings) noexcept {
     settings.lod_pixel_error = std::isfinite(settings.lod_pixel_error)
-                                   ? std::clamp(settings.lod_pixel_error, 0.1F, 8.0F)
+                                   ? std::clamp(settings.lod_pixel_error, min_lod_error_pixels, max_lod_error_pixels)
                                    : 1.0F;
+    settings.cluster_error_pixels = valid_lod_error_pixels(settings.cluster_error_pixels)
+        ? settings.cluster_error_pixels : 1.0F;
     visibility_settings_ = settings;
     hiz_valid_ = false;
     packet_document_revision_ = 0;
@@ -295,7 +297,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
     const bool gpu = visibility_pipeline_.get() != VK_NULL_HANDLE && !scene_metadata_.empty() &&
                      visibility_settings_.backend != VisibilitySettings::Backend::cpu &&
                      (visibility_settings_.backend == VisibilitySettings::Backend::gpu ||
-                      scene_metadata_.size() >= 1024);
+                      cluster_lod_enabled_ || scene_metadata_.size() >= 1024);
     if (gpu) {
         if (!gpu_visibility_active_) {
             gpu_packet_revision_ = 0;
@@ -488,6 +490,31 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
             const float scale = lod_transform_scale(instance.model_row_0,
                 instance.model_row_1, instance.model_row_2);
             const auto &b = world_bounds_[i];
+            if (instance_visibility_[i] && submesh.impostor_sphere.w != 0.F) {
+                const glm::vec4 p(glm::vec3(submesh.impostor_sphere), 1.F);
+                const glm::vec3 anchor(glm::dot(instance.model_row_0, p), glm::dot(instance.model_row_1, p),
+                                       glm::dot(instance.model_row_2, p));
+                const float radius = std::abs(submesh.impostor_sphere.w) * scale;
+                const float depth = glm::dot(glm::row(vp, 3), glm::vec4(anchor, 1)) - radius;
+                const bool shell = submesh.impostor_sphere.w < 0.F;
+                unsigned coverage = 0;
+                if (scene_impostors_fit_ && visibility_settings_.spherical_impostors && visibility_settings_.lod && depth > 0.F) {
+                    const float diameter = 2.F * radius * focal_pixels;
+                    const float limit = depth * spherical_impostor_diameter_pixels;
+                    if (!fade_enabled) coverage = diameter <= limit ? 254U : 0U;
+                    else if (diameter <= .875F * limit) coverage = 254U;
+                    else if (diameter < 1.125F * limit)
+                        coverage = static_cast<unsigned>(std::lround(254.F * (1.F - glm::smoothstep(.875F, 1.125F, diameter / limit))));
+                }
+                if (coverage > 0 && coverage < 254) {
+                    // Bytes 0 and 1 retain their culled / fully visible meanings.
+                    instance_visibility_[i] = static_cast<std::uint8_t>(1U + coverage);
+                } else if ((coverage == 254) != shell) {
+                    instance_visibility_[i] = 0;
+                    --visibility_statistics_.submitted;
+                }
+                if (shell && instance_visibility_[i]) ++visibility_statistics_.impostors;
+            }
             LodProjection lod_view{};
             if (submesh.lod_sphere.w > 0.F) {
                 const glm::vec4 p(glm::vec3(submesh.lod_sphere), 1.F);
@@ -524,13 +551,18 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
             visible.index_count = lod == 0 ? draw.index_count : submesh.lod_count[lod];
             for (auto i = draw.first_instance; i < draw.first_instance + draw.instance_count; ++i) {
                 const auto &fade = instance_lod_fades_[i];
-                const bool transitioning = fade_enabled && fade.previous != fade.current && fade.progress < 1.0F;
+                const bool blending_impostor = instance_visibility_[i] > 1U;
+                const bool transitioning = !blending_impostor && fade_enabled && fade.previous != fade.current && fade.progress < 1.0F;
                 const auto current_lod = fade_enabled ? fade.current : instance_lods_[i];
                 if (instance_visibility_[i] && (current_lod == lod ||
                     (transitioning && fade.previous == lod))) {
-                    const auto token = transitioning
-                        ? encode_lod_visibility(i, fade.progress, fade.previous == lod, lod_fade_pattern_)
-                        : std::optional<std::uint32_t>{i};
+                    std::optional<std::uint32_t> token{i};
+                    if (blending_impostor) {
+                        const float phase = float(instance_visibility_[i] - 1U) / 254.F;
+                        token = encode_lod_visibility(i, phase, submesh.impostor_sphere.w > 0.F, LodFadePattern::bayer8);
+                    } else if (transitioning) {
+                        token = encode_lod_visibility(i, fade.progress, fade.previous == lod, lod_fade_pattern_);
+                    }
                     assert(token.has_value());
                     visibility_scratch_.push_back(*token);
                     ++visible.instance_count;
@@ -563,7 +595,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
         }
     }
     // Draw emission counts include both LODs; visibility counts unique sources.
-    visibility_statistics_.visible = count - visibility_statistics_.frustum_rejected -
+    visibility_statistics_.visible = visibility_statistics_.submitted - visibility_statistics_.frustum_rejected -
                                       visibility_statistics_.occlusion_rejected;
     reset_lod_fades_ = false;
     if (data_changed) {

@@ -98,6 +98,8 @@ void unite_nodes(
 
 struct MicroCardComponent {
     std::array<float, 3U> centroid{};
+    std::array<float, 3U> low{}, high{};
+    float scale_limit = std::numeric_limits<float>::max();
     double area = 0.0;
     std::uint32_t tri_begin = 0U;
     std::uint32_t tri_count = 0U;
@@ -138,25 +140,146 @@ struct MicroCardComponent {
     return true;
 }
 
-[[nodiscard]] std::optional<CookedTextureAsset> foliage_opacity(
-    const CookedModelMaterial& material, const std::filesystem::path& asset_root) {
-    std::optional<CookedTextureAsset> opacity;
-    if (!asset_root.empty() && material.base_color_texture) {
-        auto texture = load_cooked_texture_asset(asset_root, *material.base_color_texture);
-        if (texture && texture->pixel_format == CookedTexturePixelFormat::rgba8_unorm) {
-            opacity = std::move(texture).value();
-        } else if (texture && is_block_compressed_format(texture->pixel_format)) {
-            CookedTextureAsset decoded;
-            std::string error;
-            if (decode_bc_mip0_to_rgba8(*texture, decoded.pixels, error)) {
-                decoded.width = texture->width;
-                decoded.height = texture->height;
-                decoded.row_stride_bytes = decoded.width * 4U;
-                opacity = std::move(decoded);
+constexpr float phi = 1.618034F;
+constexpr std::array<glm::vec3, 12> crown_directions{{{-1, phi, 0},
+                                                {1, phi, 0},
+                                                {-1, -phi, 0},
+                                                {1, -phi, 0},
+                                                {0, -1, phi},
+                                                {0, 1, phi},
+                                                {0, -1, -phi},
+                                                {0, 1, -phi},
+                                                {phi, 0, -1},
+                                                {phi, 0, 1},
+                                                {-phi, 0, -1},
+                                                {-phi, 0, 1}}};
+constexpr std::array<unsigned, 60> crown_faces{
+    0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4,  11, 10, 2,  10, 7, 6, 7, 1, 8,
+    3, 9,  4, 3, 4, 2, 3, 2, 6, 3, 6, 8,  3, 8,  9,  4, 9, 5, 2, 4,  11, 6,  2,  10, 8,  6, 7, 9, 8, 1};
+struct CrownClump {
+    std::array<float, crown_directions.size()> furthest{};
+    std::array<glm::vec3, crown_directions.size()> support{};
+    std::array<std::uint32_t, crown_directions.size()> source_vertices{};
+    glm::vec3 centroid{0.0F};
+    glm::vec2 uv{};
+    // Original triangle whose UV chart straddles the leaf cutout.
+    std::array<unsigned, 3> chart_vertices{};
+    float chart_area = 0.F;
+    float best_alpha = -1.0F;
+    float leaf_area = 0.0F;
+};
+
+std::vector<CrownClump> sample_crown(const CookedModelAsset& model, const CookedModelMaterial& material,
+        const std::optional<CookedTextureAsset>& opacity, std::span<const unsigned> source,
+        glm::vec3 low, glm::vec3 high, unsigned nx, unsigned ny, unsigned nz, std::size_t sample_limit) {
+    const glm::vec3 extent = high - low;
+    if (std::min({extent.x, extent.y, extent.z}) <= std::max({extent.x, extent.y, extent.z}) * 0.001F)
+        return {};
+    const auto position = [&](unsigned i) {
+        const auto& p = model.vertices[i].position;
+        return glm::vec3(p[0], p[1], p[2]);
+    };
+    std::vector<CrownClump> clumps(nx * ny * nz);
+    const glm::vec3 cell_size = (high - low) / glm::vec3(nx, ny, nz);
+    const float face_area =
+        std::max({cell_size.x * cell_size.y, cell_size.z * cell_size.y, cell_size.x * cell_size.z});
+    const float cutoff = static_cast<float>(material.coverage >> 16U) / 65535.0F;
+    // Four equal-area subtriangles, including small leaf charts near the edges.
+    constexpr std::array<glm::vec3, 4> weights{{{4, 1, 1}, {1, 4, 1}, {1, 1, 4}, {2, 2, 2}}};
+    const auto triangles = source.size() / 3;
+    const auto samples = std::min(triangles, sample_limit);
+    for (std::size_t i = 0; i < samples; ++i) {
+        // Stratify over the Morton-sorted LOD0 range, including each interval's area.
+        const auto begin = i * triangles / samples;
+        const auto width = (i + 1) * triangles / samples - begin;
+        const auto hash = static_cast<unsigned>(i) * 2654435761U;
+        const auto tri = 3 * (begin + (width == 1 ? 0 : (hash ^ (hash >> 16)) % width));
+        const auto a = position(source[tri]), b = position(source[tri + 1]), c = position(source[tri + 2]);
+        const float area = glm::length(glm::cross(b - a, c - a)) * (0.125F * static_cast<float>(width));
+        if (area <= 0.0F) continue;
+        const auto uv = [&](unsigned corner) {
+            const auto& t = model.vertices[source[tri + corner]].texcoord;
+            return glm::vec2(t[0], t[1]);
+        };
+        const auto ta = uv(0), tb = uv(1), tc = uv(2);
+        std::array<unsigned, 4> occupied{};
+        unsigned hits = 0;
+        for (auto w : weights) {
+            w /= 6.0F;
+            const auto texcoord = ta * w.x + tb * w.y + tc * w.z;
+            const float alpha =
+                material.factors.base_color.a *
+                (opacity ? sample_rgba8_alpha_repeat_bilinear(*opacity, texcoord.x, 1.0F - texcoord.y)
+                         : 1.0F);
+            if (alpha < cutoff || alpha <= 0.0F) continue;
+            const auto p = a * w.x + b * w.y + c * w.z;
+            const auto grid = glm::clamp((p - low) / cell_size, glm::vec3(0), glm::vec3(nx, ny, nz));
+            const auto x = std::min(static_cast<unsigned>(grid.x), nx - 1);
+            const auto y = std::min(static_cast<unsigned>(grid.y), ny - 1);
+            const auto z = std::min(static_cast<unsigned>(grid.z), nz - 1);
+            const auto cell = (y * nz + z) * nx + x;
+            occupied[hits++] = cell;
+            auto& clump = clumps[cell];
+            for (std::size_t k = 0; k < crown_directions.size(); ++k) {
+                const float projection = glm::dot(crown_directions[k], grid);
+                if (clump.leaf_area == 0 || projection > clump.furthest[k]) {
+                    clump.support[k] = p;
+                    clump.furthest[k] = projection;
+                    clump.source_vertices[k] = source[tri + (w.y > w.x ? 1 : w.z > w.x ? 2 : 0)];
+                }
+            }
+            clump.centroid += p * area;
+            clump.leaf_area += area;
+            if (alpha > clump.best_alpha) {
+                clump.best_alpha = alpha;
+                clump.uv = texcoord;
+
+            }
+        }
+        // A fully opaque atlas island cannot reproduce a branch silhouette when enlarged.
+        if (opacity && hits > 0 && hits < weights.size()) {
+            const float uv_area = std::abs((tb.x-ta.x)*(tc.y-ta.y) - (tb.y-ta.y)*(tc.x-ta.x));
+            for (unsigned j = 0; j < hits; ++j) {
+                auto& clump = clumps[occupied[j]];
+                if (uv_area > clump.chart_area) {
+                    clump.chart_area = uv_area;
+                    clump.chart_vertices = {source[tri], source[tri + 1], source[tri + 2]};
+                }
             }
         }
     }
-    return opacity;
+    std::erase_if(clumps, [&](const CrownClump& clump) {
+        return clump.leaf_area <= face_area * 0.25F || (opacity && clump.chart_area <= 1.0e-8F);
+    });
+    std::ranges::sort(clumps, std::greater{}, &CrownClump::leaf_area);
+    return clumps;
+}
+
+void write_crown_interiors(CookedModelAsset& model, std::span<const CrownClump> clumps,
+                           float radius, bool textured, std::size_t cursor) {
+    for (const auto& clump : clumps) {
+        const auto center = clump.centroid / clump.leaf_area;
+        const auto base = static_cast<unsigned>(model.vertices.size());
+        if (textured) {
+            for (std::size_t i = 0; i < crown_faces.size(); ++i) {
+                const auto p = glm::mix(center, clump.support[crown_faces[i]], radius);
+                auto vertex = model.vertices[clump.chart_vertices[i % 3]];
+                vertex.position = {p.x, p.y, p.z};
+                model.indices[cursor++] = static_cast<unsigned>(model.vertices.size());
+                model.vertices.push_back(vertex);
+            }
+            continue;
+        }
+        for (std::size_t k = 0; k < crown_directions.size(); ++k) {
+            const auto p = glm::mix(center, clump.support[k], radius);
+            auto vertex = model.vertices[clump.source_vertices[k]];
+            vertex.position = {p.x, p.y, p.z};
+            vertex.texcoord = {clump.uv.x, clump.uv.y};
+            model.vertices.push_back(vertex);
+        }
+        for (const auto corner : crown_faces)
+            model.indices[cursor++] = base + corner;
+    }
 }
 
 // Inner clumps use the same leaf material in color, depth and shadow passes.
@@ -176,91 +299,11 @@ void add_crown_interiors(CookedModelAsset& model, CookedModelSubmesh& mesh,
         low = glm::min(low, position(i));
         high = glm::max(high, position(i));
     }
-    const glm::vec3 extent = high - low;
-    if (source.size() % 3U ||
-        std::min({extent.x, extent.y, extent.z}) <= std::max({extent.x, extent.y, extent.z}) * 0.001F)
-        return;
-
-    constexpr float phi = 1.618034F;
-    constexpr std::array<glm::vec3, 12> directions{{{-1, phi, 0},
-                                                    {1, phi, 0},
-                                                    {-1, -phi, 0},
-                                                    {1, -phi, 0},
-                                                    {0, -1, phi},
-                                                    {0, 1, phi},
-                                                    {0, -1, -phi},
-                                                    {0, 1, -phi},
-                                                    {phi, 0, -1},
-                                                    {phi, 0, 1},
-                                                    {-phi, 0, -1},
-                                                    {-phi, 0, 1}}};
-    constexpr std::array<unsigned, 60> faces{
-        0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4,  11, 10, 2,  10, 7, 6, 7, 1, 8,
-        3, 9,  4, 3, 4, 2, 3, 2, 6, 3, 6, 8,  3, 8,  9,  4, 9, 5, 2, 4,  11, 6,  2,  10, 8,  6, 7, 9, 8, 1};
-    struct Clump {
-        std::array<float, directions.size()> furthest{};
-        std::array<glm::vec3, directions.size()> support{};
-        std::array<std::uint32_t, directions.size()> source_vertices{};
-        glm::vec3 centroid{0.0F};
-        glm::vec2 uv{};
-        std::array<glm::vec2, 3> chart{};
-        float best_alpha = -1.0F;
-        float leaf_area = 0.0F;
-    };
     const unsigned nx = source.size() >= 30'000 ? 5 : 3;
     const unsigned ny = source.size() >= 30'000 ? 8 : 5;
     const unsigned nz = nx;
-    std::vector<Clump> clumps(nx * ny * nz);
-    const glm::vec3 cell_size = extent / glm::vec3(nx, ny, nz);
-    const float face_area =
-        std::max({cell_size.x * cell_size.y, cell_size.z * cell_size.y, cell_size.x * cell_size.z});
-    const float cutoff = static_cast<float>(material.coverage >> 16U) / 65535.0F;
-    // Four equal-area subtriangles, including small leaf charts near the edges.
-    constexpr std::array<glm::vec3, 4> weights{{{4, 1, 1}, {1, 4, 1}, {1, 1, 4}, {2, 2, 2}}};
-    for (std::size_t tri = 0; tri < source.size(); tri += 3) {
-        const auto a = position(source[tri]), b = position(source[tri + 1]), c = position(source[tri + 2]);
-        const float area = glm::length(glm::cross(b - a, c - a)) * 0.125F;
-        if (area <= 0.0F) continue;
-        const auto uv = [&](unsigned corner) {
-            const auto& t = model.vertices[source[tri + corner]].texcoord;
-            return glm::vec2(t[0], t[1]);
-        };
-        const auto ta = uv(0), tb = uv(1), tc = uv(2);
-        for (auto w : weights) {
-            w /= 6.0F;
-            const auto texcoord = ta * w.x + tb * w.y + tc * w.z;
-            const float alpha =
-                material.factors.base_color.a *
-                (opacity ? sample_rgba8_alpha_repeat_bilinear(*opacity, texcoord.x, 1.0F - texcoord.y)
-                         : 1.0F);
-            if (alpha < cutoff || alpha <= 0.0F) continue;
-            const auto p = a * w.x + b * w.y + c * w.z;
-            const auto grid = glm::clamp((p - low) / cell_size, glm::vec3(0), glm::vec3(nx, ny, nz));
-            const auto x = std::min(static_cast<unsigned>(grid.x), nx - 1);
-            const auto y = std::min(static_cast<unsigned>(grid.y), ny - 1);
-            const auto z = std::min(static_cast<unsigned>(grid.z), nz - 1);
-            auto& clump = clumps[(y * nz + z) * nx + x];
-            for (std::size_t k = 0; k < directions.size(); ++k) {
-                const float projection = glm::dot(directions[k], grid);
-                if (clump.leaf_area == 0 || projection > clump.furthest[k]) {
-                    clump.support[k] = p;
-                    clump.furthest[k] = projection;
-                    clump.source_vertices[k] = source[tri + (w.y > w.x ? 1 : w.z > w.x ? 2 : 0)];
-                }
-            }
-            clump.centroid += p * area;
-            clump.leaf_area += area;
-            if (alpha > clump.best_alpha) {
-                clump.best_alpha = alpha;
-                clump.uv = texcoord;
-                clump.chart = {ta, tb, tc};
-            }
-        }
-    }
-    std::ranges::sort(clumps, std::greater{}, &Clump::leaf_area);
-    const auto clump_budget = source.size() / (faces.size() * 10);
-    const auto occupied = static_cast<std::size_t>(
-        std::ranges::count_if(clumps, [&](const Clump& c) { return c.leaf_area > face_area * 0.25F; }));
+    const auto clumps = sample_crown(model, material, opacity, source, low, high, nx, ny, nz, source.size() / 3);
+    const auto clump_budget = source.size() / (crown_faces.size() * 10);
     constexpr std::array<float, model_lod_count> radius{0, 0, 0.40F, 0.70F, 0.86F, 0.97F};
     for (std::size_t level = 2; level < model_lod_count; ++level) {
         const auto first = mesh.lod_first[level], count = mesh.lod_count[level];
@@ -271,10 +314,10 @@ void add_crown_interiors(CookedModelAsset& model, CookedModelSubmesh& mesh,
         }
         if (count >= previous) continue;
         // Small plants should not spend their entire coarse mesh budget on interior faces.
-        const auto n = std::min({occupied, (previous - count - 1) / faces.size(), clump_budget});
-        const auto added = n * faces.size();
+        const auto n = std::min({clumps.size(), (previous - count - 1) / crown_faces.size(), clump_budget});
+        const auto added = n * crown_faces.size();
         if (!n || model.indices.size() > max_indices - added ||
-            model.vertices.size() > 32'000'000U - n * directions.size())
+            model.vertices.size() > 32'000'000U - n * (opacity ? crown_faces.size() : crown_directions.size()))
             continue;
         // Seed depth with the crown interior before shading the surrounding cutouts.
         // Only this submesh's generated ranges follow this one in the index buffer.
@@ -282,29 +325,7 @@ void add_crown_interiors(CookedModelAsset& model, CookedModelSubmesh& mesh,
         for (auto& offset : mesh.lod_first) {
             if (offset > first) offset += static_cast<unsigned>(added);
         }
-        auto cursor = first;
-        for (std::size_t i = 0; i < n; ++i) {
-            const auto& clump = clumps[i];
-            const auto center = clump.centroid / clump.leaf_area;
-            const auto base = static_cast<unsigned>(model.vertices.size());
-            for (std::size_t k = 0; k < directions.size(); ++k) {
-                const auto p = glm::clamp(glm::mix(center, clump.support[k], radius[level]), low, high);
-                auto vertex = model.vertices[clump.source_vertices[k]];
-                vertex.position = {p.x, p.y, p.z};
-                auto uv = clump.uv;
-                if (opacity) {
-                    // Stay inside a single leaf's UV chart and keep its texture and tangent basis.
-                    const glm::vec3 dir = glm::normalize(directions[k]);
-                    const auto edge = glm::mix(clump.chart[1], clump.chart[2], 0.5F + 0.5F * dir.x);
-                    const auto chart_uv = glm::mix(clump.chart[0], edge, 0.55F + 0.4F * dir.y);
-                    uv = glm::mix(uv, chart_uv, 0.9F - 0.5F * radius[level]);
-                }
-                vertex.texcoord = {uv.x, uv.y};
-                model.vertices.push_back(vertex);
-            }
-            for (const auto corner : faces)
-                model.indices[cursor++] = base + corner;
-        }
+        write_crown_interiors(model, std::span{clumps}.first(n), radius[level], opacity.has_value(), first);
         mesh.lod_count[level] += static_cast<unsigned>(added);
     }
 }
@@ -420,6 +441,8 @@ void add_crown_interiors(CookedModelAsset& model, CookedModelSubmesh& mesh,
     double total_area = 0.0;
     for (std::uint32_t c = 0U; c < component_count; ++c) {
         auto& comp = components[c];
+        comp.low.fill(std::numeric_limits<float>::max());
+        comp.high.fill(std::numeric_limits<float>::lowest());
         comp.tri_begin = comp_offsets[c];
         comp.tri_count = component_tri_counts[c];
         std::array<double, 3U> weighted_center{};
@@ -432,6 +455,8 @@ void add_crown_interiors(CookedModelAsset& model, CookedModelSubmesh& mesh,
             const auto& p2 = model.vertices[model.indices[base + 2U]].position;
             for (const auto& p : {p0, p1, p2}) {
                 for (std::size_t a = 0U; a < 3U; ++a) {
+                    comp.low[a] = std::min(comp.low[a], p[a]);
+                    comp.high[a] = std::max(comp.high[a], p[a]);
                     bmin[a] = std::min(bmin[a], p[a]);
                     bmax[a] = std::max(bmax[a], p[a]);
                 }
@@ -459,6 +484,22 @@ void add_crown_interiors(CookedModelAsset& model, CookedModelSubmesh& mesh,
     }
 
     if (total_area <= 0.0) return false;
+    if (opacity && !blade_strips) {
+        // Small needles can fill their share of the crown. A broad branch card must
+        // not grow across the tree or be flattened against its bounds.
+        const float crown_diameter = std::min(bmax[1] - bmin[1], std::max(bmax[0] - bmin[0], bmax[2] - bmin[2]));
+        for (auto& comp : components) {
+            float width = 0.F;
+            for (std::size_t a = 0; a < 3; ++a) {
+                width = std::max(width, comp.high[a] - comp.low[a]);
+                const float left = comp.centroid[a] - comp.low[a], right = comp.high[a] - comp.centroid[a];
+                if (left > 1.e-6F) comp.scale_limit = std::min(comp.scale_limit, (comp.centroid[a] - bmin[a]) / left);
+                if (right > 1.e-6F) comp.scale_limit = std::min(comp.scale_limit, (bmax[a] - comp.centroid[a]) / right);
+            }
+            const float diameter_limit = .14F * crown_diameter / std::max(width, 1.e-6F);
+            comp.scale_limit = std::max(1.F, std::min(comp.scale_limit, diameter_limit));
+        }
+    }
     const std::array<float, 3U> inv_extent{
         1.0F / std::max(bmax[0] - bmin[0], 1.0e-5F),
         1.0F / std::max(bmax[1] - bmin[1], 1.0e-5F),
@@ -552,6 +593,7 @@ void add_crown_interiors(CookedModelAsset& model, CookedModelSubmesh& mesh,
         scratch.reserve(kept_indices);
         for (const std::uint32_t rank : kept_ranks) {
             const auto& comp = components[rank];
+            const float component_scale = std::min(card_scale, comp.scale_limit);
             if (++current_stamp == 0U) {
                 std::ranges::fill(vertex_stamp, 0U);
                 current_stamp = 1U;
@@ -569,7 +611,7 @@ void add_crown_interiors(CookedModelAsset& model, CookedModelSubmesh& mesh,
                             if (blade_strips && a == 1U) continue;
                             const float offset = cloned.position[a] - center[a];
                             cloned.position[a] = std::clamp(
-                                center[a] + offset * card_scale, bmin[a], bmax[a]);
+                                center[a] + offset * component_scale, bmin[a], bmax[a]);
                         }
                         model.vertices.push_back(cloned);
                     }
@@ -777,6 +819,57 @@ bool prepare_strand_lods(CookedModelAsset& model, CookedModelSubmesh& mesh,
     return true;
 }
 } // namespace
+
+std::optional<CookedTextureAsset> load_model_texture_rgba(
+    const std::optional<std::filesystem::path>& reference, const std::filesystem::path& asset_root) {
+    if (asset_root.empty() || !reference) return std::nullopt;
+    auto texture = load_cooked_texture_asset(asset_root, *reference);
+    if (!texture) return std::nullopt;
+    if (texture->pixel_format == CookedTexturePixelFormat::rgba8_unorm) return std::move(*texture);
+    CookedTextureAsset decoded;
+    std::string error;
+    if (!decode_bc_mip0_to_rgba8(*texture, decoded.pixels, error)) return std::nullopt;
+    decoded.width = texture->width;
+    decoded.height = texture->height;
+    decoded.row_stride_bytes = decoded.width * 4U;
+    return decoded;
+}
+
+std::optional<CookedTextureAsset> load_foliage_opacity(
+    const CookedModelMaterial& material, const std::filesystem::path& asset_root) {
+    return load_model_texture_rgba(material.base_color_texture, asset_root);
+}
+
+float append_cluster_crown(CookedModelAsset& model, const CookedModelMaterial& material,
+        const std::optional<CookedTextureAsset>& opacity, std::span<const unsigned> base_indices,
+        glm::vec3 low, glm::vec3 high, std::size_t remaining_indices, std::size_t proxy_indices) {
+    if ((material.base_color_texture && !opacity) || remaining_indices < crown_faces.size()) return 0.F;
+    const float removed = 1.F - static_cast<float>(proxy_indices) / static_cast<float>(base_indices.size());
+    if (removed <= .45F) return 0.F;
+    // A cut represents only this subtree. Sample its original leaves, never an
+    // ancestor's fill. Empty cells between lobes stay empty at mixed resolutions.
+    const auto clumps = sample_crown(model, material, opacity, base_indices, low, high, 3, 4, 3, 512);
+    const auto count = std::min({clumps.size(), remaining_indices / crown_faces.size(), std::size_t{8}});
+    if (!count || model.vertices.size() + count * (opacity ? crown_faces.size() : crown_directions.size()) > 32'000'000U) return 0.F;
+    const auto first = model.indices.size();
+    model.indices.resize(first + count * crown_faces.size());
+    const float radius = std::min(1.F, (removed - .35F) * 1.9F);
+    const auto selected = std::span{clumps}.first(count);
+    write_crown_interiors(model, selected, radius, opacity.has_value(), first);
+    // Draw the interior first so its depth can reject the surrounding cutouts.
+    std::rotate(model.indices.begin() + (first - proxy_indices), model.indices.begin() + first, model.indices.end());
+    float max_radius_squared = 0;
+    for (const auto& clump : selected) {
+        const auto center = clump.centroid / clump.leaf_area;
+        for (const auto& point : clump.support) {
+            const auto offset = point - center;
+            max_radius_squared = std::max(max_radius_squared, glm::dot(offset, offset));
+        }
+    }
+    // A planar leaf can have almost zero collapse error. Limit the projected
+    // size of its new interior surface with the same camera and shadow error budget.
+    return .25F * radius * std::sqrt(max_radius_squared);
+}
 
 void optimize_model_geometry(CookedModelAsset &model) {
     if (model.vertices.empty() || model.indices.empty()) return;
@@ -1200,7 +1293,7 @@ void prepare_model_lods(CookedModelAsset &model, const std::filesystem::path& as
         const bool crown = has_foliage && alpha_masked && !preserve_mapping &&
             model.skin_vertices.empty() && !model.skinned_lods;
         const auto opacity = !textured_hair && alpha_masked && !preserve_mapping && (crown || count >= 512U * 3U)
-            ? foliage_opacity(model.materials[mesh.material_index], asset_root) : std::nullopt;
+            ? load_foliage_opacity(model.materials[mesh.material_index], asset_root) : std::nullopt;
         if (!textured_hair && !preserve_mapping && ((alpha_masked && count >= 512U * 3U) || blade_strips)) {
             if (position_ids.empty()) {
                 position_ids = build_position_ids(
@@ -1253,7 +1346,7 @@ void prepare_model_lods(CookedModelAsset &model, const std::filesystem::path& as
             const float error_limit = preserve_mapping ? 0.001F : alpha_masked ? foliage_error_limits[level]
                 : opaque_error_limits[level];
             const unsigned options = alpha_masked && !preserve_mapping
-                ? static_cast<unsigned>(meshopt_SimplifyPermissive |
+                ? static_cast<unsigned>((opacity && !textured_hair ? 0 : meshopt_SimplifyPermissive) |
                     (level >= 4U ? (textured_hair ? meshopt_SimplifyPrune : meshopt_SimplifyLockBorder) : 0))
                 : static_cast<unsigned>(meshopt_SimplifyLockBorder);
             auto reduced = meshopt_simplifyWithAttributes(

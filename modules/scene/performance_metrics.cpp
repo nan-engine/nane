@@ -576,6 +576,10 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     output += ",\n";
     integer("frustum_rejected", result.frustum_rejected);
     integer("occlusion_rejected", result.occlusion_rejected);
+    integer("model_groups", result.model_groups);
+    integer("cluster_groups", result.cluster_groups);
+    integer("visible_clusters", result.clusters);
+    integer("visible_cluster_leaves", result.cluster_leaves);
     integer("lod0_instances", result.lod_instances[0]);
     integer("lod1_instances", result.lod_instances[1]);
     integer("lod2_instances", result.lod_instances[2]);

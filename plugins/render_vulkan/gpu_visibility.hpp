@@ -10,8 +10,8 @@
 namespace nane {
 inline constexpr std::uint32_t max_shadow_draw_groups = 4096U;
 
-// Four aggregate counters followed by the per-level histogram, shared with GLSL.
-inline constexpr VkDeviceSize visibility_header_bytes = (4U + model_lod_count) * sizeof(std::uint32_t);
+// Four aggregates, the per-level histogram, then drawn impostors and suppressed alternatives.
+inline constexpr VkDeviceSize visibility_header_bytes = (6U + model_lod_count) * sizeof(std::uint32_t);
 
 struct alignas(16) VisibilitySource {
     glm::vec4 center{}, extent{};
@@ -22,7 +22,7 @@ struct alignas(16) VisibilityGroup {
     std::array<std::uint32_t, model_lod_count> firsts{};
     std::array<float, model_lod_count> errors{};
     std::array<std::uint32_t, 2> std430_padding{};
-    glm::vec4 lod_sphere{};
+    glm::vec4 lod_sphere{}, impostor_sphere{};
 };
 struct alignas(16) VisibilityUniforms {
     glm::mat4 view_projection{1};
@@ -41,12 +41,15 @@ struct alignas(16) ShadowVisibilityUniforms {
     glm::uvec4 config{}; // x: source_count, y: group_count, z: cascade_mask, w: lod_enabled
     glm::vec4 params{};  // x: lod_pixel_error
 };
-static_assert(sizeof(VisibilitySource) == 32 && offsetof(VisibilityGroup, lod_sphere) == 96 && sizeof(VisibilityGroup) == 112);
+static_assert(sizeof(VisibilitySource) == 32 && offsetof(VisibilityGroup, lod_sphere) == 96 && offsetof(VisibilityGroup, impostor_sphere) == 112 && sizeof(VisibilityGroup) == 128);
 static_assert(offsetof(VisibilityUniforms, grid) == 288);
 static_assert(sizeof(ShadowVisibilityUniforms) == 432);
 struct GpuVisibilityFrame {
     GpuBuffer visible, indirect, metadata, groups, uniform, staging, readback;
     GpuBuffer shadow_indirect, shadow_uniform;
+    GpuBuffer cluster_nodes, cluster_groups;
+    std::array<GpuBuffer, 5> cluster_outputs;
+    std::array<VkDescriptorSet, 5> cluster_sets{};
     VkDescriptorSet descriptor = VK_NULL_HANDLE;
     VkDescriptorSet shadow_descriptor = VK_NULL_HANDLE;
     std::uint64_t scene_revision = 0;

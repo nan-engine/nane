@@ -239,7 +239,7 @@ void main()
 
     const vec3 authoredNormal = safeNormalize(inWorldNormal, vec3(0.0, 1.0, 0.0));
     // Both sides of a groom ribbon carry the same outward normal of the hair volume.
-    const vec3 geomNormal = model == 4u ? authoredNormal
+    vec3 geomNormal = model == 4u ? authoredNormal
         : materialFaceNormal(pushConstants.padding, authoredNormal);
     // Geometric curvature must be evaluated while the fragment quad is intact.
     const bool skinProfile = model == 2u && profile == 5u;
@@ -247,11 +247,24 @@ void main()
     if (usesSkinLighting(model, profile, inSubsurfaceStrength)) {
         skinCurvature = skinMeshCurvature(geomNormal, dWorldDx, dWorldDy);
     }
+    const bool litImpostor = (pushConstants.padding & 16384u) != 0u;
+    vec3 lightingPosition = inWorldPosition;
+    float subsurfaceStrength = inSubsurfaceStrength;
     vec3 surfaceNormal = geomNormal;
     float normVar = 0.0;
     float hairTanVar = 0.0;
     if (model != 1u) {
-        if (model == 4u) {
+        if (litImpostor) {
+            const vec4 normalDepth = textureGrad(materialNormalTexture, inUv, uvDx, uvDy) * 2.0 - 1.0;
+            const mat3 objectNormalToWorld = mat3(inWorldTangent, inWorldBitangent, inWorldNormal);
+            surfaceNormal = safeNormalize(objectNormalToWorld * normalDepth.xyz,
+                                          safeNormalize(objectNormalToWorld[1], vec3(0,1,0)));
+            geomNormal = surfaceNormal;
+            normVar = clamp(1.0 - dot(normalDepth.xyz,normalDepth.xyz), 0.0, 0.25);
+            // Evaluate receiver shadows, GI and local lights at the leaf inside
+            // the shell. Raster depth and the source tree's shadow caster stay independent.
+            lightingPosition += inShadowPosition.xyz * (normalDepth.w - inShadowPosition.w);
+        } else if (model == 4u) {
             const float tanLenSq = dot(inWorldTangent, inWorldTangent);
             const vec3 preFiberTangent = (tanLenSq > 1.0e-8)
                 ? inWorldTangent * inversesqrt(tanLenSq)
@@ -316,6 +329,7 @@ void main()
     if (model != 1u) {
         const vec4 sampledMetallicRoughness =
             textureGrad(materialMetallicRoughnessTexture, inUv, uvDx, uvDy);
+        if (litImpostor) subsurfaceStrength *= sampledMetallicRoughness.a;
         surfaceMaterialParameters = vec3(
             inMaterialParameters.x * sampledMetallicRoughness.b,
             inMaterialParameters.y * sampledMetallicRoughness.g,
@@ -360,11 +374,11 @@ void main()
                 surfaceMaterialParameters,
                 surfaceNormal,
                 geomNormal,
-                inWorldPosition,
+                lightingPosition,
                 dielectricF0,
                 model,
                 profile,
-                inSubsurfaceStrength,
+                subsurfaceStrength,
                 skinCurvature);
         }
         shadedColor = lightingComponents.diffuse + lightingComponents.specular;
@@ -437,7 +451,7 @@ void main()
         lightingComponents.diffuse, lightingComponents.specular + emittedRadiance,
         shadedColor + emittedRadiance,
         opaqueOutputAlpha, model, profile,
-        inSubsurfaceStrength);
+        subsurfaceStrength);
 #endif
 #ifdef NANE_SSS_TEMPORAL
     writeTemporalSurfaceOutputs(inCurrentClip, inPreviousClip);

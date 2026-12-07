@@ -18,6 +18,8 @@ SceneHistoryDelta::SceneHistoryDelta(const SceneDocument& before, const SceneDoc
     remember(&Doc::lighting);
     remember(&Doc::tone_mapper);
     remember(&Doc::lod_fade);
+    remember(&Doc::lod_error_pixels);
+    remember(&Doc::spherical_impostors);
     remember(&Doc::exposure);
     remember(&Doc::subsurface);
     remember(&Doc::fog);

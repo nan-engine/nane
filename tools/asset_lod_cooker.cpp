@@ -1,5 +1,7 @@
 #include "cooked_model_asset.hpp"
 #include "model_lod.hpp"
+#include "png_encoder.hpp"
+#include "spherical_impostor_baker.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <array>
@@ -150,6 +152,43 @@ bool generated_chain(const std::filesystem::path& root, const std::filesystem::p
     return true;
 }
 
+void cook_impostor(const std::filesystem::path& root, const std::filesystem::path& path,
+                   const nane::CookedModelAsset& model) {
+    const auto views = nane::bake_tree_views(model, root);
+    const auto stem = path.stem().stem().string() + "_Sphere";
+    const auto package = root / path.parent_path();
+    const auto texture_dir = std::filesystem::path("textures");
+    std::filesystem::create_directories(package / texture_dir);
+    const auto write_atlas = [&](std::string name, const auto& pixels, int width, int height,
+                                 const char* usage, const char* color_space) {
+        const auto png = nane::encode_png_rgba(pixels, width, height);
+        if (!png) throw std::runtime_error(png.error);
+        const auto source = texture_dir / (name + ".png");
+        const auto atlas = texture_dir / (name + ".nanetexture.json");
+        auto temp = package / source;
+        temp += ".tmp";
+        {
+            std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+            file.exceptions(std::ios::badbit | std::ios::failbit);
+            file.write(reinterpret_cast<const char*>(png.bytes.data()), static_cast<std::streamsize>(png.bytes.size()));
+        }
+        std::filesystem::rename(temp, package / source);
+        write_json(package/atlas, {{"schema","nane.asset"},{"version",1},{"kind","texture"},{"name",name},
+            {"usage",usage},{"color_space",color_space},{"decode","deferred"},{"clamp_to_edge",true},
+            {"source",source.generic_string()}});
+        return atlas.generic_string();
+    };
+    auto metadata = read_json(root/path);
+    const auto c = views.center, r = views.radii;
+    metadata["spherical_impostor"] = {
+        {"atlas",write_atlas(stem,views.rgba,views.width,views.height,"base_color","srgb")},
+        {"normal_depth",write_atlas(stem+"_NormalDepth",views.normal_depth,views.light_width,views.light_height,"normal","linear")},
+        {"surface",write_atlas(stem+"_Surface",views.surface,views.light_width,views.light_height,"metallic_roughness","linear")},
+        {"center",{c.x,c.y,c.z}}, {"half_extents",{r.x,r.y,r.z}}};
+    write_json(root/path,metadata);
+    std::cout << path.generic_string() << ": 32 baked views, 20 shell triangles" << std::endl;
+}
+
 void inspect(const std::filesystem::path &root, const std::filesystem::path &path) {
     auto model = load(root,path);
     if (model.prebaked_lods) {
@@ -169,8 +208,8 @@ int main(int argc,char **argv) {
     try {
         const std::string_view command = argc >= 2 ? argv[1] : "";
         if (argc < 4 || (command != "cook" && command != "cook-preserve-uv" &&
-                        command != "inspect" && command != "cook-vegetation"))
-            throw std::runtime_error("Usage: nane_asset_lod_cooker cook|cook-preserve-uv|inspect|cook-vegetation ASSET_ROOT MODEL...");
+                        command != "inspect" && command != "cook-vegetation" && command != "cook-impostor"))
+            throw std::runtime_error("Usage: nane_asset_lod_cooker cook|cook-preserve-uv|inspect|cook-vegetation|cook-impostor ASSET_ROOT MODEL...");
         const auto uv_policy = command == "cook-preserve-uv" ? nane::ModelLodUvPolicy::preserve_mapping
                                                              : nane::ModelLodUvPolicy::standard;
         const std::filesystem::path root(argv[2]);
@@ -181,6 +220,10 @@ int main(int argc,char **argv) {
                 continue;
             }
             auto model = load(root, path);
+            if (command == "cook-impostor") {
+                cook_impostor(root, path, model);
+                continue;
+            }
             if (command == "cook-vegetation" && (!model.vegetation || !model.generate_lods ||
                 model.is_skinned() || model.prebaked_lods || !generated_chain(root, path, model))) continue;
             cook(root, path, std::move(model), uv_policy);

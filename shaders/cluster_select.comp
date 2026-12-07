@@ -1,0 +1,97 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "visibility_layout.glsl"
+#include "lod_scale.glsl"
+#include "lod_fade.glsl"
+layout(local_size_x = 64) in;
+
+#ifdef NANE_CLUSTER_SHADOW
+layout(set=0,binding=0,std140) uniform View {
+    vec4 planes[24], pixels, unusedConfig, params;
+} view;
+#else
+layout(set=0,binding=0,std140) uniform View {
+    mat4 vp, hizVp;
+    vec4 planes[6], cameraPixels, guardError, hizParams;
+    uvec4 flags;
+} view;
+#endif
+struct Instance { vec4 row0, row1, row2, material[6]; };
+struct Source { vec4 center, extent; };
+struct Draw { uint count, instances, first; int vertex; uint base; };
+struct Node { vec4 centerError, extent; uint first, count, end, leaves; };
+layout(set=0,binding=1,std430) readonly buffer Instances { Instance instances[]; };
+layout(set=0,binding=2,std430) readonly buffer Sources { Source sources[]; };
+layout(set=0,binding=4,std430) buffer Visible { uint counters[kVisibilityCounters]; uint indices[]; };
+layout(set=0,binding=5,std430) readonly buffer ObjectDraws { Draw draws[]; };
+layout(set=1,binding=0,std430) readonly buffer Hierarchy { Node nodes[]; };
+layout(set=1,binding=1,std430) readonly buffer Groups { uvec4 groups[]; };
+layout(set=1,binding=2,std430) buffer Cut { uint words[]; };
+layout(push_constant) uniform Parameters { uint sources, groups, cascade; float errorPixels; } config;
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= config.sources) return;
+    uint group = uint(sources[id].center.w);
+    uvec4 range = groups[group];
+    if (range.x == 0xffffffffu) return;
+    uint ordinal = id - range.y;
+    Draw coarse = draws[(config.cascade * config.groups + group) * kModelLods];
+    if (ordinal >= coarse.instances) return;
+    if (range.w == 0u) {
+#ifndef NANE_CLUSTER_SHADOW
+        atomicAdd(words[config.groups], 1u);
+        atomicAdd(words[config.groups+1u], 1u);
+#endif
+        return; // A one-leaf material is already a single instanced cluster draw.
+    }
+    uint slot = coarse.base + ordinal;
+    Instance instance = instances[lodSource(indices[slot])];
+    float scale = lodTransformScale(instance.row0.xyz, instance.row1.xyz, instance.row2.xyz);
+    uint selected = 0u, leaves = 0u, triangles = 0u;
+    uint end = nodes[range.x].end;
+    for (uint i = range.x; i < end;) {
+        Node n = nodes[i];
+        vec4 local = vec4(n.centerError.xyz, 1);
+        vec3 center = vec3(dot(instance.row0, local), dot(instance.row1, local), dot(instance.row2, local));
+        vec3 extent = vec3(dot(abs(instance.row0.xyz), n.extent.xyz), dot(abs(instance.row1.xyz), n.extent.xyz),
+                           dot(abs(instance.row2.xyz), n.extent.xyz));
+        bool outside = false;
+#ifndef NANE_CLUSTER_SHADOW
+        if (view.flags.y != 0u)
+#endif
+        for (uint p = 0u; p < 6u; ++p) {
+            vec4 plane = view.planes[6u * config.cascade + p];
+            if (dot(plane.xyz, center) + plane.w + dot(abs(plane.xyz), extent) < -1e-4) { outside = true; break; }
+        }
+        if (outside) { i = n.end; continue; }
+        bool leaf = n.leaves == 1u;
+        bool accept = leaf;
+        if (!leaf && config.errorPixels > 0.0 && n.count != 0u) {
+#ifdef NANE_CLUSTER_SHADOW
+            accept = n.centerError.w * scale * view.pixels[config.cascade] <= config.errorPixels;
+#else
+            vec4 rowW = vec4(view.vp[0].w, view.vp[1].w, view.vp[2].w, view.vp[3].w);
+            float depth = dot(rowW, vec4(center, 1)) - dot(abs(rowW.xyz), extent);
+            accept = depth > 0.0 && n.centerError.w * scale * view.cameraPixels.w <= config.errorPixels * depth;
+#endif
+        }
+        if (!accept) { ++i; continue; }
+        uint dst = config.groups + 2u + 5u * (range.z + atomicAdd(words[group], 1u));
+        words[dst] = n.count;
+        words[dst+1u] = 1u;
+        words[dst+2u] = n.first;
+        words[dst+3u] = uint(coarse.vertex);
+        words[dst+4u] = slot;
+        ++selected;
+        leaves += leaf ? 1u : 0u;
+        triangles += n.count / 3u;
+        i = n.end;
+    }
+#ifndef NANE_CLUSTER_SHADOW
+    // Replace the outer visibility pass's LOD0 triangle estimate with the actual cut.
+    atomicAdd(counters[3], triangles - coarse.count / 3u);
+    atomicAdd(words[config.groups], selected);
+    atomicAdd(words[config.groups+1u], leaves);
+#endif
+}

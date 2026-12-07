@@ -68,10 +68,16 @@ struct VisibilitySettings {
     Backend backend = Backend::automatic;
     bool coarse_front_to_back = false;
     bool cpu_hierarchy = false;
+    bool spherical_impostors = false;
+    float cluster_error_pixels = 1.0F;
 };
+// Midpoint of the mesh-to-impostor handoff, in projected pixels.
+inline constexpr float spherical_impostor_diameter_pixels = 48.F;
 struct VisibilityStatistics {
     std::uint32_t submitted = 0, visible = 0, frustum_rejected = 0, occlusion_rejected = 0;
     std::array<std::uint32_t, model_lod_count> lod_instances{};
     std::uint64_t triangles = 0, packet_revision = 0;
+    std::uint32_t impostors = 0;
+    std::uint32_t clusters = 0, cluster_leaves = 0, model_groups = 0, cluster_groups = 0;
 };
 } // namespace nane

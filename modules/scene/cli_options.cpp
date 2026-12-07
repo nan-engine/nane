@@ -285,6 +285,14 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
             result.options.benchmark_gameplay |= argument.name == "--benchmark-gameplay";
             continue;
         }
+        if (argument.name == "--wireframe") {
+            if (argument.has_inline_value) {
+                result.error = invalid_value(argument.name, argument.inline_value);
+                return result;
+            }
+            result.options.wireframe = true;
+            continue;
+        }
         if (argument.name == "--no-audio") {
             if (argument.has_inline_value) {
                 result.error = invalid_value(argument.name, argument.inline_value);
@@ -384,6 +392,31 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
             }
             result.options.depth_prepass = *prepass;
             result.options.depth_prepass_override = true;
+            continue;
+        }
+        if (argument.name == "--cluster-error") {
+            if (!take_value(argument, index, argc, argv, value, result.error)) return result;
+            double pixels = 0;
+            if (!parse_nonnegative_double(value, pixels) || pixels < .1 || pixels > 8.) {
+                result.error = invalid_value(argument.name, value);
+                return result;
+            }
+            result.options.cluster_error_pixels = static_cast<float>(pixels);
+            continue;
+        }
+        if (argument.name == "--spherical-impostors") {
+            if (!take_value(argument, index, argc, argv, value, result.error)) return result;
+            if (value != "on" && value != "off") { result.error = invalid_value(argument.name, value); return result; }
+            result.options.spherical_impostors = value == "on";
+            continue;
+        }
+        if (argument.name == "--geometry-lod") {
+            if (!take_value(argument, index, argc, argv, value, result.error)) return result;
+            if (value != "mesh" && value != "cluster") {
+                result.error = invalid_value(argument.name, value);
+                return result;
+            }
+            result.options.cluster_lod = value == "cluster";
             continue;
         }
         if (argument.name == "--lod-fade") {
@@ -1189,6 +1222,10 @@ std::string cli_usage(std::string_view executable_name) {
                   "  --visibility-backend MODE  auto, cpu, gpu (default: auto)\n"
                   "  --front-to-back MODE    off, coarse (CPU visibility only; default: off)\n"
                   "  --cpu-culling MODE      linear, hierarchy (CPU frustum; default: linear)\n"
+                  "  --cluster-error PIXELS  Cluster screen error, 0.1..8 (default: project or 1)\n"
+                  "  --wireframe             Start with triangle edges over the scene (F4 toggles)\n"
+                  "  --spherical-impostors on|off  Baked distant trees in mesh and cluster modes (default: scene/off)\n"
+                  "  --geometry-lod MODE     mesh or cluster (default: project)\n"
                   "  --lod on|off            Screen-error mesh/terrain LOD (default: on)\n"
                   "  --dynamic-shadows on|off  Authored casters and invalidation (default: on)\n"
                   "  --animate-scene         Animate one runtime object (game executable)\n"

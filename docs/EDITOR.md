@@ -13,12 +13,15 @@ On Windows the editor and games share a per-adapter Vulkan pipeline cache in `%L
 | Action | Control |
 | --- | --- |
 | Fly around Scene View | Hold the right mouse button and use WASD. E/Q move vertically. Shift accelerates. |
+| Fill the screen with the rendered scene | F11 toggles fullscreen Scene View. Press it again to restore the editor layout. |
+| Show or hide scene rendering statistics | F9 toggles FPS, CPU and GPU frame times, triangle and node counts, and render resolution in either view. |
 | Select and frame an object | Click the object or its Hierarchy entry, then press F. |
 | Move, rotate or scale | W, E or R. Choose World or Local space. Hold Ctrl for temporary snapping. |
 | Duplicate or delete | Ctrl+D duplicates the subtree. Delete removes the selection. |
 | Test the scene | F5 enters Play. Pause freezes simulation. Stop restores the authoring snapshot and editor camera. |
 | Release or capture the pointer in Play | Esc releases the cursor. Click the viewport to resume camera input. |
 | Open a separate game window | Press F6 during Play. |
+| Quick save or load during Play | F5 saves. Shift+F9 loads the quick save. |
 | Test game movement | WASD moves, Shift runs and Space jumps. The game module may supply its own controls. |
 
 The Inspector edits the selected node's transform, render and gameplay components. Use **Animation & Gameplay** for animator state, variables, events and save slots. Use **Assets** for model and material manifests, prefabs, textures and audio. Preview an audio asset through the UI bus. Use **UI & Localization** to edit project UI data.

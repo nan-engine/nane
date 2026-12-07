@@ -1,4 +1,5 @@
 #pragma once
+#include "scene_draw_capacity.hpp"
 
 #include <array>
 #include <cstddef>
@@ -79,6 +80,9 @@ struct ProjectManifest {
     bool project_keyboard_shortcuts = false;
     std::string ocean_shader{};
     bool temporal_anti_aliasing = false;
+    bool cluster_lod = false;
+    float cluster_error_pixels = 1.F;
+    std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
 };
 
 enum class ProjectDiskState : std::uint8_t {

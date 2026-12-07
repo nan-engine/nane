@@ -470,6 +470,9 @@ void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
 
     nane::GameUiRuntime ui;
     struct HostTrack {
+        bool clustered = false;
+        float lod_error = 3.F;
+        bool impostors = false;
         int new_game_calls = 0;
         int restart_calls = 0;
         int quit_calls = 0;
@@ -477,6 +480,13 @@ void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
 
     nane::GameUiHostCallbacks cb{};
     cb.user_data = &track;
+    cb.query_host_state = [](void* ud, nane::GameUiHostState& state) noexcept {
+        state.spherical_impostors = static_cast<HostTrack*>(ud)->impostors;
+        state.cluster_lod = static_cast<HostTrack*>(ud)->clustered;
+        state.lod_error_pixels = static_cast<HostTrack*>(ud)->lod_error;
+    };
+    cb.set_spherical_impostors = [](void* ud, bool on) noexcept { static_cast<HostTrack*>(ud)->impostors = on; };
+    cb.set_lod_error_pixels = [](void* ud, float pixels) noexcept { static_cast<HostTrack*>(ud)->lod_error = pixels; };
     cb.on_new_game = [](void* ud) noexcept {
         ++static_cast<HostTrack*>(ud)->new_game_calls;
     };
@@ -577,8 +587,35 @@ void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
     tick_menu();
     REQUIRE(ui.screen() == nane::GameUiScreen::pause_menu);
 
-    // Open Settings -> Controls tab, trigger keyboard + gamepad rebind on row 3 (move_forward)
     ui.open_screen(nane::GameUiScreen::settings);
+    input.begin_frame(1.F / 60.F);
+    ui.open_settings_tab(nane::GameUiSettingsTab::graphics);
+    auto drag = make_input(1.F / 60.F);
+    // Graphics row 8 in the 1920 x 1080 reference layout.
+    drag.mouse_pos_px = {1100.F, 685.F};
+    drag.mouse_left_pressed = drag.mouse_left_down = true;
+    ui.update(drag);
+    REQUIRE(track.lod_error == 3.F);
+    track.clustered = true;
+    ui.update(drag);
+    REQUIRE(ui.selected_index() == 8 && track.lod_error > .1F && track.lod_error < 8.F);
+    drag.mouse_left_pressed = false;
+    drag.mouse_pos_px.x = 1800.F;
+    ui.update(drag);
+    REQUIRE(track.lod_error == 8.F);
+    drag.mouse_pos_px.x = 200.F;
+    ui.update(drag);
+    REQUIRE(track.lod_error == .1F);
+    drag.mouse_left_down = false;
+    ui.update(drag);
+    REQUIRE(ui.screen() == nane::GameUiScreen::settings);
+
+    drag.mouse_pos_px = {1100.F, 728.F};
+    drag.mouse_left_pressed = drag.mouse_left_down = true;
+    ui.update(drag);
+    REQUIRE(ui.selected_index() == 9U && track.impostors);
+
+    // Controls row 3 starts rebinding move_forward.
     ui.open_settings_tab(nane::GameUiSettingsTab::controls);
     input.set_context(nane::InputContext::ui);
     for (int i = 0; i < 3; ++i) {

@@ -1,4 +1,5 @@
 #pragma once
+#include "scene_draw_capacity.hpp"
 
 #include "asset_preparation.hpp"
 #include "camera_projection.hpp"
@@ -82,7 +83,8 @@ public:
                     std::uint32_t instances, std::uint32_t workload, AntiAliasingSettings aa,
                     bool capture, bool editor = false, bool authored = false, LightingSettings lighting = {},
                     RenderFixture fixture = RenderFixture::none, ModelVertexFormat vertices = ModelVertexFormat::automatic,
-                    const std::filesystem::path& ocean_shader_directory = {});
+                    const std::filesystem::path& ocean_shader_directory = {}, bool cluster_lod = false,
+                    std::uint32_t scene_draw_capacity = default_scene_draw_capacity);
     void shutdown() noexcept;
     [[nodiscard]] bool wait_idle() const noexcept;
     [[nodiscard]] RenderDeviceInfo device_info() const noexcept;
@@ -129,6 +131,9 @@ public:
     [[nodiscard]] bool set_lighting_settings(LightingSettings settings) noexcept;
     [[nodiscard]] ToneMapper tone_mapper() const noexcept;
     [[nodiscard]] DepthPrepass depth_prepass() const noexcept;
+    [[nodiscard]] bool wireframe_supported() const noexcept;
+    [[nodiscard]] bool wireframe() const noexcept;
+    [[nodiscard]] bool set_wireframe(bool enabled) noexcept;
     [[nodiscard]] DepthPrepass depth_prepass_actual() const noexcept;
     [[nodiscard]] LodFadePattern lod_fade_pattern() const noexcept;
     [[nodiscard]] float lod_fade_seconds() const noexcept;
@@ -264,6 +269,9 @@ public:
     [[nodiscard]] const VisibilitySettings &visibility_settings() const noexcept;
     [[nodiscard]] bool gpu_visibility_active() const noexcept;
     [[nodiscard]] bool gpu_visibility_available() const noexcept;
+    [[nodiscard]] bool cluster_lod_supported() const noexcept;
+    [[nodiscard]] bool cluster_lod_enabled() const noexcept;
+    [[nodiscard]] bool set_cluster_lod(bool enabled);
     [[nodiscard]] const char *visibility_backend() const noexcept;
     [[nodiscard]] const char *cpu_culling_path() const noexcept;
     [[nodiscard]] bool coarse_depth_order_active() const noexcept;

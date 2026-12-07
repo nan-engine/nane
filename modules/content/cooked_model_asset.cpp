@@ -1799,6 +1799,27 @@ CookedModelLoadResult load_cooked_model_asset(
             return fail(CookedModelLoadErrorCode::invalid_json, "Unknown asset detail_aa setting.", model_diag_path);
         asset.detail_aa = *aa == "coverage";
     }
+    if (const auto it = metadata.find("spherical_impostor"); it != metadata.end()) {
+        CookedCollisionBox box{};
+        std::string texture;
+        if (!read_collision_box_json(*it, box) || !json_string(*it, "atlas", options.maximum_reference_bytes, texture) ||
+            texture.find('\0') != std::string::npos || path_escapes_root(path_from_utf8(texture)))
+            return fail(CookedModelLoadErrorCode::invalid_json, "Invalid spherical impostor atlas or bounds.", model_diag_path);
+        const auto relative_texture = [&](const std::string& name) {
+            return (model_relative.parent_path() / path_from_utf8(name)).lexically_normal();
+        };
+        SphericalImpostor proxy{relative_texture(texture), {box.center[0], box.center[1], box.center[2]},
+            {box.half_extents[0], box.half_extents[1], box.half_extents[2]}};
+        if (it->contains("normal_depth") || it->contains("surface")) {
+            for (const char* key : {"normal_depth", "surface"}) {
+                if (!json_string(*it, key, options.maximum_reference_bytes, texture) || texture.empty() ||
+                    texture.find('\0') != std::string::npos || path_escapes_root(path_from_utf8(texture)))
+                    return fail(CookedModelLoadErrorCode::invalid_json, "Invalid spherical impostor lighting maps.", model_diag_path);
+                (key == std::string_view("surface") ? proxy.surface : proxy.normal_depth) = relative_texture(texture);
+            }
+        }
+        asset.spherical_impostor = std::move(proxy);
+    }
     if (const auto vegetation = metadata.find("vegetation"); vegetation != metadata.end()) {
         if (!vegetation->is_boolean())
             return fail(CookedModelLoadErrorCode::invalid_json, "vegetation must be boolean.", model_diag_path);

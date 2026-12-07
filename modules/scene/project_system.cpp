@@ -1210,6 +1210,17 @@ bool save_project_manifest(
     }
     if (manifest.project_keyboard_shortcuts) encoded["project_keyboard_shortcuts"] = true;
     if (!manifest.ocean_shader.empty()) encoded["ocean_shader"] = manifest.ocean_shader;
+    if (!std::isfinite(manifest.cluster_error_pixels) || manifest.cluster_error_pixels < .1F || manifest.cluster_error_pixels > 8.F) {
+        error = "cluster_error_pixels must be between 0.1 and 8.";
+        return false;
+    }
+    if (manifest.cluster_error_pixels != 1.F) encoded["cluster_error_pixels"] = manifest.cluster_error_pixels;
+    if (manifest.scene_draw_capacity < default_scene_draw_capacity || manifest.scene_draw_capacity > max_scene_draw_capacity) {
+        error = "scene_draw_capacity must be between 100001 and 131072.";
+        return false;
+    }
+    if (manifest.scene_draw_capacity != default_scene_draw_capacity) encoded["scene_draw_capacity"] = manifest.scene_draw_capacity;
+    if (manifest.cluster_lod) encoded["cluster_lod"] = true;
     if (manifest.temporal_anti_aliasing) encoded["temporal_anti_aliasing"] = true;
     return atomic_write_text(manifest_file, encoded.dump(2) + "\n", error);
 }
@@ -1259,6 +1270,29 @@ bool load_project_manifest(
             error = "Invalid ocean_shader family name.";
             return false;
         }
+    }
+    if (root.contains("cluster_error_pixels")) {
+        const auto& pixels = root["cluster_error_pixels"];
+        if (!pixels.is_number() || !(pixels.get<double>() >= .1 && pixels.get<double>() <= 8.)) {
+            error = "cluster_error_pixels must be between 0.1 and 8.";
+            return false;
+        }
+        parsed.cluster_error_pixels = pixels.get<float>();
+    }
+    if (const auto it = root.find("scene_draw_capacity"); it != root.end()) {
+        if (!it->is_number_unsigned() || it->get<std::uint64_t>() < default_scene_draw_capacity ||
+            it->get<std::uint64_t>() > max_scene_draw_capacity) {
+            error = "scene_draw_capacity must be between 100001 and 131072.";
+            return false;
+        }
+        parsed.scene_draw_capacity = it->get<std::uint32_t>();
+    }
+    if (root.contains("cluster_lod")) {
+        if (!root["cluster_lod"].is_boolean()) {
+            error = "cluster_lod must be a boolean.";
+            return false;
+        }
+        parsed.cluster_lod = root["cluster_lod"].get<bool>();
     }
     if (root.contains("temporal_anti_aliasing")) {
         if (!root["temporal_anti_aliasing"].is_boolean()) {

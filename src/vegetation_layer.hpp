@@ -37,6 +37,9 @@ struct VegetationLayer {
     std::optional<VegetationHeightfield> heightfield;
     // Native center-to-center spacing of the cooked square tile, in metres. Zero scatters plants.
     float tile_pitch = 0.0F;
+    float height_variation = 0.0F; // Fractional stretch along the growth axis.
+    float yaw_range_degrees = 360.0F;
+    float maximum_lean_degrees = 0.0F;
 };
 
 [[nodiscard]] unsigned vegetation_placement_count(const VegetationLayer& layer) noexcept;
@@ -44,6 +47,8 @@ struct VegetationLayer {
 // Call with a validated layer. Each candidate uses its own random stream.
 [[nodiscard]] std::optional<glm::mat4> vegetation_placement(
     const VegetationLayer& layer, unsigned candidate) noexcept;
+[[nodiscard]] std::optional<glm::mat4> vegetation_placement(
+    const VegetationLayer& layer, unsigned candidate, unsigned seed_offset, glm::vec2 scatter_offset) noexcept;
 [[nodiscard]] bool import_density_mask(
     const std::filesystem::path& png, VegetationDensityMask& output, std::string& error);
 [[nodiscard]] nlohmann::json encode_vegetation_layer(const VegetationLayer& layer);

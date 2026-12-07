@@ -301,6 +301,7 @@ if(NANE_HAS_authoring)
 
     add_executable(nane_asset_lod_cooker
         tools/asset_lod_cooker.cpp
+        tools/spherical_impostor_baker.cpp
     )
     target_link_libraries(nane_asset_lod_cooker PRIVATE
         nane_engine meshoptimizer nlohmann_json::nlohmann_json)

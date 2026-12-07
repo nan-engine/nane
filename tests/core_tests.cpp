@@ -2,6 +2,7 @@
 #include "crash_log.hpp"
 #include "editor_scene_tools.hpp"
 #include "vegetation_layer.hpp"
+#include "vegetation_preset.hpp"
 #include "cli_options.hpp"
 #include "coarse_depth_order.hpp"
 #include "fly_camera.hpp"
@@ -2417,6 +2418,8 @@ int main() {
         {
             auto local = valid_material_scene;
             local["nodes"][5]["kind"] = "stream";
+            local["lod_error_pixels"] = 4.75;
+            local["spherical_impostors"] = true;
             local["nodes"][5].erase("ocean");
             local["nodes"][5]["water"] = {{"sound_volume",0.23}, {"bend",-0.8}, {"flow_speed",2.1}};
             { std::ofstream output(invalid_material_file); output << local; }
@@ -2425,6 +2428,8 @@ int main() {
             expect(nane::load_scene_file(invalid_material_file,stream_scene,error) &&
                    nane::save_scene_file(stream_scene,invalid_material_file,error) &&
                    nane::load_scene_file(invalid_material_file,stream_scene,error), "stream scene round-trips");
+            expect(stream_scene.spherical_impostors, "saved spherical impostors round-trip");
+            expect(stream_scene.lod_error_pixels == 4.75F, "saved polygon reduction round-trips");
             stream_scene.build_node_records(water_records);
             expect(water_records.size() == 6 && water_records[5].value.ocean.sound_volume == 0.23F &&
                    water_records[5].value.ocean.bend == -0.8F &&
@@ -3044,6 +3049,29 @@ int main() {
                    std::abs((*anchor)[1].y - 1.137146F) < 0.00001F,
                    "version one seed 42 retains its authored position and scale");
             {
+                auto varied = recipe;
+                varied.height_variation = .4F;
+                varied.yaw_range_degrees = 200.F;
+                varied.maximum_lean_degrees = 12.F;
+                const auto restored = nane::decode_vegetation_layer(nane::encode_vegetation_layer(varied));
+                expect(restored && restored->maximum_lean_degrees == 12.F && restored->yaw_range_degrees == 200.F &&
+                       restored->height_variation == .4F, "vegetation shape and rotation survive scene save");
+                bool upright_axis_changed = false, stretched = false;
+                for (unsigned i = 0; i < 32; ++i) {
+                    const auto old = *nane::vegetation_placement(recipe, i);
+                    const auto matrix = *nane::vegetation_placement(varied, i);
+                    const glm::vec3 right{matrix[0]}, up{matrix[1]}, forward{matrix[2]};
+                    const float ratio = glm::length(up) / glm::length(right);
+                    expect(matrix[3] == old[3] && matrix == *nane::vegetation_placement(varied, i) &&
+                           std::abs(glm::dot(right, up)) < 1.e-5F && glm::dot(glm::cross(right, up), forward) > 0.F &&
+                           ratio >= .5999F && ratio <= 1.4001F && glm::normalize(up).y >= std::cos(glm::radians(12.F))-1.e-5F,
+                           "varied trees remain rooted, deterministic and inside their angle and scale limits");
+                    upright_axis_changed |= std::abs(up.x) > .01F;
+                    stretched |= std::abs(ratio - 1.F) > .1F;
+                }
+                expect(upright_axis_changed && stretched, "per-tree height and lean vary across the seeded layer");
+            }
+            {
                 nane::VegetationLayer tiled{.width = 3.2F, .depth = 2.4F, .tile_pitch = 1.0F};
                 tiled.heightfield = nane::VegetationHeightfield{2, 2, {0, 60, 120, 180}};
                 const auto restored = nane::decode_vegetation_layer(nane::encode_vegetation_layer(tiled));
@@ -3136,6 +3164,48 @@ int main() {
                    nane::instantiate_prefab_file(prefab, layer_root, path, {}, copy, error) &&
                    copy.instantiated_nodes == 2 && std::ranges::equal(build(prefab).models, expected, same_rows),
                    "prefabs retain the layer and its embedded mask");
+            {
+                nane::SceneDocument grove;
+                const auto id = grove.create_node("Grove",nane::SceneNodeKind::vegetation_preset);
+                auto src = std::make_shared<nane::PlantingSources>();
+                auto tile = std::make_shared<nane::VegetationLayer>();
+                tile->tile_pitch = tile->width = tile->depth = 10.F;
+                src->patches.push_back({"plants/full.naneasset.json",{},nane::PlantingCover::forest,{},tile,0});
+                auto& stand = src->stands.emplace_back();
+                stand.density_models = {"plants/quarter.naneasset.json","plants/half.naneasset.json"};
+                for (float x : {-3.F,-1.F,1.F,3.F}) {
+                    glm::mat4 m{1.F}; m[3].x = x;
+                    stand.trees.push_back({"plants/tree.naneasset.json",m});
+                }
+                stand.root_radius = 3.F;
+                nane::VegetationPreset p;
+                p.sources = src;
+                const auto apply = [&]() {
+                    grove.node(id)->get().planting = std::make_shared<const nane::VegetationPreset>(p);
+                    grove.mark_content_changed();
+                    return build(grove);
+                };
+                expect(!apply().vegetation_overflow && models.size()==1 && models[0].asset_path==src->patches[0].asset,
+                       "full density draws one intact stand owned by the planting preset");
+                p.density=.5F;
+                expect(!apply().vegetation_overflow && models.size()==1 && models[0].asset_path==stand.density_models[1],
+                       "half density keeps distributed trees inside the same stand");
+                p.density=1;
+                p.clearings.push_back({"Glade",{},{2.F,2.F},35.F,{}});
+                expect(!apply().vegetation_overflow && models.size()==2 && models[0].layer_id==id,
+                       "a clearing cuts individual roots inside a stand");
+                expect(nane::save_scene_file(grove,scene_file,error) && nane::load_scene_file(scene_file,loaded,error) &&
+                       loaded.size()==1 && build(loaded).models.size()==2, "one planting preset round trips in a scene");
+                nane::SceneDocument instance;
+                expect(nane::save_prefab_file(grove,id,layer_root,path,error) &&
+                       nane::instantiate_prefab_file(instance,layer_root,path,{},copy,error) &&
+                       build(instance).models.size()==2, "planting controls and sources survive prefab instantiation");
+                p.mask_offset.x = 20;
+                expect(!apply().vegetation_overflow && models.size()==1 && models[0].asset_path==src->patches[0].asset,
+                       "moving the clearing restores the original whole stand");
+                p.density=0;
+                expect(!apply().vegetation_overflow && models.empty(), "zero planting density clears every generated tree");
+            }
             const auto old = meadow;
             recipe.mask.pixels.front() = 128;
             meadow.node(layer)->get().vegetation = std::make_shared<const nane::VegetationLayer>(recipe);

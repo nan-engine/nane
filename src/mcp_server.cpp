@@ -44,7 +44,7 @@ using namespace std::chrono_literals;
 
 constexpr std::string_view protocol_version{"2025-11-25"};
 constexpr std::size_t maximum_input_message_bytes = 1024U * 1024U;
-constexpr std::array<std::string_view, 33> runtime_tool_names{
+constexpr std::array<std::string_view, 34> runtime_tool_names{
     "weather.get", "weather.set", "weather.simulate",
     "debug.get_capabilities",
     "debug.get_state",
@@ -66,6 +66,7 @@ constexpr std::array<std::string_view, 33> runtime_tool_names{
     "render.set_anti_aliasing",
     "render.set_depth_prepass",
     "render.set_lod_fade",
+    "render.set_spherical_impostors",
     "test.set_roof",
     "render.set_present_mode",
     "window.set_fullscreen",
@@ -87,6 +88,7 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "render.set_motion_blur",
     "render.set_anti_aliasing",
     "editor.get_state",
+    "editor.renderer.set_geometry_lod",
     "editor.selection.set",
     "editor.scene.list_nodes",
     "editor.scene.get_node",
@@ -593,6 +595,11 @@ void append_weather_tools(Json& tools) {
             {"enum", Json::array({"off", "partial", "full"})}}}}, Json::array({"mode"})),
         false, false, true));
     tools.push_back(tool_definition(
+        "render.set_spherical_impostors", "Toggle spherical tree impostors",
+        "Use baked distant tree views in the current geometry LOD mode.",
+        object_schema(Json{{"enabled", Json{{"type", "boolean"}}}}, Json::array({"enabled"})),
+        false, false, true));
+    tools.push_back(tool_definition(
         "render.set_lod_fade", "Set model LOD fade",
         "Select ordered Bayer transitions for authored model LODs. Omitted seconds preserves "
         "the current duration. Terrain LOD remains discrete; shadow casters retain full detail.",
@@ -699,7 +706,7 @@ void append_weather_tools(Json& tools) {
                     {"enum", Json::array({
                         "w", "a", "s", "d", "shift", "space", "e",
                         "ctrl", "q", "escape", "v", "f", "r", "p",
-                        "1", "2", "3", "f6", "f7", "f8", "up", "down",
+                        "1", "2", "3", "f4", "f6", "f7", "f8", "up", "down",
                     })},
                 }},
                 {"action", action_schema},
@@ -855,6 +862,11 @@ void append_weather_tools(Json& tools) {
             {"enum", Json::array({"1x", "t2x"})}}}},
             Json::array({"method"})),
         false, false, true));
+    tools.push_back(tool_definition(
+        "editor.renderer.set_geometry_lod", "Switch geometry LOD",
+        "Switch the live editor scene between mesh LODs and cluster LOD.",
+        object_schema(Json{{"mode", Json{{"type", "string"}, {"enum", Json::array({"mesh", "cluster"})}}}},
+                      Json::array({"mode"})), false, false, true));
     tools.push_back(tool_definition(
         "editor.get_state", "Get editor state",
         "Return the live authoring state, revisions, history, asset root, and import status.",
@@ -1664,6 +1676,7 @@ void append_weather_tools(Json& tools) {
     if (text == "1") return Key::digit_1;
     if (text == "2") return Key::digit_2;
     if (text == "3") return Key::digit_3;
+    if (text == "f4") return Key::f4;
     if (text == "f6") return Key::f6;
     if (text == "f7") return Key::f7;
     if (text == "f8") return Key::f8;
@@ -3350,6 +3363,16 @@ void append_weather_tools(Json& tools) {
             command.smaa_mode = *mode;
             command.smaa_mode_supplied = true;
         }
+        return true;
+    }
+    if (name == "editor.renderer.set_geometry_lod") {
+        if (arguments.size() != 1 || !arguments.contains("mode") ||
+            (arguments["mode"] != "mesh" && arguments["mode"] != "cluster")) {
+            error = "mode must be mesh or cluster";
+            return false;
+        }
+        command.type = McpCommandType::editor_set_geometry_lod;
+        command.enabled = arguments["mode"] == "cluster";
         return true;
     }
     if (name == "editor.get_state") {
@@ -5137,6 +5160,16 @@ void append_weather_tools(Json& tools) {
         }
         command.type = McpCommandType::render_set_depth_prepass;
         command.value = static_cast<std::uint32_t>(*prepass);
+        return true;
+    }
+    if (name == "render.set_spherical_impostors") {
+        const auto enabled = get_bool(arguments, "enabled");
+        if (!enabled || arguments.size() != 1U) {
+            error = "enabled must be the only argument and a boolean";
+            return false;
+        }
+        command.type = McpCommandType::render_set_spherical_impostors;
+        command.enabled = *enabled;
         return true;
     }
     if (name == "render.set_lod_fade") {

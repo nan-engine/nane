@@ -4,6 +4,7 @@
 #include "pbr_material.glsl"
 #include "lod_fade.glsl"
 #include "grass_vertex.glsl"
+#include "spherical_impostor.glsl"
 
 layout(set = 0, binding = 0, std140) uniform FrameUniforms
 {
@@ -87,14 +88,17 @@ void main()
     const uint token = frame.globalRotation.x > 0.5
         ? visibleIndices[gl_InstanceIndex] : gl_InstanceIndex;
     const uint sourceIndex = lodSource(token);
-    outLodToken = token;
     const EditorInstanceData instance = instances[sourceIndex];
+    outLodToken = modelCoverageToken(token, instance.materialParameters.w);
     const bool isGpuGrass = NANE_ENABLE_GPU_GRASS;
     vec3 sourcePosition = inPosition;
     vec3 previousSourcePosition = inPreviousPosition;
     vec3 sourceNormal = inNormal;
     vec4 sourceTangent = inTangent;
     vec2 surfaceUv = vec2(inUv.x, 1.0 - inUv.y);
+    vec4 impostorDepthRay;
+    if (grassWind.impostorCenter.w != 0.0)
+        surfaceUv = sphericalImpostorUv(inPosition, frame.cameraPosition.xyz, instance.modelRow0, instance.modelRow1, instance.modelRow2, impostorDepthRay);
     vec4 materialParameters = instance.materialParameters;
     uint shadingModel = instance.shadingModel;
     uint subsurfaceProfile = instance.subsurfaceProfile;
@@ -308,4 +312,12 @@ void main()
     outUv = surfaceUv;
     outWorldTangent = worldTangent;
     outWorldBitangent = worldBitangent;
+    if (grassWind.impostorRadii.w != 0.0) {
+        // Object-space normals use the inverse transpose even with non-uniform
+        // or reflected instances. Its common scale cancels on normalization.
+        outWorldTangent = cross(column1, column2) * orientation;
+        outWorldBitangent = cross(column2, column0) * orientation;
+        outWorldNormal = cross(column0, column1) * orientation;
+        outShadowPosition = impostorDepthRay;
+    }
 }

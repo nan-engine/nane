@@ -8,6 +8,7 @@ target_sources(nane_engine PRIVATE
     builtin_icons.rc
     icon_system.cpp
     model_lod.cpp
+    cluster_lod.cpp
     png_encoder.cpp
     skeletal_animation.cpp
     motion_matching.cpp

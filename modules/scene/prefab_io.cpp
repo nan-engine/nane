@@ -4,6 +4,7 @@
 #include "prefab_io.hpp"
 #include "scene_component_json.hpp"
 #include "vegetation_layer.hpp"
+#include "vegetation_preset.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -37,6 +38,7 @@ using Json = nlohmann::json;
     case SceneNodeKind::cube: return "cube";
     case SceneNodeKind::model: return "model";
     case SceneNodeKind::vegetation_layer: return "vegetation_layer";
+    case SceneNodeKind::vegetation_preset: return "vegetation_preset";
     case SceneNodeKind::ground: return "ground";
     case SceneNodeKind::terrain: return "terrain";
     case SceneNodeKind::camera: return "camera";
@@ -60,6 +62,7 @@ using Json = nlohmann::json;
     if (value == "cube") return SceneNodeKind::cube;
     if (value == "model") return SceneNodeKind::model;
     if (value == "vegetation_layer") return SceneNodeKind::vegetation_layer;
+    if (value == "vegetation_preset") return SceneNodeKind::vegetation_preset;
     if (value == "ground") return SceneNodeKind::ground;
     if (value == "particle_emitter") return SceneNodeKind::particle_emitter;
     if (value == "projected_decal") return SceneNodeKind::projected_decal;
@@ -867,6 +870,13 @@ bool save_prefab_file(
                 encoded["parent"] =
                     static_cast<std::uint32_t>(record.parent_record_index - begin);
             }
+            if (node.kind == SceneNodeKind::vegetation_preset) {
+                if (!node.planting || !node.planting->sources || !valid_planting_controls(*node.planting)) {
+                    error = "Invalid vegetation preset.";
+                    return false;
+                }
+                encoded["planting"] = encode_vegetation_preset(*node.planting);
+            }
             if (node.kind == SceneNodeKind::vegetation_layer) {
                 if (!node.vegetation || !valid_vegetation_layer(*node.vegetation)) {
                     error = "Invalid vegetation layer settings or density mask.";
@@ -1140,6 +1150,12 @@ bool instantiate_prefab_file(
                 parent_index = static_cast<std::uint32_t>(p);
             }
 
+            std::shared_ptr<const VegetationPreset> planting;
+            if (*kind == SceneNodeKind::vegetation_preset &&
+                (!encoded.contains("planting") || !(planting = decode_vegetation_preset(encoded["planting"])))) {
+                error = "Invalid vegetation preset.";
+                return false;
+            }
             std::shared_ptr<const VegetationLayer> vegetation;
             if (*kind == SceneNodeKind::vegetation_layer) {
                 if (!encoded.contains("vegetation") || !(vegetation = decode_vegetation_layer(encoded["vegetation"]))) {
@@ -1480,6 +1496,7 @@ bool instantiate_prefab_file(
                     .name = name,
                     .asset_path = std::move(asset_path),
                     .vegetation = std::move(vegetation),
+                    .planting = std::move(planting),
                     .detail_aa = detail_aa,
                     .transform = SceneTransform{
                         .translation = {

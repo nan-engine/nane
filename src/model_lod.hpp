@@ -1,7 +1,16 @@
 #pragma once
 #include "cooked_model_asset.hpp"
+#include "cooked_texture_asset.hpp"
 #include <span>
 namespace nane {
+[[nodiscard]] std::optional<CookedTextureAsset> load_model_texture_rgba(
+    const std::optional<std::filesystem::path>& reference, const std::filesystem::path& asset_root);
+[[nodiscard]] std::optional<CookedTextureAsset> load_foliage_opacity(
+    const CookedModelMaterial& material, const std::filesystem::path& asset_root);
+[[nodiscard]] float append_cluster_crown(CookedModelAsset& model, const CookedModelMaterial& material,
+    const std::optional<CookedTextureAsset>& opacity, std::span<const unsigned> base_indices,
+    glm::vec3 low, glm::vec3 high, std::size_t remaining_indices, std::size_t proxy_indices);
+
 enum class ModelLodUvPolicy { standard, preserve_mapping };
 
 // Cold asset-preparation step, also usable by the background loader. Position,

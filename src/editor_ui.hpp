@@ -391,11 +391,18 @@ private:
         SceneDocument& scene,
         Renderer& renderer,
         FlyCamera& camera);
+    void build_workspace(
+        SceneDocument& scene, Renderer& renderer, FlyCamera& camera,
+        const PerformanceSnapshot& performance, std::chrono::steady_clock::time_point now);
     void build_viewport(
         SceneDocument& scene,
         Renderer& renderer,
         FlyCamera& camera,
+        const PerformanceSnapshot& performance,
         std::chrono::steady_clock::time_point now);
+    void draw_scene_image(
+        const SceneDocument& scene, Renderer& renderer, const PerformanceSnapshot& performance,
+        std::chrono::steady_clock::time_point now, bool fullscreen);
     void build_external_game_window(
         std::chrono::steady_clock::time_point now);
     void build_assets(
@@ -524,6 +531,7 @@ private:
     [[nodiscard]] std::vector<SceneNodeId> selection_roots(const SceneDocument& scene) const;
     void snap_selection(SceneDocument& scene, Renderer& renderer);
     SceneNodeId selected_node_{};
+    bool focus_planting_inspector_ = false;
     SceneNodeId pending_delete_{};
     SceneNodeId pending_duplicate_{};
     SceneNodeId delete_confirmation_{};
@@ -545,6 +553,7 @@ private:
     float pending_mouse_delta_y_ = 0.0F;
     bool game_mouse_capture_requested_ = false;
     bool external_game_window_open_ = false;
+    bool show_viewport_stats_ = true;
     ImVec2 main_scene_min_{}, main_scene_max_{};
     ImGuiID scene_window_ = 0;
     ImGuiID game_window_ = 0;
@@ -604,6 +613,7 @@ private:
     int terrain_brush_mode_ = 0, terrain_layer_ = 0;
     float terrain_radius_ = 3.F, terrain_strength_ = 4.F, ribbon_width_ = 4.F;
     bool draw_vegetation_layer(SceneNode& node);
+    bool draw_vegetation_preset(SceneDocument& scene, SceneNode& node);
     void draw_surface_tools(SceneDocument& scene, Renderer& renderer, FlyCamera& camera);
     void draw_open_level_tool();
     float flat_ground_size_[2]{64.0F, 64.0F};

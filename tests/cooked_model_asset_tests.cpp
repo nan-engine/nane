@@ -330,6 +330,28 @@ int main() {
                    nane::SubsurfaceProfile::none &&
                loaded->materials[0].factors.subsurface_strength == 0.0F,
            "legacy cooked materials preserve default optical and subsurface values");
+    Fixture impostor = create_fixture(asset_root, "impostor");
+    auto& proxy = impostor.metadata["spherical_impostor"];
+    proxy = {{"atlas","textures/color.json"},{"center",{0,1,0}},{"half_extents",{1,1,1}}};
+    const auto load_proxy = [&] {
+        expect(write_json(impostor.metadata_absolute, impostor.metadata), "impostor metadata written");
+        return nane::load_cooked_model_asset(asset_root, impostor.metadata_relative);
+    };
+    const auto legacy_proxy = load_proxy();
+    expect(legacy_proxy && legacy_proxy->spherical_impostor && !legacy_proxy->spherical_impostor->normal_depth,
+           "color-only impostor remains valid");
+    proxy["normal_depth"] = "textures/normal_depth.json";
+    expect(has_error(load_proxy(), CookedModelLoadErrorCode::invalid_json), "lighting maps must be paired");
+    proxy["surface"] = "../escape.json";
+    expect(has_error(load_proxy(), CookedModelLoadErrorCode::invalid_json), "impostor surface stays in the package");
+    proxy["surface"] = "textures/surface.json";
+    const auto lit_proxy = load_proxy();
+    const auto package = impostor.metadata_relative.parent_path();
+    expect(lit_proxy && lit_proxy->spherical_impostor &&
+           lit_proxy->spherical_impostor->normal_depth == package / "textures/normal_depth.json" &&
+           lit_proxy->spherical_impostor->surface == package / "textures/surface.json",
+           "relightable impostor resolves both linear maps in the model package");
+
     Fixture optical = create_fixture(asset_root, "optical");
     for (const float ior : {1.0F, 1.0001234F, 2.417123F, std::numeric_limits<float>::max()}) {
         for (const char* model : {"standard", "unlit"}) {

@@ -288,6 +288,7 @@ struct BenchmarkResult {
     double average_gpu_voxel_light_ms = unavailable_timing_ms;
     double average_gpu_visibility_ms = unavailable_timing_ms;
     std::string visibility_backend = "cpu";
+    std::uint32_t clusters = 0, cluster_leaves = 0, model_groups = 0, cluster_groups = 0;
     double average_scene_prepare_ms = unavailable_timing_ms;
     std::string local_light_backend_requested = "auto";
     std::string local_light_backend_actual = "off";

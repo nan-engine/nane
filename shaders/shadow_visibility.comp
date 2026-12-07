@@ -78,7 +78,7 @@ void main() {
         const bool allowLod = shadowConfig.config.w != 0u && group.range.w == 0u;
 
         for (uint c = 0u; c < 4u; ++c) {
-            if ((cascadeMask & (1u << c)) == 0u) {
+            if (group.impostorSphere.w < 0.0 || (cascadeMask & (1u << c)) == 0u) {
                 continue;
             }
             bool inside = true;

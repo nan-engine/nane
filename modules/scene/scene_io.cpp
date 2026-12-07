@@ -3,8 +3,10 @@
 #include "weather_json.hpp"
 #include "project_system.hpp"
 #include "scene_io.hpp"
+#include "model_lod_limits.hpp"
 #include "scene_component_json.hpp"
 #include "vegetation_layer.hpp"
+#include "vegetation_preset.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -40,6 +42,7 @@ using Json = nlohmann::json;
     case SceneNodeKind::cube: return "cube";
     case SceneNodeKind::model: return "model";
     case SceneNodeKind::vegetation_layer: return "vegetation_layer";
+    case SceneNodeKind::vegetation_preset: return "vegetation_preset";
     case SceneNodeKind::ground: return "ground";
     case SceneNodeKind::terrain: return "terrain";
     case SceneNodeKind::camera: return "camera";
@@ -64,6 +67,7 @@ using Json = nlohmann::json;
     if (value == "cube") return SceneNodeKind::cube;
     if (value == "model") return SceneNodeKind::model;
     if (value == "vegetation_layer") return SceneNodeKind::vegetation_layer;
+    if (value == "vegetation_preset") return SceneNodeKind::vegetation_preset;
     if (value == "ground") return SceneNodeKind::ground;
     if (value == "particle_emitter") return SceneNodeKind::particle_emitter;
     if (value == "projected_decal") return SceneNodeKind::projected_decal;
@@ -886,6 +890,14 @@ bool save_scene_file(
         }
         metadata["lighting"] = lighting_json(*scene.lighting);
     }
+    if (scene.spherical_impostors) metadata["spherical_impostors"] = true;
+    if (scene.lod_error_pixels) {
+        if (!valid_lod_error_pixels(*scene.lod_error_pixels)) {
+            error = "Scene LOD error must be between 0.1 and 8 pixels.";
+            return false;
+        }
+        metadata["cluster_error_pixels"] = *scene.lod_error_pixels;
+    }
     if (scene.lod_fade) {
         const auto token = to_token(*scene.lod_fade);
         if (!parse_lod_fade_pattern(token)) {
@@ -1008,6 +1020,13 @@ bool save_scene_file(
                     invalid_scene_node_index
             ? Json(nullptr)
             : Json(record.parent_record_index);
+        if (node.kind == SceneNodeKind::vegetation_preset) {
+            if (!node.planting || !node.planting->sources || !valid_planting_controls(*node.planting)) {
+                error = "Invalid vegetation preset.";
+                return false;
+            }
+            encoded["planting"] = encode_vegetation_preset(*node.planting);
+        }
         if (node.kind == SceneNodeKind::vegetation_layer) {
             if (!node.vegetation || !valid_vegetation_layer(*node.vegetation)) {
                 error = "Invalid vegetation layer settings or density mask.";
@@ -1247,6 +1266,12 @@ bool load_scene_file(
             const auto kind = parse_kind(kind_text);
             if (!kind) {
                 error = "Scene node kind is unknown.";
+                return false;
+            }
+            std::shared_ptr<const VegetationPreset> planting;
+            if (*kind == SceneNodeKind::vegetation_preset &&
+                (!encoded.contains("planting") || !(planting = decode_vegetation_preset(encoded["planting"])))) {
+                error = "Invalid vegetation preset.";
                 return false;
             }
             std::shared_ptr<const VegetationLayer> vegetation;
@@ -1768,6 +1793,7 @@ bool load_scene_file(
             node->get().vfx = vfx;
             node->get().asset_path = std::move(asset_path);
             node->get().vegetation = std::move(vegetation);
+            node->get().planting = std::move(planting);
             node->get().detail_aa = detail_aa;
             ids.push_back(id);
         }
@@ -1810,6 +1836,17 @@ bool load_scene_file(
                 return false;
             }
             loaded.lighting = settings;
+        }
+        if (const auto v = root.find("spherical_impostors"); v != root.end()) {
+            if (!v->is_boolean()) { error = "Scene spherical_impostors must be boolean."; return false; }
+            loaded.spherical_impostors = v->get<bool>();
+        }
+        if (const auto v = root.find(root.contains("cluster_error_pixels") ? "cluster_error_pixels" : "lod_error_pixels"); v != root.end()) {
+            if (!v->is_number() || !valid_lod_error_pixels(v->get<double>())) {
+                error = "Scene LOD error must be between 0.1 and 8 pixels.";
+                return false;
+            }
+            loaded.lod_error_pixels = v->get<float>();
         }
         if (const auto fade = root.find("lod_fade"); fade != root.end()) {
             if (!fade->is_string() ||

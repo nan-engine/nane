@@ -5,6 +5,7 @@
 #include "asset_preparation.hpp"
 #include "cooked_audio_asset.hpp"
 #include "cooked_model_asset.hpp"
+#include "vegetation_preset.hpp"
 #include "cooked_texture_asset.hpp"
 #include "model_lod.hpp"
 #include "texture_compression.hpp"
@@ -374,6 +375,8 @@ void repack_contiguous_lod0_indices(CookedModelAsset& model) {
             return false;
         }
         CookedModelAsset model = std::move(loaded).value();
+        if (model.spherical_impostor)
+            out.alpha_cutoffs.emplace_back(utf8(model.spherical_impostor->atlas), .5F);
         for (const auto& material : model.materials) {
             if ((material.coverage & material_coverage_alpha_mask_bit) == 0U ||
                 !material.base_color_texture.has_value()) {
@@ -730,6 +733,13 @@ template <typename Fn>
         std::vector<SceneNodeRecord> nodes;
         loaded.build_node_records(nodes);
         for (const auto& node : nodes) {
+            if (const auto& p = node.value.planting; p && p->sources) {
+                for (const auto& patch : p->sources->patches) directly_used_models.insert(patch.asset);
+                for (const auto& stand : p->sources->stands) {
+                    directly_used_models.insert(stand.density_models.begin(), stand.density_models.end());
+                    for (const auto& tree : stand.trees) directly_used_models.insert(tree.asset);
+                }
+            }
             if (uses_model_asset(node.value.kind) && !node.value.asset_path.empty()) {
                 const std::filesystem::path asset_rel = from_utf8(node.value.asset_path);
                 if (is_safe_relative_asset_path(asset_rel)) {
@@ -970,16 +980,21 @@ template <typename Fn>
         std::vector<SceneNodeRecord> nodes;
         loaded.build_node_records(nodes);
         for (const auto& node : nodes) {
-            if (uses_model_asset(node.value.kind)) {
-                const std::filesystem::path asset_rel = from_utf8(node.value.asset_path);
+            const auto verify_asset = [&](const std::string& asset) {
+                const std::filesystem::path asset_rel = from_utf8(asset);
                 const std::string normalized_asset_path =
                     utf8(asset_rel.lexically_normal());
                 const bool in_pak =
                     is_safe_relative_asset_path(asset_rel) &&
                     asset_pak_contains(canonical_target, normalized_asset_path);
-                if (!in_pak &&
-                    !regular_unlinked_file(target, asset_rel, error)) {
-                    return false;
+                return in_pak || regular_unlinked_file(target, asset_rel, error);
+            };
+            if (uses_model_asset(node.value.kind) && !verify_asset(node.value.asset_path)) return false;
+            if (const auto& p = node.value.planting; p && p->sources) {
+                for (const auto& patch : p->sources->patches) if (!verify_asset(patch.asset)) return false;
+                for (const auto& stand : p->sources->stands) {
+                    for (const auto& asset : stand.density_models) if (!verify_asset(asset)) return false;
+                    for (const auto& tree : stand.trees) if (!verify_asset(tree.asset)) return false;
                 }
             }
             if (node.npc_ai.has_value()) {

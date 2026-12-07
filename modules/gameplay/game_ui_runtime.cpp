@@ -1,4 +1,5 @@
 #include "game_ui_runtime.hpp"
+#include "model_lod_limits.hpp"
 
 #include "gameplay_framework.hpp"
 
@@ -108,6 +109,13 @@ constexpr std::array<std::string_view, 8U> kRebindActionLocKeys{{
     return UiRect{glm::vec2(panel.min.x + pad_x, y0), glm::vec2(panel.max.x - pad_x, y0 + row_h)};
 }
 
+constexpr std::size_t lod_slider_row = 8;
+[[nodiscard]] UiRect lod_slider_track(const UiScaler& scaler, const UiRect& row) noexcept {
+    const float y = row.center().y;
+    return {{row.min.x + (row.max.x - row.min.x) * .54F, y - scaler.px(2.F)},
+            {row.max.x - scaler.px(86.F), y + scaler.px(2.F)}};
+}
+
 [[nodiscard]] UiRect compute_dialogue_panel_rect(const UiScaler& scaler) noexcept {
     return scaler.resolve(
         UiAnchorPreset::bottom_center,
@@ -201,6 +209,7 @@ void GameUiRuntime::reset_session_state() noexcept {
 
 void GameUiRuntime::open_screen(const GameUiScreen screen) noexcept {
     awaiting_rebind_ = false;
+    dragging_lod_slider_ = false;
     if (screen == GameUiScreen::settings && screen_ != GameUiScreen::settings) {
         settings_return_screen_ =
             (screen_ == GameUiScreen::main_menu) ? GameUiScreen::main_menu : GameUiScreen::pause_menu;
@@ -211,6 +220,7 @@ void GameUiRuntime::open_screen(const GameUiScreen screen) noexcept {
 }
 
 void GameUiRuntime::open_settings_tab(const GameUiSettingsTab tab) noexcept {
+    dragging_lod_slider_ = false;
     settings_tab_ = tab;
     selected_index_ = 0U;
     awaiting_rebind_ = false;
@@ -536,7 +546,7 @@ std::size_t GameUiRuntime::current_menu_row_count() const noexcept {
     case GameUiScreen::settings:
         switch (settings_tab_) {
         case GameUiSettingsTab::graphics:
-            return 9U;
+            return 11U;
         case GameUiSettingsTab::audio:
             return 7U;
         case GameUiSettingsTab::controls:
@@ -857,7 +867,16 @@ void GameUiRuntime::activate_settings_item(
                 callbacks_.set_bloom_enabled(callbacks_.user_data, !host_state_.bloom_enabled);
             }
             break;
-        case 8U:
+        case lod_slider_row:
+            if (host_state_.cluster_lod && callbacks_.set_lod_error_pixels && adjust_dir != 0)
+                callbacks_.set_lod_error_pixels(callbacks_.user_data, std::clamp(
+                    host_state_.lod_error_pixels + static_cast<float>(adjust_dir) * .1F, min_lod_error_pixels, max_lod_error_pixels));
+            break;
+        case 9U:
+            if (callbacks_.set_spherical_impostors)
+                callbacks_.set_spherical_impostors(callbacks_.user_data, !host_state_.spherical_impostors);
+            break;
+        case 10U:
             if (adjust_dir == 0) {
                 open_screen(settings_return_screen_);
             }
@@ -1052,6 +1071,21 @@ void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept
         selected_index_ = 0U;
     }
 
+    if (!in.mouse_left_down && !in.mouse_left_pressed) dragging_lod_slider_ = false;
+    if (is_settings && settings_tab_ == GameUiSettingsTab::graphics && host_state_.cluster_lod && callbacks_.set_lod_error_pixels) {
+        const UiRect row = compute_menu_row_rect(scaler, panel, true, lod_slider_row, row_count);
+        const UiRect track = lod_slider_track(scaler, row);
+        if (in.mouse_left_pressed && row.contains(in.mouse_pos_px) && in.mouse_pos_px.x >= track.min.x)
+            dragging_lod_slider_ = true;
+        if (dragging_lod_slider_) {
+            selected_index_ = lod_slider_row;
+            const float t = std::clamp((in.mouse_pos_px.x - track.min.x) / (track.max.x - track.min.x), 0.F, 1.F);
+            const float pixels = .1F * std::round(10.F * std::lerp(min_lod_error_pixels, max_lod_error_pixels, t));
+            callbacks_.set_lod_error_pixels(callbacks_.user_data, pixels);
+            host_state_.lod_error_pixels = pixels;
+            return;
+        }
+    }
     // Mouse hover + click on Settings tabs and Menu/Settings rows
     if (in.mouse_pos_px.x >= 0.0F && in.mouse_pos_px.y >= 0.0F) {
         if (is_settings) {
@@ -1729,7 +1763,29 @@ void GameUiRuntime::render_menu_overlay(
                 left_lbl = resolve_loc(in.localization, "ui.settings.bloom");
                 right_val = bool_str(host_state_.bloom_enabled);
                 break;
-            case 8U:
+            case lod_slider_row: {
+                left_lbl = resolve_loc(in.localization, "ui.settings.lod_reduction");
+                if (!host_state_.cluster_lod) {
+                    right_val = "Mesh LOD";
+                    break;
+                }
+                std::snprintf(val_buf.data(), val_buf.size(), "%.1f px", static_cast<double>(host_state_.lod_error_pixels));
+                right_val = val_buf.data();
+                const UiRect track = lod_slider_track(scaler, rr);
+                const float t = std::clamp((host_state_.lod_error_pixels - min_lod_error_pixels) /
+                    (max_lod_error_pixels - min_lod_error_pixels), 0.F, 1.F);
+                const float x = std::lerp(track.min.x, track.max.x, t);
+                canvas.draw_rect(track.min, track.max, kColorPanelBorder);
+                canvas.draw_rect(track.min, {x, track.max.y}, kColorAccent);
+                const glm::vec2 handle(scaler.px(3.F), scaler.px(8.F));
+                canvas.draw_rect(glm::vec2(x, rr.center().y) - handle, glm::vec2(x, rr.center().y) + handle, kColorTextPrimary);
+                break;
+            }
+            case 9U:
+                left_lbl = resolve_loc(in.localization, "ui.settings.spherical_impostors");
+                right_val = bool_str(host_state_.spherical_impostors);
+                break;
+            case 10U:
                 left_lbl = resolve_loc(in.localization, "ui.settings.back");
                 break;
             default:

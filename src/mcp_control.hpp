@@ -40,6 +40,7 @@ enum class McpCommandType : std::uint8_t {
     render_set_anti_aliasing,
     render_set_depth_prepass,
     render_set_lod_fade,
+    render_set_spherical_impostors,
     test_set_roof,
     render_set_present_mode,
     window_set_fullscreen,
@@ -50,6 +51,7 @@ enum class McpCommandType : std::uint8_t {
     input_mouse_button,
     input_release_all,
     editor_get_state,
+    editor_set_geometry_lod,
     editor_weather_preview,
     editor_set_selection,
     editor_list_nodes,
@@ -132,6 +134,7 @@ enum class McpInputKey : std::uint8_t {
     f8,
     arrow_up,
     arrow_down,
+    f4,
 };
 
 enum class McpInputAction : std::uint8_t {

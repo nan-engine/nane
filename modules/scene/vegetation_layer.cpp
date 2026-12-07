@@ -2,6 +2,7 @@
 
 #include "gpu_grass.hpp"
 
+#include <glm/geometric.hpp>
 #include <nlohmann/json.hpp>
 #include <stb_image.h>
 
@@ -101,23 +102,37 @@ bool valid_vegetation_layer(const VegetationLayer& layer) noexcept {
     return count >= 1 && count <= max_vegetation_candidates &&
         layer.width >= 0.001F && layer.width <= 8192 && layer.depth >= 0.001F && layer.depth <= 8192 &&
         layer.minimum_scale >= 0.001F && layer.minimum_scale <= layer.maximum_scale &&
-        layer.maximum_scale <= 100 && valid_dimensions(layer.mask.width, layer.mask.height) &&
+        layer.maximum_scale <= 100 && layer.height_variation >= 0 && layer.height_variation <= .8F &&
+        layer.yaw_range_degrees >= 0 && layer.yaw_range_degrees <= 360 &&
+        layer.maximum_lean_degrees >= 0 && layer.maximum_lean_degrees <= 30 && valid_dimensions(layer.mask.width, layer.mask.height) &&
         layer.mask.pixels.size() == std::size_t{layer.mask.width} * layer.mask.height;
 }
 
 std::optional<glm::mat4> vegetation_placement(const VegetationLayer& layer, unsigned candidate) noexcept {
-    const unsigned key = gpu_grass_hash_u32(layer.seed) + candidate * 5U;
+    return vegetation_placement(layer, candidate, 0, {});
+}
+
+std::optional<glm::mat4> vegetation_placement(const VegetationLayer& layer, unsigned candidate,
+                                              unsigned seed_offset, glm::vec2 scatter_offset) noexcept {
+    const unsigned key = gpu_grass_hash_u32(layer.seed ^ seed_offset) + candidate * 5U;
     const bool tiled = layer.tile_pitch > 0.0F;
     const unsigned columns = tiled ? tile_axis_count(layer.width, layer.tile_pitch) : 1U;
     const unsigned rows = tiled ? tile_axis_count(layer.depth, layer.tile_pitch) : 1U;
     if (tiled && candidate / columns >= rows) return std::nullopt;
-    const float u = tiled ? (static_cast<float>(candidate % columns) + 0.5F) / static_cast<float>(columns) : gpu_grass_hash_unit(key);
-    const float v = tiled ? (static_cast<float>(candidate / columns) + 0.5F) / static_cast<float>(rows) : gpu_grass_hash_unit(key + 1U);
-    const auto x = static_cast<unsigned>(u * static_cast<float>(layer.mask.width));
-    const auto z = static_cast<unsigned>(v * static_cast<float>(layer.mask.height));
+    float u = tiled ? (static_cast<float>(candidate % columns) + 0.5F) / static_cast<float>(columns) : gpu_grass_hash_unit(key);
+    float v = tiled ? (static_cast<float>(candidate / columns) + 0.5F) / static_cast<float>(rows) : gpu_grass_hash_unit(key + 1U);
+    if (!tiled && scatter_offset != glm::vec2{}) {
+        u = glm::fract(u + scatter_offset.x / layer.width);
+        v = glm::fract(v + scatter_offset.y / layer.depth);
+    }
+    const auto x = std::min(static_cast<unsigned>(u * static_cast<float>(layer.mask.width)), layer.mask.width - 1);
+    const auto z = std::min(static_cast<unsigned>(v * static_cast<float>(layer.mask.height)), layer.mask.height - 1);
     const auto density = layer.mask.pixels[std::size_t{z} * layer.mask.width + x];
     if (gpu_grass_hash_unit(key + 2U) >= static_cast<float>(density) / 255.F)
         return std::nullopt;
+    // Keep the original five random lanes stable when artists change the shape settings.
+    const float height = layer.height_variation == 0.F ? 1.F :
+        1.F + layer.height_variation * (2.F * gpu_grass_hash_unit(key ^ 0x9324ae6bU) - 1.F);
     if (tiled) {
         // Fit the outer cells to the rectangle. Quarter turns keep every shared edge aligned.
         const float sx = layer.width / (static_cast<float>(columns) * layer.tile_pitch);
@@ -129,15 +144,25 @@ std::optional<glm::mat4> vegetation_placement(const VegetationLayer& layer, unsi
         glm::vec2 slope{0.0F};
         const float y = layer.heightfield ? terrain_height(*layer.heightfield, u, v, &slope) : 0.F;
         slope /= glm::vec2{layer.width, layer.depth};
-        return glm::mat4{{axis_x.x, glm::dot(slope, axis_x), axis_x.y, 0}, {0, 1, 0, 0},
+        return glm::mat4{{axis_x.x, glm::dot(slope, axis_x), axis_x.y, 0}, {0, height, 0, 0},
                          {axis_z.x, glm::dot(slope, axis_z), axis_z.y, 0},
                          {(u - 0.5F) * layer.width, y, (v - 0.5F) * layer.depth, 1}};
     }
-    const float yaw = gpu_grass_hash_unit(key + 3U) * (2.F * std::numbers::pi_v<float>);
+    const float yaw = gpu_grass_hash_unit(key + 3U) * (2.F * std::numbers::pi_v<float>) * (layer.yaw_range_degrees / 360.F);
     const float scale = std::lerp(layer.minimum_scale, layer.maximum_scale, gpu_grass_hash_unit(key + 4U));
     const float c = std::cos(yaw) * scale, s = std::sin(yaw) * scale;
     const float y = layer.heightfield ? terrain_height(*layer.heightfield, u, v) : 0.F;
-    return glm::mat4{{c, 0, -s, 0}, {0, scale, 0, 0}, {s, 0, c, 0},
+    if (layer.maximum_lean_degrees > 0.F) {
+        const float lean = glm::radians(layer.maximum_lean_degrees) * gpu_grass_hash_unit(key ^ 0x81f40cb9U);
+        const float direction = 2.F * std::numbers::pi_v<float> * gpu_grass_hash_unit(key ^ 0x4fca169dU);
+        const glm::vec3 up{std::sin(lean) * std::cos(direction), std::cos(lean), std::sin(lean) * std::sin(direction)};
+        const glm::vec3 right{c, 0, -s};
+        const auto x_axis = glm::normalize(right - glm::dot(right, up) * up);
+        return glm::mat4{glm::vec4{x_axis * scale, 0}, glm::vec4{up * (height * scale), 0},
+                         glm::vec4{glm::cross(x_axis, up) * scale, 0},
+                         {(u - .5F) * layer.width, y, (v - .5F) * layer.depth, 1}};
+    }
+    return glm::mat4{{c, 0, -s, 0}, {0, scale * height, 0, 0}, {s, 0, c, 0},
                      {(u - 0.5F) * layer.width, y, (v - 0.5F) * layer.depth, 1}};
 }
 
@@ -183,6 +208,9 @@ nlohmann::json encode_vegetation_layer(const VegetationLayer& layer) {
             {"width", layer.width}, {"depth", layer.depth}, {"minimum_scale", layer.minimum_scale},
             {"maximum_scale", layer.maximum_scale}, {"mask", {{"width", layer.mask.width},
             {"height", layer.mask.height}, {"pixels", std::move(pixels)}}}};
+    if (layer.height_variation != 0.F) json["height_variation"] = layer.height_variation;
+    if (layer.yaw_range_degrees != 360.F) json["yaw_range_degrees"] = layer.yaw_range_degrees;
+    if (layer.maximum_lean_degrees != 0.F) json["maximum_lean_degrees"] = layer.maximum_lean_degrees;
     if (layer.tile_pitch > 0.0F) json["tile_pitch"] = layer.tile_pitch;
     else json["candidates"] = layer.candidates;
     if (const auto& f = layer.heightfield)
@@ -204,6 +232,9 @@ std::shared_ptr<const VegetationLayer> decode_vegetation_layer(const nlohmann::j
         return {};
     layer.width = json.at("width").get<float>();
     layer.depth = json.at("depth").get<float>();
+    layer.height_variation = json.value("height_variation", 0.F);
+    layer.yaw_range_degrees = json.value("yaw_range_degrees", 360.F);
+    layer.maximum_lean_degrees = json.value("maximum_lean_degrees", 0.F);
     layer.minimum_scale = json.at("minimum_scale").get<float>();
     layer.maximum_scale = json.at("maximum_scale").get<float>();
     const auto& pixels = mask.at("pixels").get_ref<const std::string&>();

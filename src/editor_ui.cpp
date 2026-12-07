@@ -8,6 +8,7 @@
 #include "cutscene_sequencer.hpp"
 #include "editor_scene_tools.hpp"
 #include "vegetation_layer.hpp"
+#include "vegetation_preset.hpp"
 #include "gameplay_framework.hpp"
 #include "navigation.hpp"
 #include "open_level.hpp"
@@ -80,6 +81,11 @@ struct AssetImportUiState {
     SceneNodeId layer_id{};
     std::shared_ptr<const VegetationLayer> applied_layer{};
     VegetationLayer layer_draft{};
+    std::shared_ptr<const VegetationPreset> applied_preset{};
+    VegetationPreset preset_draft{};
+    SceneNodeId preset_id{};
+    bool preset_dirty = false;
+    std::string preset_error;
     int brush_density = 0;
     float brush_radius = 0.08F;
     bool layer_dirty = false;
@@ -672,6 +678,7 @@ struct EditorViewportRay {
     switch (kind) {
     case SceneNodeKind::folder: return EditorIcon::folder;
     case SceneNodeKind::cube: return EditorIcon::cube;
+    case SceneNodeKind::vegetation_preset:
     case SceneNodeKind::vegetation_layer:
     case SceneNodeKind::model: return EditorIcon::model;
     case SceneNodeKind::ground: return EditorIcon::ground;
@@ -1770,6 +1777,7 @@ void EditorUi::initialize(
     show_skeleton_wireframe_ = true;
     show_spline_wireframe_ = true;
     show_navigation_debug_ = true;
+    show_viewport_stats_ = true;
     animation_gameplay_panel_open_ = true;
     ui_localization_panel_open_ = true;
     sequencer_panel_open_ = true;
@@ -2030,6 +2038,24 @@ void EditorUi::process_event(const SDL_Event& event) {
                         " to " + std::string(to_token(mapped)) + ".";
                     return;
                 }
+            }
+        }
+        constexpr SDL_Keymod shortcut_modifiers = SDL_KMOD_CTRL | SDL_KMOD_SHIFT | SDL_KMOD_ALT | SDL_KMOD_GUI;
+        if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+            (event.key.mod & shortcut_modifiers) == 0) {
+            if (event.key.key == SDLK_F9) {
+                show_viewport_stats_ = !show_viewport_stats_;
+                return;
+            }
+            if (event.key.key == SDLK_F11 && ImGui::GetTopMostPopupModal() == nullptr) {
+                const bool enter = !(SDL_GetWindowFlags(main_window_) & SDL_WINDOW_FULLSCREEN);
+                if (!SDL_SetWindowFullscreen(main_window_, enter)) {
+                    std::fprintf(stderr, "Unable to toggle fullscreen Scene View: %s\n", SDL_GetError());
+                } else if (game_mouse_window_id_ != 0U) {
+                    set_game_mouse_capture(nullptr);
+                    game_mouse_capture_requested_ = true;
+                }
+                return;
             }
         }
         const bool ui_wants_cursor =
@@ -2293,6 +2319,8 @@ bool EditorUi::select_node(
     }
     additional_selection_.clear();
     group_anchor_ = {};
+    const auto selected = scene.node(id);
+    focus_planting_inspector_ = selected && selected->get().kind == SceneNodeKind::vegetation_preset;
     selected_node_ = id;
     name_buffer_node_ = {};
     inspector_edit_snapshot_.reset();
@@ -2438,7 +2466,8 @@ void EditorUi::begin_frame(
         }
         toggle_play_requested_ = false;
     }
-    if (toggle_external_window_requested_ &&
+    const bool fullscreen = (SDL_GetWindowFlags(main_window_) & SDL_WINDOW_FULLSCREEN) != 0;
+    if (toggle_external_window_requested_ && !fullscreen &&
         platform_windows_enabled_ &&
         play_state_ != EditorPlayState::edit) {
         set_game_mouse_capture(nullptr);
@@ -2447,6 +2476,32 @@ void EditorUi::begin_frame(
     }
     toggle_external_window_requested_ = false;
 
+    if (fullscreen) {
+        const auto* main = ImGui::GetMainViewport();
+        ImGui::DockSpaceOverViewport(0, main, ImGuiDockNodeFlags_KeepAliveOnly);
+        external_drop_->region_valid = false;
+        ImGui::SetNextWindowViewport(main->ID);
+        ImGui::SetNextWindowPos(main->Pos);
+        ImGui::SetNextWindowSize(main->Size);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 0.0F);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0.0F);
+        if (ImGui::Begin("##FullscreenScene", nullptr, ImGuiWindowFlags_NoDecoration |
+                ImGuiWindowFlags_NoDocking | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings)) {
+            draw_scene_image(scene, renderer, performance, now, true);
+        }
+        ImGui::End();
+        ImGui::PopStyleVar(3);
+    } else {
+        build_workspace(scene, renderer, camera, performance, now);
+    }
+    process_file_commands(scene, renderer, camera);
+    apply_deferred_scene_commands(scene);
+}
+
+void EditorUi::build_workspace(
+    SceneDocument& scene, Renderer& renderer, FlyCamera& camera,
+    const PerformanceSnapshot& performance, const std::chrono::steady_clock::time_point now) {
     const ImGuiDockNodeFlags dock_flags =
         ImGuiDockNodeFlags_PassthruCentralNode;
     const ImGuiViewport* const main_viewport =
@@ -2541,7 +2596,7 @@ void EditorUi::begin_frame(
 #ifdef NANE_EDITOR_WHITEBOX
     white_box_.draw_panel(play_state_ == EditorPlayState::edit && !sequencer_preview_active());
 #endif
-    build_viewport(scene, renderer, camera, now);
+    build_viewport(scene, renderer, camera, performance, now);
     build_assets(scene, renderer);
     build_landscape(scene, renderer, camera);
     if (import_dialog_requested_) {
@@ -2559,8 +2614,6 @@ void EditorUi::begin_frame(
     build_navigation_ai_panel(scene, renderer, camera);
     build_performance(scene, renderer, performance);
     build_external_game_window(now);
-    process_file_commands(scene, renderer, camera);
-    apply_deferred_scene_commands(scene);
 }
 
 ImDrawData* EditorUi::end_frame() noexcept {
@@ -3478,6 +3531,7 @@ void EditorUi::build_inspector(
     FlyCamera& camera) {
     ImGui::SetNextWindowSize(
         ImVec2(340.0F, 570.0F), ImGuiCond_FirstUseEver);
+    if (std::exchange(focus_planting_inspector_, false)) ImGui::SetNextWindowFocus();
     if (!ImGui::Begin("Inspector")) {
         ImGui::End();
         return;
@@ -3594,6 +3648,8 @@ void EditorUi::build_inspector(
         ui_kit_.end_property_grid();
     }
 
+    if (node.planting && node.kind == SceneNodeKind::vegetation_preset)
+        changed |= draw_vegetation_preset(scene, node);
     if (node.vegetation && node.kind == SceneNodeKind::vegetation_layer)
         changed |= draw_vegetation_layer(node);
 
@@ -6957,10 +7013,85 @@ SceneNodeId EditorUi::place_white_box(SceneDocument& scene, const WhiteBoxTool& 
 }
 #endif
 
+void EditorUi::draw_scene_image(
+    const SceneDocument& scene, Renderer& renderer, const PerformanceSnapshot& performance,
+    const std::chrono::steady_clock::time_point now, const bool fullscreen) {
+    const ImVec2 available = ImGui::GetContentRegionAvail();
+    const auto* viewport = ImGui::GetWindowViewport();
+    const ImVec2 scale = fullscreen ? viewport->FramebufferScale : ImVec2(viewport->DpiScale, viewport->DpiScale);
+    const std::uint32_t width = static_cast<std::uint32_t>(
+        std::max(available.x * scale.x, 64.0F));
+    const std::uint32_t height = static_cast<std::uint32_t>(
+        std::max(available.y * scale.y, 64.0F));
+    const bool primary_view = fullscreen || !external_game_window_open_;
+    if (primary_view || play_state_ == EditorPlayState::edit) {
+        request_viewport_extent(
+            RenderExtent{width, height}, now);
+    }
+    ImGui::Image(
+        scene_texture_,
+        available,
+        ImVec2(0.0F, 0.0F),
+        ImVec2(1.0F, 1.0F));
+    if (ImGui::IsItemVisible()) {
+        scene_window_ = ImGui::GetWindowViewport()->ID;
+        if (scene_window_ == ImGui::GetMainViewport()->ID) {
+            main_scene_min_ = ImGui::GetItemRectMin();
+            main_scene_max_ = ImGui::GetItemRectMax();
+        }
+    }
+    const bool viewport_clicked =
+        ImGui::IsItemClicked(ImGuiMouseButton_Left);
+    const bool viewport_hovered_now = ImGui::IsItemHovered();
+    if (primary_view) {
+        update_play_viewport_mouse(
+            ImGui::GetItemRectMin(),
+            ImGui::GetItemRectMax(),
+            viewport_clicked,
+            viewport_hovered_now);
+    }
+    if (primary_view || viewport_clicked) {
+        update_game_mouse_capture(viewport_clicked);
+    }
+    const bool viewport_activated =
+        viewport_clicked ||
+        ImGui::IsItemClicked(ImGuiMouseButton_Right);
+    viewport_hovered_ = viewport_hovered_now;
+    viewport_focused_ = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    if (viewport_activated) {
+        // Dear ImGui focuses windows implicitly only for LMB clicks.
+        ImGui::SetWindowFocus();
+        viewport_focused_ = true;
+    }
+    if (show_viewport_stats_ && ImGui::IsItemVisible()) {
+        const auto format_ms = [](double ms, char (&label)[32]) {
+            if (ms >= 0.0) std::snprintf(label, sizeof(label), "%.3f ms", ms);
+            else std::snprintf(label, sizeof(label), "n/a");
+        };
+        char cpu[32]{}, gpu[32]{}, stats[192]{};
+        format_ms(performance.latest.cpu_frame_ms, cpu);
+        format_ms(performance.latest.gpu_frame_ms, gpu);
+        const RenderExtent extent = renderer.editor_viewport_extent();
+        std::snprintf(stats, sizeof(stats),
+            "%.0f FPS\nCPU %s  |  GPU %s\n%llu tris  |  %u nodes\n%u x %u",
+            performance.one_second_average_fps, cpu, gpu,
+            static_cast<unsigned long long>(renderer.triangle_count()), scene.size(), extent.width, extent.height);
+        const ImVec2 minimum = ImGui::GetItemRectMin();
+        const ImVec2 maximum = ImGui::GetItemRectMax();
+        const float x = std::max(minimum.x + 10.0F, maximum.x - ImGui::CalcTextSize(stats).x - 39.0F);
+        const float y = minimum.y + ((!fullscreen && x < minimum.x + 150.0F) ? 40.0F : 10.0F);
+        ImDrawList* draw = ImGui::GetWindowDrawList();
+        draw->PushClipRect(minimum, maximum, true);
+        ui_kit_.viewport_badge(ImVec2(x, y), stats, EditorTone::neutral);
+        draw->PopClipRect();
+    }
+}
+
 void EditorUi::build_viewport(
     SceneDocument& scene,
     Renderer& renderer,
     FlyCamera& camera,
+    const PerformanceSnapshot& performance,
     const std::chrono::steady_clock::time_point now) {
     ImGui::SetNextWindowSize(
         ImVec2(900.0F, 620.0F), ImGuiCond_FirstUseEver);
@@ -7073,58 +7204,20 @@ void EditorUi::build_viewport(
     }
     ImGui::EndDisabled();
     ImGui::SameLine(0.0F, 14.0F);
+    bool wireframe = renderer.wireframe();
+    ImGui::BeginDisabled(!renderer.wireframe_supported());
+    if (ImGui::Checkbox("Wireframe (F4)", &wireframe)) static_cast<void>(renderer.set_wireframe(wireframe));
+    ImGui::EndDisabled();
+    ImGui::SameLine(0.0F, 10.0F);
     static_cast<void>(ImGui::Checkbox("Skeleton", &show_skeleton_wireframe_));
     ImGui::SameLine(0.0F, 10.0F);
     static_cast<void>(ImGui::Checkbox("Splines", &show_spline_wireframe_));
     ImGui::SameLine(0.0F, 10.0F);
     static_cast<void>(ImGui::Checkbox("Nav & AI", &show_navigation_debug_));
 
-    const ImVec2 available = ImGui::GetContentRegionAvail();
-    const float dpi = std::max(
-        ImGui::GetWindowViewport()->DpiScale, 0.25F);
-    const std::uint32_t width = static_cast<std::uint32_t>(
-        std::max(available.x * dpi, 64.0F));
-    const std::uint32_t height = static_cast<std::uint32_t>(
-        std::max(available.y * dpi, 64.0F));
-    if (!external_game_window_open_ ||
-        play_state_ == EditorPlayState::edit) {
-        request_viewport_extent(
-            RenderExtent{width, height}, now);
-    }
-    ImGui::Image(
-        scene_texture_,
-        available,
-        ImVec2(0.0F, 0.0F),
-        ImVec2(1.0F, 1.0F));
-    if (ImGui::IsItemVisible()) {
-        scene_window_ = ImGui::GetWindowViewport()->ID;
-        if (scene_window_ == ImGui::GetMainViewport()->ID) {
-            main_scene_min_ = ImGui::GetItemRectMin();
-            main_scene_max_ = ImGui::GetItemRectMax();
-        }
-    }
-    const bool viewport_clicked =
-        ImGui::IsItemClicked(ImGuiMouseButton_Left);
-    const bool viewport_hovered_now = ImGui::IsItemHovered();
-    if (!external_game_window_open_) {
-        update_play_viewport_mouse(
-            ImGui::GetItemRectMin(),
-            ImGui::GetItemRectMax(),
-            viewport_clicked,
-            viewport_hovered_now);
-    }
-    if (!external_game_window_open_ || viewport_clicked) {
-        update_game_mouse_capture(viewport_clicked);
-    }
-    const bool viewport_activated =
-        viewport_clicked ||
-        ImGui::IsItemClicked(ImGuiMouseButton_Right);
-    viewport_hovered_ = ImGui::IsItemHovered();
-    if (viewport_activated) {
-        // Dear ImGui focuses windows implicitly only for LMB clicks.
-        ImGui::SetWindowFocus();
-        viewport_focused_ = true;
-    }
+    draw_scene_image(scene, renderer, performance, now, false);
+    const bool viewport_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
+    const bool viewport_hovered_now = viewport_hovered_;
     const ImVec2 image_minimum = ImGui::GetItemRectMin();
     const ImVec2 image_maximum = ImGui::GetItemRectMax();
     ImGui::GetWindowDrawList()->AddRect(
@@ -7149,21 +7242,6 @@ void EditorUi::build_viewport(
             : play_state_ == EditorPlayState::playing
             ? EditorTone::success
             : EditorTone::warning);
-    char resolution_label[64]{};
-    std::snprintf(
-        resolution_label,
-        sizeof(resolution_label),
-        "%u x %u",
-        renderer.editor_viewport_extent().width,
-        renderer.editor_viewport_extent().height);
-    const ImVec2 resolution_size =
-        ImGui::CalcTextSize(resolution_label);
-    ui_kit_.viewport_badge(
-        ImVec2(
-            image_maximum.x - resolution_size.x - 39.0F,
-            image_minimum.y + 10.0F),
-        resolution_label,
-        EditorTone::neutral);
     ui_kit_.viewport_badge(
         ImVec2(
             image_minimum.x + 10.0F,
@@ -7962,6 +8040,96 @@ void EditorUi::build_assets(
     ImGui::End();
 }
 
+bool EditorUi::draw_vegetation_preset(SceneDocument& scene, SceneNode& node) {
+    auto& ui = *import_ui_;
+    if (ui.preset_id != selected_node_ || ui.applied_preset != node.planting) {
+        ui.preset_id = selected_node_;
+        ui.preset_error.clear();
+        ui.applied_preset = node.planting;
+        ui.preset_draft = *node.planting;
+        ui.preset_dirty = false;
+    }
+    auto& p = ui.preset_draft;
+    auto& dirty = ui.preset_dirty;
+    ui_kit_.section_header(EditorIcon::terrain, "Planting preset");
+    float percent = p.density * 100.F;
+    if (ImGui::SliderFloat("Density", &percent, 0.F, 100.F, "%.0f%%", ImGuiSliderFlags_AlwaysClamp)) {
+        p.density = percent * .01F;
+        dirty = true;
+    }
+    dirty |= ImGui::InputScalar("Seed", ImGuiDataType_U32, &p.seed);
+    dirty |= ImGui::DragFloat2("Area center X/Z (m)", &p.center.x, 1.F);
+    dirty |=
+        ImGui::DragFloat2("Area size X/Z (m)", &p.extent.x, 1.F, .1F, 65536.F, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+    dirty |= ImGui::DragFloat2("Pattern offset X/Z (m)", &p.mask_offset.x, .5F);
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Offsets scatter positions and clearing centers on the terrain.");
+    std::size_t remove = p.clearings.size();
+    for (std::size_t i = 0; i < p.clearings.size(); ++i) {
+        auto& h = p.clearings[i];
+        ImGui::PushID(static_cast<int>(i));
+        if (ImGui::TreeNode("clearing", "%s", h.name.c_str())) {
+            std::array<char, 129> label{};
+            std::snprintf(label.data(), label.size(), "%s", h.name.c_str());
+            if (ImGui::InputText("Name", label.data(), label.size())) {
+                h.name = label.data();
+                dirty = true;
+            }
+            dirty |= ImGui::DragFloat2("Center X/Z (m)", &h.center.x, .5F);
+            dirty |= ImGui::DragFloat2("Radii X/Z (m)", &h.radii.x, .25F, .1F, 32768.F, "%.1f",
+                                       ImGuiSliderFlags_AlwaysClamp);
+            dirty |= ImGui::DragFloat("Rotation (deg)", &h.angle_degrees, .5F);
+            const auto display = [](const std::string& s) { return s.c_str() + (s.find_last_of('/') + 1); };
+            if (ImGui::BeginCombo("Flowers", h.flowers.empty() ? "None" : display(h.flowers))) {
+                if (ImGui::Selectable("None", h.flowers.empty())) {
+                    h.flowers.clear();
+                    dirty = true;
+                }
+                std::vector<std::string_view> shown;
+                for (const auto& patch : p.sources->patches) {
+                    if (patch.cover != PlantingCover::flowers || std::ranges::find(shown, patch.asset) != shown.end())
+                        continue;
+                    shown.push_back(patch.asset);
+                    if (ImGui::Selectable(display(patch.asset), h.flowers == patch.asset)) {
+                        h.flowers = patch.asset;
+                        dirty = true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            if (ImGui::Button("Remove clearing")) remove = i;
+            ImGui::TreePop();
+        }
+        ImGui::PopID();
+    }
+    if (remove < p.clearings.size()) {
+        p.clearings.erase(p.clearings.begin() + remove);
+        dirty = true;
+    }
+    ImGui::BeginDisabled(p.clearings.size() >= max_planting_clearings);
+    if (ImGui::Button("Add clearing")) {
+        p.clearings.emplace_back();
+        dirty = true;
+    }
+    ImGui::EndDisabled();
+    ImGui::BeginDisabled(!dirty || !valid_planting_controls(p));
+    const bool apply = ImGui::Button("Apply planting preset");
+    ImGui::EndDisabled();
+    if (!ui.preset_error.empty()) ImGui::TextWrapped("%s", ui.preset_error.c_str());
+    if (!apply) return false;
+    auto updated = std::make_shared<const VegetationPreset>(p);
+    SceneDocument preview = scene;
+    preview.node(selected_node_)->get().planting = updated;
+    std::vector<SceneGpuInstance> cubes;
+    std::vector<SceneModelInstance> models;
+    std::vector<ScenePunctualLight> lights;
+    if (preview.build_render_view(cubes, models, lights).vegetation_overflow) {
+        ui.preset_error = "This planting exceeds the scene instance or candidate limit. Reduce its density or area.";
+        return false;
+    }
+    node.planting = std::move(updated);
+    return true;
+}
+
 bool EditorUi::draw_vegetation_layer(SceneNode& node) {
     auto& ui = *import_ui_;
     if (ui.layer_id != selected_node_ || ui.applied_layer != node.vegetation) {
@@ -7992,6 +8160,11 @@ bool EditorUi::draw_vegetation_layer(SceneNode& node) {
     } else {
         ui.layer_dirty |= ImGui::DragFloat("Minimum plant scale", &draft.minimum_scale, 0.01F, 0.001F, 100.F, "%.3f", ImGuiSliderFlags_AlwaysClamp);
         ui.layer_dirty |= ImGui::DragFloat("Maximum plant scale", &draft.maximum_scale, 0.01F, 0.001F, 100.F, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+    }
+    ui.layer_dirty |= ImGui::SliderFloat("Height variation", &draft.height_variation, 0.F, .8F, "%.2f");
+    if (!tiled) {
+        ui.layer_dirty |= ImGui::SliderFloat("Random yaw (degrees)", &draft.yaw_range_degrees, 0.F, 360.F, "%.0f");
+        ui.layer_dirty |= ImGui::SliderFloat("Maximum trunk lean (degrees)", &draft.maximum_lean_degrees, 0.F, 30.F, "%.1f");
     }
     ImGui::Text("Density mask  %u x %u", mask.width, mask.height);
     if (const auto& field = draft.heightfield)
@@ -10181,7 +10354,7 @@ void EditorUi::build_animation_gameplay_panel(
 
     ui_kit_.section_header(EditorIcon::save, "Save / Load Game State");
     ui_kit_.badge(
-        play_active ? "F5 QUICKSAVE / F9 QUICKLOAD" : "START PLAY FOR SAVE/LOAD",
+        play_active ? "F5 QUICKSAVE / SHIFT+F9 QUICKLOAD" : "START PLAY FOR SAVE/LOAD",
         play_active ? EditorTone::success : EditorTone::neutral);
     ImGui::SetNextItemWidth(-FLT_MIN);
     static_cast<void>(ImGui::InputText(
@@ -12971,6 +13144,47 @@ void EditorUi::build_performance(
         ImGui::TextDisabled("Actual %s (automatic prepass)",
                             to_token(renderer.depth_prepass_actual()).data());
     }
+    const bool clustered = renderer.cluster_lod_enabled();
+    if (ImGui::BeginCombo("Geometry LOD", clustered ? "Cluster LOD (CLOD)" : "Mesh LOD")) {
+        if (ImGui::Selectable("Mesh LOD", !clustered) && clustered)
+            static_cast<void>(renderer.set_cluster_lod(false));
+        ImGui::BeginDisabled(!renderer.cluster_lod_supported());
+        if (ImGui::Selectable("Cluster LOD (CLOD)", clustered) && !clustered)
+            static_cast<void>(renderer.set_cluster_lod(true));
+        ImGui::EndDisabled();
+        if (!renderer.cluster_lod_supported() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("Cluster LOD requires GPU visibility and indirect draw count.");
+        ImGui::EndCombo();
+    }
+    auto lod_settings = renderer.visibility_settings();
+    ImGui::BeginDisabled(!lod_settings.lod);
+    if (ImGui::Checkbox("Spherical tree impostors", &lod_settings.spherical_impostors)) {
+        renderer.set_visibility_settings(lod_settings);
+        if (play_state_ == EditorPlayState::edit && scene.spherical_impostors != lod_settings.spherical_impostors) {
+            checkpoint_scene(scene);
+            scene.spherical_impostors = lod_settings.spherical_impostors;
+            scene.mark_content_changed();
+        }
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+        ImGui::SetTooltip("Use baked views for distant trees in both Mesh LOD and Cluster LOD.");
+    ImGui::BeginDisabled(!renderer.cluster_lod_enabled());
+    ImGui::TextUnformatted("CLOD polygon reduction with distance");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::SliderFloat("##polygon_reduction_distance", &lod_settings.cluster_error_pixels,
+                           min_lod_error_pixels, max_lod_error_pixels, "%.1f px", ImGuiSliderFlags_AlwaysClamp)) {
+        renderer.set_visibility_settings(lod_settings);
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit() && play_state_ == EditorPlayState::edit &&
+        scene.lod_error_pixels != lod_settings.cluster_error_pixels) {
+        checkpoint_scene(scene);
+        scene.lod_error_pixels = lod_settings.cluster_error_pixels;
+        scene.mark_content_changed();
+    }
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort))
+        ImGui::SetTooltip("Cluster LOD only. Higher values allow coarser clusters at the same distance.");
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
     if (ImGui::BeginCombo("Model LOD fade", to_token(renderer.lod_fade_pattern()).data())) {
         for (const auto pattern : {LodFadePattern::off, LodFadePattern::bayer4, LodFadePattern::bayer8}) {
             if (ImGui::Selectable(to_token(pattern).data(), renderer.lod_fade_pattern() == pattern) &&
@@ -13061,10 +13275,6 @@ void EditorUi::build_performance(
     visibility_changed |= ImGui::Checkbox("Occlusion culling", &visibility.occlusion);
     visibility_changed |= ImGui::Checkbox("Mesh and terrain LOD", &visibility.lod);
     visibility_changed |= ImGui::Checkbox("Dynamic object shadows", &visibility.dynamic_shadows);
-    if (visibility.lod) {
-        visibility_changed |= ImGui::SliderFloat("LOD error (pixels)", &visibility.lod_pixel_error,
-                                                 .1F, 8.0F, "%.1f");
-    }
     if (visibility_changed) {
         renderer.set_visibility_settings(visibility);
     }

@@ -28,6 +28,8 @@ layout(set = 1, binding = 5, std140) uniform GrassWindMaterial
 {
     layout(offset = 16) vec4 wave; // world-space XZ wave vector, angular frequency, active
     vec4 response;                 // bend, sheen, world direction X/Z
+    vec4 impostorCenter;           // model-local center, active
+    vec4 impostorRadii;            // bake normalization
 } grassWind;
 
 struct GrassWaveSample { vec2 offsetXZ; vec2 slopeXZ; float sheen; };

@@ -3,12 +3,14 @@
 #include "visibility_layout.glsl"
 #include "lod_fade.glsl"
 #include "grass_vertex.glsl"
+#include "spherical_impostor.glsl"
 
 layout(set = 0, binding = 0, std140) uniform FrameUniforms
 {
     mat4 viewProjection;
     mat4 inverseViewProjection;
     vec4 globalRotation;
+    vec4 cameraPosition;
 } frame;
 struct EditorInstanceData
 {
@@ -42,6 +44,9 @@ void main()
     const EditorInstanceData instance = instances[lodSource(token)];
     vec3 sourcePosition = inPosition;
     vec2 surfaceUv = vec2(inUv.x, 1.0 - inUv.y);
+    vec4 impostorDepthRay;
+    if (grassWind.impostorCenter.w != 0.0)
+        surfaceUv = sphericalImpostorUv(inPosition, frame.cameraPosition.xyz, instance.modelRow0, instance.modelRow1, instance.modelRow2, impostorDepthRay);
     if (NANE_ENABLE_GPU_GRASS)
     {
         const GrassVertexResult grass = evaluateProceduralGrassVertex(
@@ -62,6 +67,6 @@ void main()
     outBaseColor = instance.baseColor;
     outUv = surfaceUv;
 #endif
-    outLodToken = token;
+    outLodToken = modelCoverageToken(token, instance.materialParameters.w);
     gl_Position = frame.viewProjection * vec4(worldPosition, 1.0);
 }

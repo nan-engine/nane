@@ -36,6 +36,8 @@ constexpr auto kBuiltinTranslations = std::to_array<BuiltinLocPair>({
     {"ui.settings.present_mode", "Present Mode"},
     {"ui.settings.fullscreen", "Fullscreen"},
     {"ui.settings.anti_aliasing", "Anti-Aliasing"},
+    {"ui.settings.spherical_impostors", "Distant tree impostors"},
+    {"ui.settings.lod_reduction", "CLOD polygon reduction"},
     {"ui.settings.shadows", "Shadows"},
     {"ui.settings.shadow_res", "Shadow Quality"},
     {"ui.settings.sky", "Sky"},

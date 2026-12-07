@@ -1067,7 +1067,7 @@ void EditorUiKit::viewport_badge(
     const ImVec2 text_size = ImGui::CalcTextSize(text);
     const ImVec2 maximum(
         position.x + text_size.x + 29.0F,
-        position.y + 24.0F);
+        position.y + std::max(24.0F, text_size.y + 6.0F));
     const ImVec4 accent = color(tone);
     ImDrawList& draw_list = *ImGui::GetWindowDrawList();
     draw_list.AddRectFilled(

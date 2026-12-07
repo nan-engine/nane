@@ -1,4 +1,5 @@
 #pragma once
+#include "scene_draw_capacity.hpp"
 
 #include <filesystem>
 #include <optional>
@@ -21,6 +22,9 @@ struct RuntimeAssetRoot {
     bool project_keyboard_shortcuts = false;
     std::string ocean_shader{};
     bool temporal_anti_aliasing = false;
+    bool cluster_lod = false;
+    float cluster_error_pixels = 1.F;
+    std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
     [[nodiscard]] std::filesystem::path ocean_shader_directory() const {
         return ocean_shader.empty() ? std::filesystem::path{} : path / "shaders" / ocean_shader;
     }

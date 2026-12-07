@@ -95,6 +95,7 @@ enum class SceneNodeKind : std::uint8_t {
     lake,
     river,
     stream,
+    vegetation_preset,
 };
 
 [[nodiscard]] constexpr std::optional<WaterKind> water_kind(SceneNodeKind kind) noexcept {
@@ -126,6 +127,7 @@ static_assert(sizeof(SceneWaterBody) == 96);
 }
 
 struct VegetationLayer;
+struct VegetationPreset;
 
 struct SceneTransform {
     glm::vec3 translation{0.0F};
@@ -151,6 +153,7 @@ struct SceneNode {
     std::string asset_path;
     // Scene snapshots and duplicate layers share immutable mask data until edited.
     std::shared_ptr<const VegetationLayer> vegetation{};
+    std::shared_ptr<const VegetationPreset> planting{};
     ObjectAntiAliasing detail_aa = ObjectAntiAliasing::asset;
     SceneTransform transform{};
     PbrMaterial material{};
@@ -281,6 +284,8 @@ public:
     std::optional<BakedProbeVolume> baked_probe_volume{};
     std::optional<ToneMapper> tone_mapper{};
     std::optional<LodFadePattern> lod_fade{};
+    std::optional<float> lod_error_pixels{}; // Serialized as cluster_error_pixels; applies only to CLOD.
+    bool spherical_impostors = false;
     std::optional<ExposureSettings> exposure{};
     std::optional<SubsurfaceMode> subsurface{};
     std::optional<FogSettings> fog{};

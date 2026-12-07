@@ -52,6 +52,7 @@ using Json = nlohmann::json;
     case SDLK_1: return Key::digit_1;
     case SDLK_2: return Key::digit_2;
     case SDLK_3: return Key::digit_3;
+    case SDLK_F4: return Key::f4;
     case SDLK_F6: return Key::f6;
     case SDLK_F7: return Key::f7;
     case SDLK_F8: return Key::f8;
@@ -164,6 +165,9 @@ void Application::initialize(const CliOptions& options) {
     std::filesystem::path resolved_project_root{};
     std::filesystem::path scene_asset_root{};
     std::filesystem::path ocean_shader_directory;
+    bool project_cluster_lod = false;
+    std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
+    float project_cluster_error = 1.F;
     auto initial_aa = options.anti_aliasing;
     std::filesystem::path resolved_project_icon{};
     if (!options.project_path.empty()) {
@@ -180,6 +184,9 @@ void Application::initialize(const CliOptions& options) {
         if (!asset_root) fatal("Unable to locate the runtime assets directory.");
         scene_asset_root = asset_root->path;
         ocean_shader_directory = asset_root->ocean_shader_directory();
+        project_cluster_lod = asset_root->cluster_lod;
+        scene_draw_capacity = asset_root->scene_draw_capacity;
+        project_cluster_error = asset_root->cluster_error_pixels;
         initial_aa = options.project_anti_aliasing(asset_root->temporal_anti_aliasing);
         project_name_ = asset_root->project_name;
         resolved_project_root = asset_root->project_root;
@@ -217,7 +224,8 @@ void Application::initialize(const CliOptions& options) {
                          options.mcp_stdio, false,
                          options.render_fixture != RenderFixture::material_spheres &&
                              options.render_fixture != RenderFixture::subsurface_profiles,
-                         lighting, options.render_fixture, options.model_vertex_format, ocean_shader_directory);
+                         lighting, options.render_fixture, options.model_vertex_format, ocean_shader_directory,
+                         options.cluster_lod.value_or(project_cluster_lod) && options.visibility_backend != "cpu", scene_draw_capacity);
     std::string font_error;
     if (!configure_project_overlay_font(scene_asset_root, project_overlay_font_, gameplay_, renderer_, font_error)) {
         fatal(font_error);
@@ -288,6 +296,9 @@ void Application::initialize(const CliOptions& options) {
     }
     VisibilitySettings visibility{options.frustum_culling, options.occlusion_culling, options.lod,
                                   options.dynamic_shadows};
+    visibility.spherical_impostors = options.spherical_impostors.value_or(scene_.spherical_impostors);
+    visibility.cluster_error_pixels = options.cluster_error_pixels.value_or(
+        scene_.lod_error_pixels.value_or(project_cluster_error));
     visibility.coarse_front_to_back = options.coarse_front_to_back;
     visibility.cpu_hierarchy = options.cpu_hierarchy;
     visibility.backend = options.visibility_backend == "cpu" ? VisibilitySettings::Backend::cpu
@@ -300,6 +311,8 @@ void Application::initialize(const CliOptions& options) {
               "limits");
     }
     renderer_.set_visibility_settings(visibility);
+    if (options.wireframe && !renderer_.set_wireframe(true))
+        fatal("Triangle wireframe requires authored geometry, fillModeNonSolid and independentBlend");
     renderer_.enable_async_assets();
     if (!options.stream_asset.empty()) {
         const auto root = find_runtime_asset_root(options.project_path);
@@ -576,6 +589,9 @@ void Application::bind_game_ui_callbacks() noexcept {
             }
             out_state.sky_enabled = any_sky;
             out_state.exposure_ev = self->renderer_.exposure_settings().compensation_ev;
+            out_state.spherical_impostors = self->renderer_.visibility_settings().spherical_impostors;
+            out_state.cluster_lod = self->renderer_.cluster_lod_enabled();
+            out_state.lod_error_pixels = self->renderer_.visibility_settings().cluster_error_pixels;
             out_state.bloom_enabled = self->renderer_.bloom_enabled();
         },
         .cycle_present_mode = [](void* const ud, const int delta) noexcept {
@@ -678,6 +694,20 @@ void Application::bind_game_ui_callbacks() noexcept {
         .set_bloom_enabled = [](void* const ud, const bool enabled) noexcept {
             auto* const self = static_cast<Application*>(ud);
             static_cast<void>(self->renderer_.set_bloom_enabled(enabled));
+        },
+        .set_spherical_impostors = [](void* ud, bool enabled) noexcept {
+            auto& renderer = static_cast<Application*>(ud)->renderer_;
+            auto settings = renderer.visibility_settings();
+            settings.spherical_impostors = enabled;
+            renderer.set_visibility_settings(settings);
+        },
+        .set_lod_error_pixels = [](void* ud, float pixels) noexcept {
+            auto& renderer = static_cast<Application*>(ud)->renderer_;
+            auto settings = renderer.visibility_settings();
+            if (renderer.cluster_lod_enabled() && settings.cluster_error_pixels != pixels) {
+                settings.cluster_error_pixels = pixels;
+                renderer.set_visibility_settings(settings);
+            }
         },
         .on_new_game = [](void* const ud) noexcept {
             auto* const self = static_cast<Application*>(ud);
@@ -1189,6 +1219,9 @@ void Application::handle_key_action(
         renderer_.set_mode(RunMode::gpu_saturation);
         renderer_.reset_metrics();
         break;
+    case McpInputKey::f4:
+        static_cast<void>(renderer_.set_wireframe(!renderer_.wireframe()));
+        break;
     case McpInputKey::f6:
         renderer_.cycle_anti_aliasing();
         renderer_.reset_metrics();
@@ -1689,6 +1722,11 @@ void Application::execute_mcp_command(const McpCommand& command) {
                      {"texture_evictions", renderer_.texture_evictions()},
                      {"textures_reduced", renderer_.reduced_textures()},
                      {"visibility_backend", renderer_.visibility_backend()},
+                     {"wireframe", renderer_.wireframe()},
+                     {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
+                     {"impostor_instances", renderer_.visibility_statistics().impostors},
+                     {"lod_error_pixels", renderer_.visibility_settings().lod_pixel_error},
+                {"cluster_error_pixels", renderer_.visibility_settings().cluster_error_pixels},
                      {"skinning_active_nodes", renderer_.skinning_active_node_count()},
                      {"runtime_transform_revision", renderer_.runtime_transform_revision()},
                      {"gpu_grass_instances", renderer_.gpu_grass_instances()},
@@ -1701,7 +1739,12 @@ void Application::execute_mcp_command(const McpCommand& command) {
                           {"frustum_rejected", renderer_.visibility_statistics().frustum_rejected},
                           {"occlusion_rejected",
                            renderer_.visibility_statistics().occlusion_rejected},
+                          {"triangles", renderer_.visibility_statistics().triangles},
                           {"lod_instances", renderer_.visibility_statistics().lod_instances},
+                          {"model_groups", renderer_.visibility_statistics().model_groups},
+                          {"cluster_groups", renderer_.visibility_statistics().cluster_groups},
+                          {"clusters", renderer_.visibility_statistics().clusters},
+                          {"cluster_leaves", renderer_.visibility_statistics().cluster_leaves},
                           {"packet_revision", renderer_.visibility_statistics().packet_revision},
                       }},
                      {"gpu_workload_iterations", renderer_.gpu_workload_iterations()},
@@ -2073,6 +2116,13 @@ void Application::execute_mcp_command(const McpCommand& command) {
         succeed("Depth prepass applied", Json{{"depth_prepass", to_token(renderer_.depth_prepass())}});
         return;
     }
+    case McpCommandType::render_set_spherical_impostors: {
+        auto settings = renderer_.visibility_settings();
+        settings.spherical_impostors = command.enabled;
+        renderer_.set_visibility_settings(settings);
+        succeed("Tree impostor setting applied", Json{{"enabled", settings.spherical_impostors}});
+        return;
+    }
     case McpCommandType::render_set_lod_fade: {
         const float seconds = command.lod_fade_seconds_supplied
             ? command.lod_fade_seconds : renderer_.lod_fade_seconds();
@@ -2233,6 +2283,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
             "all virtual input released",
             Json{{"released", true}});
         return;
+    case McpCommandType::editor_set_geometry_lod:
     case McpCommandType::editor_get_state:
     case McpCommandType::editor_weather_preview:
     case McpCommandType::editor_set_selection:
@@ -2408,6 +2459,10 @@ void Application::finish_benchmark() {
     result.frustum_rejected = visibility.frustum_rejected;
     result.occlusion_rejected = visibility.occlusion_rejected;
     result.lod_instances = visibility.lod_instances;
+    result.clusters = visibility.clusters;
+    result.cluster_leaves = visibility.cluster_leaves;
+    result.cluster_groups = visibility.cluster_groups;
+    result.model_groups = visibility.model_groups;
     result.frustum_culling = options_.frustum_culling;
     result.occlusion_culling = options_.occlusion_culling;
     result.lod = options_.lod;

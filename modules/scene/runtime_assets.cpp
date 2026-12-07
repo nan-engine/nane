@@ -153,6 +153,9 @@ namespace {
             .project_keyboard_shortcuts = inspection.manifest.project_keyboard_shortcuts,
             .ocean_shader = inspection.manifest.ocean_shader,
             .temporal_anti_aliasing = inspection.manifest.temporal_anti_aliasing,
+            .cluster_lod = inspection.manifest.cluster_lod,
+            .cluster_error_pixels = inspection.manifest.cluster_error_pixels,
+            .scene_draw_capacity = inspection.manifest.scene_draw_capacity,
         };
     } catch (const std::exception&) {
         return std::nullopt;
@@ -186,6 +189,9 @@ namespace {
                         .project_keyboard_shortcuts = inspection.manifest.project_keyboard_shortcuts,
                         .ocean_shader = inspection.manifest.ocean_shader,
                         .temporal_anti_aliasing = inspection.manifest.temporal_anti_aliasing,
+                        .cluster_lod = inspection.manifest.cluster_lod,
+                        .cluster_error_pixels = inspection.manifest.cluster_error_pixels,
+                        .scene_draw_capacity = inspection.manifest.scene_draw_capacity,
                     };
                 }
             }

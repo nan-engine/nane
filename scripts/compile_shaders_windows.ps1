@@ -89,6 +89,9 @@ foreach ($shader in $regularShaders) {
 }
 Compile-Shader -Source 'editor_model_depth.frag' -Output 'editor_model_depth_temporal.frag.spv' -ExtraArguments @('-DNANE_TEMPORAL_COVERAGE=1')
 Compile-Shader -Source 'editor_model_depth.vert' -Output 'editor_model_depth_coverage.vert.spv' -ExtraArguments @('-DNANE_DEPTH_MATERIAL_COVERAGE=1')
+Compile-Shader -Source 'triangle_edges.vert' -Output 'triangle_edges_terrain.vert.spv' -ExtraArguments @('-DNANE_EDGE_TERRAIN=1')
+Compile-Shader -Source 'triangle_edges.frag' -Output 'triangle_edges_plain.frag.spv' -ExtraArguments @('-DNANE_EDGE_PLAIN=1')
+Compile-Shader -Source 'cluster_select.comp' -Output 'cluster_select_shadow.comp.spv' -ExtraArguments @('-DNANE_CLUSTER_SHADOW=1')
 Compile-Shader -Source 'scene_visibility.comp' -Output 'scene_visibility_binned.comp.spv' -ExtraArguments @('-DNANE_VISIBILITY_BINNED=1')
 $subsurfaceGeometryShaders = @(
     'ocean.frag',

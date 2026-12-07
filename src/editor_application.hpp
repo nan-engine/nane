@@ -97,6 +97,7 @@ private:
     std::vector<SceneWorldNode> edit_world_nodes_{};
     std::vector<std::uint32_t> edit_world_ancestors_{};
     CliOptions options_{};
+    float project_cluster_error_pixels_ = 1.F;
     std::string project_name_{};
     McpControlPlane mcp_control_{};
     McpServer mcp_server_{mcp_control_, McpServerProfile::editor};

@@ -1,5 +1,6 @@
 #include "scene_document.hpp"
 #include "vegetation_layer.hpp"
+#include "vegetation_preset.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1447,6 +1448,9 @@ SceneRenderView SceneDocument::build_render_view(
                     local_lights_overflow = true;
                 }
             }
+        } else if (world_visible && slot.value.kind == SceneNodeKind::vegetation_preset && slot.value.planting) {
+            if (!append_vegetation_preset(*slot.value.planting, world_matrix, id_for_index(index), remaining_candidates, model_output))
+                vegetation_overflow = true;
         } else if (world_visible && uses_model_asset(slot.value.kind) && valid_scene_asset_path(slot.value.asset_path)) {
             const auto id = id_for_index(index);
             const auto append = [&](const glm::mat4& matrix, SceneNodeId transform_id, SceneNodeId layer_id) {
@@ -1807,6 +1811,7 @@ std::string_view to_string(const SceneNodeKind kind) noexcept {
     case SceneNodeKind::cube: return "Cube";
     case SceneNodeKind::model: return "Model";
     case SceneNodeKind::vegetation_layer: return "Vegetation layer";
+    case SceneNodeKind::vegetation_preset: return "Vegetation preset";
     case SceneNodeKind::ground: return "Ground";
     case SceneNodeKind::terrain: return "Terrain";
     case SceneNodeKind::camera: return "Camera";

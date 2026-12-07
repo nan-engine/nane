@@ -1,4 +1,5 @@
 #pragma once
+#include "scene_draw_capacity.hpp"
 
 #include "graphics_pipeline.hpp"
 
@@ -82,7 +83,8 @@ public:
                     bool enable_editor_output = false, bool enable_authored_scene = false,
                     LightingSettings lighting = {}, RenderFixture fixture = RenderFixture::none,
                     ModelVertexFormat model_vertices = ModelVertexFormat::automatic,
-                    const std::filesystem::path& ocean_shader_directory = {});
+                    const std::filesystem::path& ocean_shader_directory = {}, bool cluster_lod = false,
+                    std::uint32_t scene_draw_capacity = default_scene_draw_capacity);
     [[nodiscard]] ModelVertexFormat model_vertex_format_actual() const noexcept {
         return model_vertex_format_actual_;
     }
@@ -138,6 +140,20 @@ public:
     [[nodiscard]] bool set_lighting_settings(LightingSettings settings) noexcept;
     [[nodiscard]] ToneMapper tone_mapper() const noexcept { return tone_mapper_; }
     [[nodiscard]] DepthPrepass depth_prepass() const noexcept { return depth_prepass_; }
+    [[nodiscard]] bool wireframe_supported() const noexcept {
+#if NANE_EDITOR_ENABLED
+        return authored_scene_enabled_ && context_ && context_->fill_mode_non_solid() && context_->independent_blend_enabled();
+#else
+        return false;
+#endif
+    }
+    [[nodiscard]] bool wireframe() const noexcept { return wireframe_; }
+    [[nodiscard]] bool set_wireframe(bool enabled) noexcept {
+        if (enabled && !wireframe_supported()) return false;
+        if (wireframe_ != enabled) invalidate_temporal_history();
+        wireframe_ = enabled;
+        return true;
+    }
     [[nodiscard]] DepthPrepass depth_prepass_actual() const noexcept {
         if (depth_prepass_ != DepthPrepass::off) {
             return depth_prepass_;
@@ -164,7 +180,7 @@ public:
     [[nodiscard]] float lod_fade_seconds() const noexcept { return lod_fade_seconds_; }
     [[nodiscard]] LodFadePattern lod_fade_actual() const noexcept {
 #if NANE_EDITOR_ENABLED
-        return authored_scene_enabled_ && mode_ != RunMode::instancing && visibility_settings_.lod
+        return authored_scene_enabled_ && !cluster_only_scene_ && mode_ != RunMode::instancing && visibility_settings_.lod
             ? lod_fade_pattern_ : LodFadePattern::off;
 #else
         return LodFadePattern::off;
@@ -472,6 +488,9 @@ public:
     [[nodiscard]] bool gpu_visibility_active() const noexcept {
         return gpu_visibility_active_ && mode_ != RunMode::instancing;
     }
+    [[nodiscard]] bool cluster_lod_supported() const noexcept;
+    [[nodiscard]] bool cluster_lod_enabled() const noexcept { return cluster_lod_enabled_; }
+    [[nodiscard]] bool set_cluster_lod(bool enabled);
     [[nodiscard]] bool gpu_visibility_available() const noexcept {
         return visibility_pipeline_.get() != VK_NULL_HANDLE;
     }
@@ -505,7 +524,7 @@ public:
         MaterialTessellation tessellation,
         std::optional<std::uint32_t> coverage = std::nullopt) noexcept;
     void invalidate_editor_scene() noexcept;
-    void reset_editor_asset_cache();
+    void reset_editor_asset_cache(bool keep_textures = false);
     // Preview studios own the scene and submit on this thread. CPU decoding and
     // LOD preparation can finish on a worker before replacing the resident model.
     [[nodiscard]] bool replace_editor_preview_model(const PreparedModel& prepared, std::string& error);
@@ -637,6 +656,8 @@ private:
         std::uint32_t index_count = 0U;
         // Rest-pose center and radius for distance LOD, independent of animated culling bounds.
         glm::vec4 lod_sphere{};
+        // Positive radius for source parts, negative for the single far shell.
+        glm::vec4 impostor_sphere{};
         std::optional<Bounds> geometry_bounds{};
         std::vector<JointBounds> joint_bounds{};
         std::array<std::uint32_t, model_lod_count> lod_vertex_end{};
@@ -646,6 +667,7 @@ private:
         std::array<std::uint32_t, model_lod_count> lod_first{};
         std::array<std::uint32_t, model_lod_count> lod_count{};
         std::array<float, model_lod_count> lod_error{};
+        std::vector<ClusterLodNode> clusters{};
     };
 
     struct EditorModelAsset {
@@ -697,6 +719,8 @@ private:
     };
     [[nodiscard]] GraphicsPipeline* model_geometry_pipeline(
         GraphicsPipeline* ordinary, const EditorModelDraw& draw) const;
+    void define_wireframe_pipeline(const VkGraphicsPipelineCreateInfo& source, GraphicsPipeline& ordinary,
+                                   VkShaderModule fragment, VkShaderModule edge_vertex, bool model);
 
     struct EditorTextureAsset {
         glm::vec3 average_linear{1};
@@ -727,6 +751,12 @@ private:
     void prepare_scene_packet(const glm::mat4 &view_projection, glm::vec3 camera,
                               VkExtent2D extent);
     void create_gpu_visibility();
+    void create_cluster_pipelines();
+    void build_cluster_scene();
+    void upload_cluster_scene(GpuVisibilityFrame& frame);
+    void select_clusters(VkCommandBuffer command, GpuVisibilityFrame& frame, unsigned pass);
+    [[nodiscard]] bool draw_clusters(VkCommandBuffer command, const GpuVisibilityFrame& frame,
+                                     std::size_t draw, unsigned pass) const;
     void destroy_gpu_visibility() noexcept;
     void build_gpu_visibility_scene(std::uint32_t plane_count, std::uint32_t plane_first,
                                     std::int32_t plane_vertex, std::uint32_t cube_count);
@@ -844,7 +874,7 @@ private:
         const GpuTexture& emissive,
         const glm::vec4& emissive_factor,
         const GrassWindUniform& grass_wind,
-        std::string& error);
+        std::string& error, std::array<glm::vec4, 2> impostor = {});
     [[nodiscard]] std::optional<std::uint32_t>
         find_or_load_editor_model(
             const std::filesystem::path& asset_root,
@@ -1044,6 +1074,7 @@ private:
 #endif
     GraphicsPipeline* aa_terrain_pipeline_{};
     GraphicsPipeline* aa_sky_pipeline_{};
+    bool wireframe_ = false;
     std::filesystem::path ocean_shader_directory_{};
     struct WaterPipelines {
         GraphicsPipeline* ocean{};
@@ -1250,6 +1281,19 @@ private:
     DeviceObject<VkPipeline> visibility_prefix_pipeline_;
     DeviceObject<VkPipeline> visibility_scatter_pipeline_;
     GpuBuffer visibility_lod_history_;
+    std::uint32_t scene_draw_capacity_ = default_scene_draw_capacity;
+    bool cluster_lod_enabled_ = false, cluster_only_scene_ = false;
+    bool scene_impostors_fit_ = true;
+    [[nodiscard]] bool build_editor_scene(const SceneRenderView& view, const std::filesystem::path& asset_root,
+                                          std::string& error, bool include_impostors);
+    DeviceObject<VkDescriptorSetLayout> cluster_layout_;
+    DeviceObject<VkDescriptorPool> cluster_pool_;
+    std::array<DeviceObject<VkPipelineLayout>, 2> cluster_pipeline_layouts_;
+    std::array<DeviceObject<VkPipeline>, 2> cluster_pipelines_;
+    std::vector<ClusterLodNode> cluster_nodes_;
+    // First node, first source, output command offset, maximum emitted commands.
+    std::vector<glm::uvec4> cluster_groups_;
+    std::uint32_t cluster_stride_words_ = 0, cluster_group_count_ = 0;
     std::vector<VisibilitySource> visibility_sources_;
     std::vector<VisibilityGroup> visibility_groups_;
     std::vector<VkDrawIndexedIndirectCommand> visibility_commands_;

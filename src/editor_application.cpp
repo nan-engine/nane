@@ -52,6 +52,7 @@ using Json = nlohmann::json;
     case SceneNodeKind::stream: return "stream";
     case SceneNodeKind::model: return "model";
     case SceneNodeKind::vegetation_layer: return "vegetation_layer";
+    case SceneNodeKind::vegetation_preset: return "vegetation_preset";
     }
     return "unknown";
 }
@@ -770,7 +771,9 @@ void EditorApplication::initialize(const CliOptions& options) {
     renderer_.initialize(window_.get(), options.validation, options.present,
                          RunMode::scene, 1U, options.gpu_workload_iterations, options.project_anti_aliasing(asset_root->temporal_anti_aliasing),
                          options.mcp_stdio, true, true, lighting, RenderFixture::none,
-                         options.model_vertex_format, asset_root->ocean_shader_directory());
+                         options.model_vertex_format, asset_root->ocean_shader_directory(),
+                         options.cluster_lod.value_or(asset_root->cluster_lod) && options.visibility_backend != "cpu",
+                         asset_root->scene_draw_capacity);
     std::string font_error;
     if (!configure_project_overlay_font(asset_root->path, project_overlay_font_, gameplay_, renderer_, font_error)) {
         fatal(font_error);
@@ -812,6 +815,9 @@ void EditorApplication::initialize(const CliOptions& options) {
 
     VisibilitySettings visibility{options.frustum_culling, options.occlusion_culling, options.lod,
                                   options.dynamic_shadows};
+    project_cluster_error_pixels_ = asset_root->cluster_error_pixels;
+    visibility.spherical_impostors = options.spherical_impostors.value_or(scene_.spherical_impostors);
+    visibility.cluster_error_pixels = options.cluster_error_pixels.value_or(scene_.lod_error_pixels.value_or(project_cluster_error_pixels_));
     visibility.coarse_front_to_back = options.coarse_front_to_back;
     visibility.cpu_hierarchy = options.cpu_hierarchy;
     visibility.backend = options.visibility_backend == "cpu" ? VisibilitySettings::Backend::cpu
@@ -823,6 +829,8 @@ void EditorApplication::initialize(const CliOptions& options) {
         fatal("GPU visibility is unavailable on this device");
     }
     renderer_.set_visibility_settings(visibility);
+    if (options.wireframe && !renderer_.set_wireframe(true))
+        fatal("Triangle wireframe requires authored geometry, fillModeNonSolid and independentBlend");
     scene_instances_.reserve(max_scene_nodes);
     scene_models_.reserve(max_scene_nodes);
 
@@ -886,7 +894,8 @@ void EditorApplication::initialize(const CliOptions& options) {
     running_ = true;
     std::cout
         << "Editor controls: LMB select, W/E/R gizmo, F focus, Ctrl+D "
-           "duplicate, Delete remove, RMB + WASD fly camera. Play controls: "
+           "duplicate, Delete remove, RMB + WASD fly camera, F11 fullscreen Scene View, "
+           "F9 viewport statistics. Play controls: "
            "WASD move/turn, Shift run, Space jump, mouse orbit, "
            "Esc release mouse, LMB viewport recapture.\n";
 }
@@ -978,6 +987,10 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
                 ? std::optional<double>(options_.camera_z) : std::nullopt);
         }
         if (ui_.consume_scene_replaced()) {
+            auto visibility = renderer_.visibility_settings();
+            visibility.spherical_impostors = options_.spherical_impostors.value_or(scene_.spherical_impostors);
+            visibility.cluster_error_pixels = options_.cluster_error_pixels.value_or(scene_.lod_error_pixels.value_or(project_cluster_error_pixels_));
+            renderer_.set_visibility_settings(visibility);
             if (!renderer_.set_lod_fade(resolve_scene_lod_fade(options_, scene_.lod_fade), options_.lod_fade_seconds))
                 fatal("Scene LOD fade pattern is invalid.");
 
@@ -1163,6 +1176,9 @@ void EditorApplication::bind_game_ui_callbacks() noexcept {
             }
             out_state.sky_enabled = any_sky;
             out_state.exposure_ev = self->renderer_.exposure_settings().compensation_ev;
+            out_state.spherical_impostors = self->renderer_.visibility_settings().spherical_impostors;
+            out_state.cluster_lod = self->renderer_.cluster_lod_enabled();
+            out_state.lod_error_pixels = self->renderer_.visibility_settings().cluster_error_pixels;
             out_state.bloom_enabled = self->renderer_.bloom_enabled();
         },
         .cycle_present_mode = [](void* const ud, const int delta) noexcept {
@@ -1248,6 +1264,20 @@ void EditorApplication::bind_game_ui_callbacks() noexcept {
         .set_bloom_enabled = [](void* const ud, const bool enabled) noexcept {
             auto* const self = static_cast<EditorApplication*>(ud);
             static_cast<void>(self->renderer_.set_bloom_enabled(enabled));
+        },
+        .set_spherical_impostors = [](void* ud, bool enabled) noexcept {
+            auto& renderer = static_cast<EditorApplication*>(ud)->renderer_;
+            auto settings = renderer.visibility_settings();
+            settings.spherical_impostors = enabled;
+            renderer.set_visibility_settings(settings);
+        },
+        .set_lod_error_pixels = [](void* ud, float pixels) noexcept {
+            auto& renderer = static_cast<EditorApplication*>(ud)->renderer_;
+            auto settings = renderer.visibility_settings();
+            if (renderer.cluster_lod_enabled() && settings.cluster_error_pixels != pixels) {
+                settings.cluster_error_pixels = pixels;
+                renderer.set_visibility_settings(settings);
+            }
         },
         .on_new_game = [](void* const ud) noexcept {
             auto* const self = static_cast<EditorApplication*>(ud);
@@ -1446,6 +1476,12 @@ void EditorApplication::process_event(
         renderer_.request_resize();
         return;
     }
+    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F4 &&
+        event.key.windowID == main_window_id_ && (event.key.mod & SDL_KMOD_ALT) == 0 &&
+        (ImGui::GetCurrentContext() == nullptr || !ImGui::GetIO().WantTextInput)) {
+        static_cast<void>(renderer_.set_wireframe(!renderer_.wireframe()));
+        return;
+    }
     if (event.type == SDL_EVENT_KEY_DOWN &&
         !event.key.repeat &&
         ui_.play_state() == EditorPlayState::playing &&
@@ -1462,7 +1498,8 @@ void EditorApplication::process_event(
                 ui_.report_save_load_feedback({}, save_error);
                 ui_.report_asset_error(std::move(save_error));
             }
-        } else if (event.key.key == SDLK_F9) {
+        } else if (event.key.key == SDLK_F9 && (event.key.mod & SDL_KMOD_SHIFT) != 0 &&
+                   (event.key.mod & (SDL_KMOD_ALT | SDL_KMOD_CTRL | SDL_KMOD_GUI)) == 0) {
             std::string loaded_path;
             std::string load_error;
             if (quick_load_gameplay(loaded_path, load_error)) {
@@ -1686,6 +1723,7 @@ void EditorApplication::execute_mcp_command(
     if (ui_.agent_host_active()) {
         switch (command.type) {
         case McpCommandType::editor_get_state:
+        case McpCommandType::editor_set_geometry_lod:
         case McpCommandType::editor_list_nodes:
         case McpCommandType::editor_find_by_uuid:
         case McpCommandType::editor_get_node:
@@ -1733,6 +1771,13 @@ void EditorApplication::execute_mcp_command(
     }
 
     switch (command.type) {
+    case McpCommandType::editor_set_geometry_lod:
+        if (!renderer_.set_cluster_lod(command.enabled)) {
+            fail("Cluster LOD is unavailable with the current GPU or visibility backend.");
+            return;
+        }
+        succeed("geometry LOD selected", Json{{"mode", command.enabled ? "cluster" : "mesh"}});
+        return;
     case McpCommandType::editor_get_state: {
         const char* play_state = "edit";
         if (ui_.play_state() == EditorPlayState::playing) {
@@ -1745,6 +1790,16 @@ void EditorApplication::execute_mcp_command(
             Json{
                 {"protocol_version", "2025-11-25"},
                 {"mode", play_state},
+                {"wireframe", renderer_.wireframe()},
+                {"geometry_lod", renderer_.cluster_lod_enabled() ? "cluster" : "mesh"},
+                {"assets_pending", renderer_.assets_pending()},
+                {"triangles", renderer_.triangle_count()},
+                {"window_title", SDL_GetWindowTitle(window_.get())},
+                {"cluster_groups", renderer_.visibility_statistics().cluster_groups},
+                {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
+                {"impostor_instances", renderer_.visibility_statistics().impostors},
+                {"lod_error_pixels", renderer_.visibility_settings().lod_pixel_error},
+                {"cluster_error_pixels", renderer_.visibility_settings().cluster_error_pixels},
                 {"node_count", scene_.size()},
                 {"collider_count", scene_.colliders().size()},
                 {"rigid_body_count", scene_.rigid_bodies().size()},
@@ -4029,6 +4084,7 @@ void EditorApplication::execute_mcp_command(
     case McpCommandType::render_set_shadow_cache:
     case McpCommandType::render_set_tone_mapper:
     case McpCommandType::render_set_depth_prepass:
+    case McpCommandType::render_set_spherical_impostors:
     case McpCommandType::render_set_lod_fade:
     case McpCommandType::test_set_roof:
     case McpCommandType::render_set_present_mode:
@@ -4134,20 +4190,21 @@ void EditorApplication::update_window_title() {
         play_state = "PAUSE";
         break;
     }
-    char title[256]{};
+    char title[512]{};
     const char* const app_prefix =
         project_name_.empty() ? "nane Editor" : project_name_.c_str();
     std::snprintf(
         title,
         sizeof(title),
         "%s | %s%s | %.0f FPS | CPU %.3f ms | "
-        "GPU %.3f ms | %u nodes | Scene %ux%u",
+        "GPU %.3f ms | %llu tris | %u nodes | Scene %ux%u",
         app_prefix,
         play_state,
         ui_.external_game_window_open() ? " / WINDOW" : "",
         stats.one_second_average_fps,
         stats.latest.cpu_frame_ms,
         stats.latest.gpu_frame_ms,
+        static_cast<unsigned long long>(renderer_.triangle_count()),
         scene_.size(),
         scene_extent.width,
         scene_extent.height);

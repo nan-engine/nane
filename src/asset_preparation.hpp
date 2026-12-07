@@ -1,5 +1,5 @@
 #pragma once
-#include "cooked_model_asset.hpp"
+#include "cluster_lod.hpp"
 #include "cooked_texture_asset.hpp"
 #include <array>
 #include <atomic>
@@ -27,11 +27,12 @@ struct PreparedModel {
     std::string path, error;
     std::optional<CookedModelAsset> model;
     std::vector<PreparedTexture> textures;
+    ClusterLodForest clusters;
     std::size_t upload_bytes = 0;
 };
 // Resident paths are an owned snapshot at the queue boundary.
 [[nodiscard]] PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
-    std::span<const std::string> resident_textures = {});
+    std::span<const std::string> resident_textures = {}, bool clustered = false);
 
 struct BatchPreparedAssets {
     std::vector<PreparedTexture> shared_textures{};
@@ -44,7 +45,7 @@ struct BatchPreparedAssets {
 [[nodiscard]] BatchPreparedAssets prepare_model_assets_batch(
     const std::filesystem::path& root,
     std::span<const std::string> model_paths,
-    std::span<const std::string> resident_textures = {});
+    std::span<const std::string> resident_textures = {}, bool clustered = false);
 
 // Precomputes CPU RGBA8 mipmap levels into `entry.mip_chain_rgba` and
 // `entry.mip_byte_offsets` when `base` has partial/cutout alpha (leaving fully
@@ -71,7 +72,7 @@ class AssetPreparation final {
     void start();
     void stop() noexcept;
     [[nodiscard]] bool request(std::filesystem::path root, std::string path,
-        std::vector<std::string> resident_textures = {});
+        std::vector<std::string> resident_textures = {}, bool clustered = false);
     [[nodiscard]] std::optional<PreparedModel> poll();
     [[nodiscard]] std::size_t high_water() const noexcept {
         return high_water_;
@@ -82,6 +83,7 @@ class AssetPreparation final {
         std::filesystem::path root;
         std::string path;
         std::vector<std::string> resident_textures;
+        bool clustered = false;
     };
     std::mutex mutex_;
     std::condition_variable wake_;

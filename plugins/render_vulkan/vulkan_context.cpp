@@ -532,6 +532,10 @@ void VulkanContext::create_device() {
     features2.features.drawIndirectFirstInstance = indirect_first_instance_ ? VK_TRUE : VK_FALSE;
     multi_draw_indirect_ = supported2.features.multiDrawIndirect == VK_TRUE &&
                            properties_.limits.maxDrawIndirectCount >= model_lod_count;
+    indirect_count_ = multi_draw_indirect_ && supported12.drawIndirectCount;
+    features12.drawIndirectCount = indirect_count_;
+    fill_mode_non_solid_ = supported2.features.fillModeNonSolid == VK_TRUE;
+    features2.features.fillModeNonSolid = fill_mode_non_solid_;
     features2.features.multiDrawIndirect = multi_draw_indirect_ ? VK_TRUE : VK_FALSE;
     tessellation_shader_enabled_ = supported2.features.tessellationShader == VK_TRUE;
     features2.features.tessellationShader =

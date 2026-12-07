@@ -23,6 +23,54 @@ void expect(bool result, const char *message) {
     }
 }
 
+void cluster_lod_tests() {
+    nane::CookedModelAsset terrain;
+    terrain.materials.emplace_back().coverage = nane::material_landscape_detail_bit;
+    constexpr unsigned width = 33;
+    for (unsigned y = 0; y < width; ++y)
+        for (unsigned x = 0; x < width; ++x)
+            terrain.vertices.push_back({.position = {float(x), .1F * std::sin(float(x)), float(y)},
+                                        .normal = {0, 1, 0}, .texcoord = {float(x), float(y)}});
+    for (unsigned y = 0; y < width - 1; ++y) {
+        for (unsigned x = 0; x < width - 1; ++x) {
+            const auto i = y * width + x;
+            terrain.indices.insert(terrain.indices.end(), {i, i + width, i + 1, i + 1, i + width, i + width + 1});
+        }
+    }
+    const auto base = terrain.indices.size();
+    terrain.submeshes.push_back({.index_count = base});
+    // A prebaked asset may contain unreferenced coarse geometry after its base.
+    terrain.indices.push_back(0); terrain.indices.push_back(1); terrain.indices.push_back(2);
+    const auto forest = nane::prepare_cluster_lod(terrain);
+    const auto& tree = forest.at(0);
+    expect(tree.size() > 3 && tree[0].end == tree.size() && tree[0].index_count < base && tree[0].index_count,
+           "CLOD builds a simplified root from base geometry");
+    std::vector<unsigned> coverage(base / 3);
+    for (std::size_t i = 0; i < tree.size(); ++i) {
+        const auto& node = tree[i];
+        expect(node.end > i && node.end <= tree.size() && node.first_index + node.index_count <= terrain.indices.size(),
+               "CLOD escape and index bounds");
+        if (node.leaves == 1) {
+            expect(node.end == i + 1 && node.first_index + node.index_count <= base, "CLOD exact leaf geometry");
+            for (unsigned t = node.first_index / 3; t < (node.first_index + node.index_count) / 3; ++t) ++coverage[t];
+            continue;
+        }
+        const auto& left = tree[i + 1];
+        const auto& right = tree[left.end];
+        expect(right.end == node.end && node.leaves == left.leaves + right.leaves &&
+               node.center_error.w >= std::max(left.center_error.w, right.center_error.w),
+               "CLOD mixed cuts cover disjoint children with monotone error");
+    }
+    expect(std::ranges::all_of(coverage, [](unsigned count) { return count == 1; }), "CLOD leaves cover LOD0 exactly once");
+    std::vector<bool> in_root(terrain.vertices.size());
+    for (auto i : std::span{terrain.indices}.subspan(tree[0].first_index, tree[0].index_count)) in_root[i] = true;
+    for (std::size_t i = 0; i < terrain.vertices.size(); ++i) {
+        const auto& p = terrain.vertices[i].position;
+        if (p[0] == 0 || p[2] == 0 || p[0] == width-1 || p[2] == width-1)
+            expect(in_root[i], "CLOD preserves every landscape tile seam vertex");
+    }
+}
+
 void lod_transform_scale_tests() {
     const auto bound = [](const glm::mat4 &matrix) {
         return nane::lod_transform_scale(
@@ -407,6 +455,7 @@ void geometry_optimization_tests() {
 }
 
 int main() {
+    cluster_lod_tests();
     lod_transform_scale_tests();
     {
         nane::CookedModelAsset grass;
@@ -869,8 +918,48 @@ int main() {
             p[1] = p[1] * 0.22F + ((i % 4) < 2 ? -0.20F : 0.20F);
             p[2] *= 0.2F;
         }
+        {
+            auto masked = dense_crown;
+            nane::CookedTextureAsset opacity;
+            opacity.width = opacity.height = 8; opacity.row_stride_bytes = 32;
+            opacity.pixels.assign(8*8*4,255);
+            for (unsigned y = 0; y < 8; ++y) for (unsigned x = 0; x < 4; ++x)
+                opacity.pixels[(8*y+x)*4+3] = 0;
+            const auto original = masked.indices;
+            const auto start = masked.vertices.size();
+            const float error = nane::append_cluster_crown(masked,masked.materials[0],opacity,original,
+                {-3.F,0.F,-.5F},{3.F,6.F,.5F},480,0);
+            expect(error > 0 && masked.vertices.size() > start, "masked crown retains coverage clumps");
+            for (std::size_t i = start; i+2 < masked.vertices.size(); i+=3) {
+                const auto a = masked.vertices[i].texcoord, b = masked.vertices[i+1].texcoord, c = masked.vertices[i+2].texcoord;
+                const float area = std::abs((b[0]-a[0])*(c[1]-a[1])-(c[0]-a[0])*(b[1]-a[1]));
+                expect(area == 1.F,"each crown face retains a complete cutout chart including transparent texels");
+            }
+        }
         auto transparent_crown = dense_crown;
         transparent_crown.materials[0].factors.base_color.a = 0;
+        {
+            auto cluster_model = dense_crown;
+            auto holes = transparent_crown;
+            const auto full_tree = nane::prepare_cluster_lod(cluster_model).front();
+            const auto empty_tree = nane::prepare_cluster_lod(holes).front();
+            expect(full_tree.size() == empty_tree.size(), "CLOD opacity leaves the spatial partition intact");
+            unsigned filled_nodes = 0;
+            for (std::size_t i = 0; i < full_tree.size(); ++i) {
+                const auto& node = full_tree[i];
+                const auto added = node.index_count - empty_tree[i].index_count;
+                if (node.leaves == 1) expect(!added, "Full-detail CLOD leaves keep their source triangles");
+                if (added) ++filled_nodes;
+                for (unsigned j = 0; j < added; j += 3) {
+                    const auto first = node.first_index + j;
+                    const auto side = [&](unsigned offset) {
+                        return cluster_model.vertices[cluster_model.indices[first + offset]].position[0] < 0;
+                    };
+                    expect(side(0) == side(1) && side(0) == side(2), "Cluster crowns preserve the open gap between lobes");
+                }
+            }
+            expect(filled_nodes > 0, "Only alpha-covered source foliage builds cluster crown interiors");
+        }
         nane::prepare_model_lods(transparent_crown);
         nane::prepare_model_lods(dense_crown);
         const auto& dense = dense_crown.submeshes.front();
