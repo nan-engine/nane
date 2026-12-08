@@ -86,6 +86,7 @@ constexpr std::array<std::string_view, 37> runtime_tool_names{
 
 constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "editor.weather.preview",
+    "debug.get_metrics", "debug.reset_metrics",
     "weather.get", "weather.set", "weather.simulate",
     "render.set_exposure",
     "render.set_color_grading",
@@ -469,6 +470,25 @@ void append_weather_tools(Json& tools) {
         object_schema(Json{{"enabled", {{"type", "boolean"}}}}, Json::array({"enabled"})), false, false, true);
 }
 
+void append_performance_tools(Json& tools) {
+    tools.push_back(tool_definition(
+        "debug.get_metrics",
+        "Get performance metrics",
+        "Return the current FPS, 1% low, CPU-stage, and GPU timestamp metrics.",
+        object_schema(),
+        true,
+        false,
+        true));
+    tools.push_back(tool_definition(
+        "debug.reset_metrics",
+        "Reset performance metrics",
+        "Reset the bounded live performance accumulator.",
+        object_schema(),
+        false,
+        false,
+        true));
+}
+
 [[nodiscard]] Json make_runtime_tools() {
     const Json action_schema{
         {"type", "string"},
@@ -477,6 +497,7 @@ void append_weather_tools(Json& tools) {
     const Json enabled_schema{{"type", "boolean"}};
     Json tools = Json::array();
     append_weather_tools(tools);
+    append_performance_tools(tools);
     tools.push_back(vegetation_aa_tool());
     tools.push_back(spherical_impostors_tool());
     tools.push_back(foliage_alpha_tool());
@@ -498,22 +519,6 @@ void append_weather_tools(Json& tools) {
         "Return renderer, window, camera, and control-plane state. Optionally include CPU model draw triangles and LODs per instance, for all models or just skinned actors.",
         object_schema({{"skinned_lods", {{"type", "boolean"}}}, {"model_draws", {{"type", "boolean"}}}}),
         true,
-        false,
-        true));
-    tools.push_back(tool_definition(
-        "debug.get_metrics",
-        "Get performance metrics",
-        "Return the current FPS, 1% low, CPU-stage, and GPU timestamp metrics.",
-        object_schema(),
-        true,
-        false,
-        true));
-    tools.push_back(tool_definition(
-        "debug.reset_metrics",
-        "Reset performance metrics",
-        "Reset the bounded live performance accumulator.",
-        object_schema(),
-        false,
         false,
         true));
     tools.push_back(tool_definition(
@@ -843,6 +848,7 @@ void append_weather_tools(Json& tools) {
     };
     Json tools = Json::array();
     append_weather_tools(tools);
+    append_performance_tools(tools);
     tools.push_back(vegetation_aa_tool());
     tools.push_back(spherical_impostors_tool());
     tools.push_back(foliage_alpha_tool());
@@ -5113,10 +5119,6 @@ void append_weather_tools(Json& tools) {
         command.type = McpCommandType::weather_set;
         return copy_command_text(arguments.dump(), command.text, error, "weather");
     }
-    if (profile == McpServerProfile::editor) {
-        return command_from_editor_tool(name, arguments, command, error);
-    }
-
     const auto require_empty = [&]() {
         if (!arguments.empty()) {
             error = "this tool accepts no arguments";
@@ -5124,6 +5126,18 @@ void append_weather_tools(Json& tools) {
         }
         return true;
     };
+
+    if (name == "debug.get_metrics") {
+        command.type = McpCommandType::debug_get_metrics;
+        return require_empty();
+    }
+    if (name == "debug.reset_metrics") {
+        command.type = McpCommandType::debug_reset_metrics;
+        return require_empty();
+    }
+    if (profile == McpServerProfile::editor) {
+        return command_from_editor_tool(name, arguments, command, error);
+    }
 
     if (name == "debug.get_capabilities") {
         command.type = McpCommandType::debug_get_capabilities;
@@ -5141,14 +5155,7 @@ void append_weather_tools(Json& tools) {
         command.include_model_draws = arguments.value("model_draws", false);
         return true;
     }
-    if (name == "debug.get_metrics") {
-        command.type = McpCommandType::debug_get_metrics;
-        return require_empty();
-    }
-    if (name == "debug.reset_metrics") {
-        command.type = McpCommandType::debug_reset_metrics;
-        return require_empty();
-    }
+
     if (name == "test.run_self_check") {
         command.type = McpCommandType::test_run_self_check;
         return require_empty();

@@ -5938,7 +5938,7 @@ void VulkanRenderer::create_anti_aliasing_descriptors() {
             resources.fog_set = sets[max_frames_in_flight + index];
             const VkDescriptorImageInfo atlas{shadow_map_.sampler(), shadow_map_.view(),
                 VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL};
-            std::array fog_writes{writes[13], writes[18], writes[19], writes[18]};
+            std::array fog_writes{writes[5], writes[13], writes[18], writes[19], writes[18]};
             fog_writes.back().dstBinding = 4;
             fog_writes.back().pImageInfo = &atlas;
             for (auto& write : fog_writes) write.dstSet = resources.fog_set;
@@ -6963,19 +6963,24 @@ void VulkanRenderer::record_depth_effect(
             VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    const bool trace = pipeline != nullptr && (pipeline == cloud_trace_pipeline_ || pipeline == fog_trace_pipeline_);
+    // This frame's reconstruction target is scratch until the later AA pass.
+    auto& target = trace ? resources.fsr_output : resources.color;
+    auto& layout = trace ? resources.fsr_output_layout : resources.color_layout;
     transition_tracked_image(
-        command_buffer, resources.color, resources.color_layout,
+        command_buffer, target, layout,
         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
-        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT,
+        VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+            (trace ? VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT : 0U),
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
         VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
     const VkRenderingAttachmentInfo attachment{
         .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-        .imageView = resources.color.view(),
+        .imageView = target.view(),
         .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-        .loadOp = sample_color ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
+        .loadOp = (sample_color || trace) ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD,
         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
     };
     const VkRenderingInfo rendering{
@@ -7002,14 +7007,15 @@ void VulkanRenderer::record_depth_effect(
         pipeline->bind(command_buffer);
         vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
             post_process_pipeline_layout_, 0U, 1U,
-            pipeline == fog_pipeline_ ? &resources.fog_set : &resources.descriptor_set, 0U, nullptr);
+            (pipeline == fog_pipeline_ || pipeline == fog_trace_pipeline_ || pipeline == fog_resolve_pipeline_)
+                ? &resources.fog_set : &resources.descriptor_set, 0U, nullptr);
         if (!constants.empty()) vkCmdPushConstants(command_buffer, post_process_pipeline_layout_,
             VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0U, static_cast<std::uint32_t>(constants.size()), constants.data());
         vkCmdDraw(command_buffer, vertices, instances, 0U, 0U);
     }
     vkCmdEndRendering(command_buffer);
     transition_tracked_image(
-        command_buffer, resources.color, resources.color_layout,
+        command_buffer, target, layout,
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -9279,12 +9285,22 @@ void VulkanRenderer::create_pipeline() {
         decal_pipeline_ = create_fullscreen_pipeline("projected_decal.frag.spv", aa_color_format, effect_layout_.get(), fog_blend_attachment,
                 VK_FORMAT_UNDEFINED, "Projected decals");
 #endif
+        auto cloud_blend = fog_blend_attachment;
+        cloud_blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        cloud_trace_pipeline_ = create_fullscreen_pipeline("cloud_trace.frag.spv", aa_color_format, post_process_pipeline_layout_,
+                post_blend_attachment, VK_FORMAT_UNDEFINED, "Distant cloud integration");
+        cloud_resolve_pipeline_ = create_fullscreen_pipeline("cloud_resolve.frag.spv", aa_color_format, post_process_pipeline_layout_,
+                cloud_blend, VK_FORMAT_UNDEFINED, "Depth-aware cloud resolve");
         cloud_pipeline_ = create_fullscreen_pipeline("clouds.frag.spv", aa_color_format, post_process_pipeline_layout_,
-                fog_blend_attachment, VK_FORMAT_UNDEFINED, "Volumetric clouds");
+                cloud_blend, VK_FORMAT_UNDEFINED, "Volumetric clouds");
         snow_pipeline_ = create_fullscreen_pipeline("snowfall.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 fog_blend_attachment, VK_FORMAT_UNDEFINED, "Wind-driven snow", cached_shader("snowfall.vert.spv"));
         rain_pipeline_ = create_fullscreen_pipeline("rain.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 fog_blend_attachment, VK_FORMAT_UNDEFINED, "Wind-driven rain", cached_shader("rain.vert.spv"));
+        fog_trace_pipeline_ = create_fullscreen_pipeline("fog_trace.frag.spv", aa_color_format, post_process_pipeline_layout_,
+                post_blend_attachment, VK_FORMAT_UNDEFINED, "Fog sun visibility");
+        fog_resolve_pipeline_ = create_fullscreen_pipeline("fog_resolve.frag.spv", aa_color_format, post_process_pipeline_layout_,
+                fog_blend_attachment, VK_FORMAT_UNDEFINED, "Depth-aware fog resolve");
         fog_pipeline_ = create_fullscreen_pipeline(
                 "fog.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 fog_blend_attachment, VK_FORMAT_UNDEFINED, "Atmospheric height fog");
@@ -9607,9 +9623,13 @@ void VulkanRenderer::destroy_pipeline() noexcept {
 #endif
     lens_pipeline_ = nullptr;
     cloud_pipeline_ = nullptr;
+    cloud_trace_pipeline_ = nullptr;
+    cloud_resolve_pipeline_ = nullptr;
     rain_pipeline_ = nullptr;
     snow_pipeline_ = nullptr;
     fog_pipeline_ = nullptr;
+    fog_trace_pipeline_ = nullptr;
+    fog_resolve_pipeline_ = nullptr;
     for (std::size_t index = 0U; index < msaa_geometry_.size(); ++index) {
         msaa_geometry_[index] = {};
         depth_msaa_geometry_[index] = {};
@@ -12026,8 +12046,18 @@ void VulkanRenderer::record_commands(
         if (scene_effects_active) {
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, VK_NULL_HANDLE, {}, false);
         }
+        const VkExtent2D weather_extent{(current_render_extent_.width + 1U) / 2U,
+                                        (current_render_extent_.height + 1U) / 2U};
+        const bool can_filter_weather = weather_extent.width >= 2U && weather_extent.height >= 2U;
         if (clouds_active()) {
-            record_depth_effect(command_buffer, aa_resources, current_render_extent_, cloud_pipeline_, {}, false);
+            const auto& layer = lighting_uniforms_.cloud_variation;
+            const float eye_y = frame.rendered_camera_position.y;
+            const bool distant = can_filter_weather && (eye_y < layer.z || eye_y > layer.w);
+            if (distant) {
+                record_depth_effect(command_buffer, aa_resources, weather_extent, cloud_trace_pipeline_, {}, false);
+            }
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_,
+                distant ? cloud_resolve_pipeline_ : cloud_pipeline_, {}, false);
         }
         if (fog_active()) {
             const FogPushConstants push{
@@ -12042,8 +12072,16 @@ void VulkanRenderer::record_commands(
                     1.0F / static_cast<float>(current_render_extent_.height), fog_settings_.maximum_opacity,
                     lighting_settings_.dynamic ? fog_settings_.sun_scattering : 0.0F),
             };
-            record_depth_effect(command_buffer, aa_resources, current_render_extent_, fog_pipeline_,
-                std::as_bytes(std::span{&push, 1U}), false);
+            const auto constants = std::as_bytes(std::span{&push, 1U});
+            const VkExtent2D shadow_extent{(current_render_extent_.width + 3U) / 4U,
+                                           (current_render_extent_.height + 3U) / 4U};
+            const bool trace_sun = shadow_extent.width >= 2U && shadow_extent.height >= 2U && push.viewport_opacity.w > 0.0F &&
+                lighting_uniforms_.sun_direction_intensity.w > 0.0F;
+            if (trace_sun) {
+                record_depth_effect(command_buffer, aa_resources, shadow_extent, fog_trace_pipeline_, constants, false);
+            }
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_,
+                trace_sun ? fog_resolve_pipeline_ : fog_pipeline_, constants, false);
         }
         if (snow_active()) {
             const auto flakes = static_cast<std::uint32_t>(12'000.0F * weather_.snowfall());

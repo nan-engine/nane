@@ -8,6 +8,13 @@
 layout(set = 0, binding = 4) uniform sampler2DShadow sunAtlas;
 
 layout(location = 0) out vec4 outColor;
+#ifdef NANE_FOG_TRACE
+layout(location = 0) in vec2 screenUv;
+#endif
+#ifdef NANE_FOG_RESOLVE
+#include "weather_reconstruction.glsl"
+layout(set = 0, binding = 5) uniform sampler2D fogVisibility;
+#endif
 layout(set = 0, binding = 18) uniform sampler2D sceneDepth;
 layout(set = 0, binding = 13, std140) uniform FogFrameUniforms
 {
@@ -28,11 +35,9 @@ layout(push_constant) uniform FogPushConstants
 
 // Integrate the directional source over the same bounded column as the analytic extinction.
 // Smaller intervals near the eye resolve individual gaps in a nearby canopy.
-float litFraction(vec3 direction, float start, float end, float opacity)
+float fogShadowLoss(vec3 direction, float viewCos, float start, float marchEnd, ivec2 pixel)
 {
-    float viewCos = -(lighting.cameraView * vec4(direction, 0.0)).z;
-    float marchEnd = min(end, lighting.shadowSplits.w / max(0.001, viewCos));
-    float jitter = fract(52.982919 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+    float jitter = fract(52.982919 * fract(dot(vec2(pixel), vec2(0.06711056, 0.00583715))));
     float transmittance = 1.0;
     float shadowed = 0.0;
     float previous = start;
@@ -47,18 +52,49 @@ float litFraction(vec3 direction, float start, float end, float opacity)
         transmittance *= transmission;
         previous = next;
     }
-    return clamp(1.0 - shadowed / max(opacity, 1e-5), 0.0, 1.0);
+    return shadowed;
 }
+
+#ifndef NANE_FOG_TRACE
+float fogSunVisibility(vec2 uv, vec3 direction, float viewCos, float start, float marchEnd,
+                       float opacity, ivec2 pixel)
+{
+    if (marchEnd <= start) return 1.0;
+#ifdef NANE_FOG_RESOLVE
+    vec2 weight;
+    vec2 lookup = weatherGatherUv(uv, textureSize(fogVisibility, 0), 0.25, weight);
+    vec4 ranges = textureGather(fogVisibility, lookup, 1);
+    float endRange = marchEnd / fog.heightDistance.w;
+    float tolerance = 0.015 * endRange + 0.0001;
+    // A positive range is a wholly sunlit column. A nearer surface along
+    // four such columns needs neither the loss gather nor another shadow march.
+    if (all(greaterThanEqual(ranges, vec4(max(0.5 * endRange, endRange - tolerance))))) return 1.0;
+    vec4 losses = textureGather(fogVisibility, lookup, 0);
+    float variation = max(max(losses.x, losses.y), max(losses.z, losses.w))
+                    - min(min(losses.x, losses.y), min(losses.z, losses.w));
+    // Geometry beyond the last cascade can change extinction but casts no further
+    // shadows on this ray. Normalize the reconstructed shadow loss with this pixel's opacity.
+    if (variation < 0.025 * opacity && all(lessThan(abs(abs(ranges) - endRange), vec4(tolerance))))
+        return clamp(1.0 - weatherBilinear(losses, weight) / opacity, 0.0, 1.0);
+#endif
+    return clamp(1.0 - fogShadowLoss(direction, viewCos, start, marchEnd, pixel) / opacity, 0.0, 1.0);
+}
+#endif
 
 void main()
 {
+#ifdef NANE_FOG_TRACE
+    const ivec2 pixel = ivec2(screenUv * lighting.clusterViewport.xy);
+    outColor = vec4(0.0);
+#else
     const ivec2 pixel = ivec2(gl_FragCoord.xy);
-    const vec2 uv = gl_FragCoord.xy * fog.viewportOpacity.xy;
+    outColor = vec4(fog.colorDensity.rgb, 0.0);
+#endif
+    const vec2 uv = (vec2(pixel) + 0.5) * fog.viewportOpacity.xy;
     const float depth = texelFetch(sceneDepth, pixel, 0).r;
     // Reverse-Z sky depth is zero. Its far-plane position supplies a direction;
     // use the same bounded distance as distant geometry for a continuous horizon.
     const vec4 worldH = frame.inverseViewProjection * vec4(uv * 2.0 - 1.0, depth, 1.0);
-    outColor = vec4(fog.colorDensity.rgb, 0.0);
     if (abs(worldH.w) < 1.0e-8) return;
     const vec3 ray = worldH.xyz / worldH.w - frame.cameraPosition.xyz;
     const float rayLength = length(ray);
@@ -66,7 +102,14 @@ void main()
     const float distance = min(rayLength, fog.heightDistance.w);
     const float start = fog.heightDistance.z;
     if (distance <= start) return;
-    const float verticalDirection = ray.y / rayLength;
+    const vec3 direction = ray / rayLength;
+#ifdef NANE_FOG_TRACE
+    const float viewCos = -(lighting.cameraView * vec4(direction, 0.0)).z;
+    const float marchEnd = min(distance, lighting.shadowSplits.w / max(0.001, viewCos));
+    outColor.r = fogShadowLoss(direction, viewCos, start, marchEnd, pixel);
+    outColor.g = (outColor.r > 0.0 ? -marchEnd : marchEnd) / fog.heightDistance.w;
+#else
+    const float verticalDirection = direction.y;
     const float startHeight = frame.cameraPosition.y + verticalDirection * start;
     const float endHeight = frame.cameraPosition.y + verticalDirection * distance;
     const float opticalDepth = fog.colorDensity.a * (distance - start) *
@@ -74,12 +117,14 @@ void main()
     float opacity = 1.0 - exp(-opticalDepth);
     outColor.a = min(opacity, fog.viewportOpacity.z);
     if (fog.viewportOpacity.w > 0.0 && lighting.sunDirectionIntensity.w > 0.0 && opacity > 0.0001) {
-        vec3 direction = ray / rayLength;
         const float g = 0.62;
         float cosTheta = dot(direction, lighting.sunDirectionIntensity.xyz);
         float phase = (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * cosTheta, 1.5);
-        float lit = litFraction(direction, start, distance, opacity);
+        const float viewCos = -(lighting.cameraView * vec4(direction, 0.0)).z;
+        const float marchEnd = min(distance, lighting.shadowSplits.w / max(0.001, viewCos));
+        float lit = fogSunVisibility(uv, direction, viewCos, start, marchEnd, opacity, pixel);
         outColor.rgb += lighting.sunColor.rgb * lighting.sunDirectionIntensity.w *
             (fog.viewportOpacity.w * 0.15 * phase * lit);
     }
+#endif
 }

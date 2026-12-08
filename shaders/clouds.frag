@@ -38,20 +38,12 @@ float viewCloudDensity(vec3 p, vec2 weights, out float h) {
     return mix(density, cached.x, blend);
 }
 
-void main() {
-    vec2 uv = gl_FragCoord.xy * lighting.clusterViewport.zw;
-    float depth = texelFetch(sceneDepth, ivec2(gl_FragCoord.xy), 0).r;
-    vec4 world = frame.inverseViewProjection * vec4(uv * 2.0 - 1.0, depth, 1.0);
-    vec3 toSurface = world.xyz - frame.cameraPosition.xyz * world.w;
-    vec3 ray = normalize(toSurface);
-    float limit = depth <= 0.0 ? 150000.0 : length(toSurface) / max(world.w, 1e-8);
-    vec2 interval = cloudInterval(frame.cameraPosition.xyz, ray, limit);
-    if (interval.y <= interval.x) discard;
-
+// Store in-scattered light premultiplied by opacity so filtering preserves extinction.
+vec4 integrateCloud(vec3 ray, vec2 interval, vec2 pixel) {
     float distance = interval.y - interval.x;
     // March in metres from the entry point. Uniform subdivisions of the slab
     // sample identical horizontal planes in every pixel below the clouds.
-    float phase = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+    float phase = fract(52.9829189 * fract(dot(pixel, vec2(0.06711056, 0.00583715))));
     float lateral = length(ray.xz);
     // The geometric series covers even a horizontal ray inside a ten-metre
     // layer in at most 64 segments. Clip the last segment to opaque geometry.
@@ -109,7 +101,56 @@ void main() {
         }
     }
     float opacity = 1.0 - transmission;
-    if (opacity <= 0.0001) discard;
-    vec3 color = scattered / opacity;
-    outColor = vec4(color, opacity);
+    return opacity > 0.0001 ? vec4(scattered, opacity) : vec4(0.0);
+}
+
+#if defined(NANE_CLOUD_TRACE) || defined(NANE_CLOUD_RESOLVE)
+layout(location=0) in vec2 screenUv;
+#endif
+#ifdef NANE_CLOUD_RESOLVE
+#include "weather_reconstruction.glsl"
+layout(set=0, binding=5) uniform sampler2D cloudBuffer;
+#endif
+
+void main() {
+#ifdef NANE_CLOUD_TRACE
+    // Depth in the full-size target decides whether this low-resolution ray
+    // can represent the entire cloud column. Mark occluded columns explicitly.
+    vec2 pixel = screenUv * lighting.clusterViewport.xy;
+#else
+    vec2 pixel = gl_FragCoord.xy;
+#endif
+    vec2 uv = pixel * lighting.clusterViewport.zw;
+    float depth = texelFetch(sceneDepth, ivec2(pixel), 0).r;
+    vec4 world = frame.inverseViewProjection * vec4(uv * 2.0 - 1.0, depth, 1.0);
+    vec3 toSurface = world.xyz - frame.cameraPosition.xyz * world.w;
+    vec3 ray = normalize(toSurface);
+    const float skyLimit = 150000.0;
+    float limit = depth <= 0.0 ? skyLimit : length(toSurface) / max(world.w, 1e-8);
+#ifdef NANE_CLOUD_TRACE
+    vec2 interval = cloudInterval(frame.cameraPosition.xyz, ray, skyLimit);
+    if (interval.y <= interval.x) outColor = vec4(0.0);
+    else if (limit < interval.y) outColor = vec4(0.0, 0.0, 0.0, -1.0);
+    else outColor = integrateCloud(ray, interval, pixel);
+#else
+    vec2 interval = cloudInterval(frame.cameraPosition.xyz, ray, limit);
+    if (interval.y <= interval.x) discard;
+#ifdef NANE_CLOUD_RESOLVE
+    // Only interpolate complete columns. Trace clipped rays and silhouette
+    // neighbors at native resolution to keep foreground geometry out of the filter.
+    if (depth <= 0.0 || (limit <= skyLimit && limit >= cloudInterval(frame.cameraPosition.xyz, ray, skyLimit).y)) {
+        vec2 weight;
+        vec2 lookup = weatherGatherUv(screenUv, textureSize(cloudBuffer, 0), 0.5, weight);
+        vec4 opacity = textureGather(cloudBuffer, lookup, 3);
+        if (all(greaterThanEqual(opacity, vec4(0.0)))) {
+            outColor = vec4(weatherBilinear(textureGather(cloudBuffer, lookup, 0), weight),
+                            weatherBilinear(textureGather(cloudBuffer, lookup, 1), weight),
+                            weatherBilinear(textureGather(cloudBuffer, lookup, 2), weight),
+                            weatherBilinear(opacity, weight));
+            return;
+        }
+    }
+#endif
+    outColor = integrateCloud(ray, interval, pixel);
+#endif
 }

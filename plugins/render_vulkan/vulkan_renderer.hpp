@@ -961,6 +961,8 @@ private:
     bool cloud_shadow_valid_ = false;
     void record_cloud_cache(VkCommandBuffer command, FrameContext& frame);
     GraphicsPipeline* cloud_pipeline_{};
+    GraphicsPipeline* cloud_trace_pipeline_{};
+    GraphicsPipeline* cloud_resolve_pipeline_{};
     GraphicsPipeline* rain_pipeline_{};
     GraphicsPipeline* snow_pipeline_{};
     bool rain_sheltered_ = false;
@@ -1024,6 +1026,8 @@ private:
     DeviceObject<VkImageView> voxel_storage_view_{};
     GraphicsPipeline* tonemap_pipeline_{};
     GraphicsPipeline* fog_pipeline_{};
+    GraphicsPipeline* fog_trace_pipeline_{};
+    GraphicsPipeline* fog_resolve_pipeline_{};
     GraphicsPipeline* lens_pipeline_{};
     DeviceObject<VkPipeline> exposure_histogram_pipeline_{};
     DeviceObject<VkPipeline> exposure_adapt_pipeline_{};

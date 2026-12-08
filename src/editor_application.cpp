@@ -1,6 +1,7 @@
 #include "editor_application.hpp"
 #include "weather_control.hpp"
 #include "frame_plugins.hpp"
+#include "mcp_performance_json.hpp"
 
 #include "asset_browser.hpp"
 #include "editor_scene_tools.hpp"
@@ -1760,6 +1761,7 @@ void EditorApplication::execute_mcp_command(
     };
     if (ui_.agent_host_active()) {
         switch (command.type) {
+        case McpCommandType::debug_get_metrics:
         case McpCommandType::editor_get_state:
         case McpCommandType::editor_set_geometry_lod:
         case McpCommandType::editor_list_nodes:
@@ -1815,6 +1817,13 @@ void EditorApplication::execute_mcp_command(
             return;
         }
         succeed("geometry LOD selected", Json{{"mode", command.enabled ? "cluster" : "mesh"}});
+        return;
+    case McpCommandType::debug_get_metrics:
+        succeed("performance metrics", performance_metrics_json(renderer_.metrics_snapshot()));
+        return;
+    case McpCommandType::debug_reset_metrics:
+        renderer_.reset_metrics();
+        succeed("performance metrics reset", Json{{"reset", true}});
         return;
     case McpCommandType::editor_get_state: {
         const char* play_state = "edit";
@@ -4149,8 +4158,6 @@ void EditorApplication::execute_mcp_command(
         return;
     case McpCommandType::debug_get_capabilities:
     case McpCommandType::debug_get_state:
-    case McpCommandType::debug_get_metrics:
-    case McpCommandType::debug_reset_metrics:
     case McpCommandType::test_run_self_check:
     case McpCommandType::render_set_mode:
     case McpCommandType::render_set_instances:

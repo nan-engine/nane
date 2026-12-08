@@ -30,6 +30,8 @@ On Linux, use `build/linux-release/bin/nane` and `nane_editor` without the `.exe
 
 ## Editor
 
+To profile the live viewport, warm up the scene, call `debug.reset_metrics`, then sample `debug.get_metrics` after the interval you want to measure. The result includes average FPS, 1% low, CPU waits and GPU pass timings for the editor frame.
+
 Start `nane_editor.exe --project <game-directory> --mcp-stdio`. Read the document with `editor.scene.list_nodes`, `get_node` or `find_by_uuid` under the same prefix. Lists support offset/limit pagination (maximum 1,000). Node handles carry an index and generation. Reacquire them after deletion, undo and redo. Use persistent UUIDs when names are ambiguous.
 
 Use `editor.selection.set` and `editor.camera.focus_selection` to frame a node. Transform a node with `editor.scene.update_node` and its `translation`, `rotation_degrees` and `scale` fields. `duplicate_node` duplicates the selected subtree in a single undoable operation. `editor.history.undo` and `editor.history.redo` act on document transactions. Call `editor.scene.save` to write changes to the canonical scene.

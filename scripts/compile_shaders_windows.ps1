@@ -92,6 +92,10 @@ foreach ($shader in $regularShaders) {
     }
     Compile-Shader -Source $shader.Name -Output ($shader.Name + '.spv') -ExtraArguments $extraArguments
 }
+Compile-Shader -Source 'fog.frag' -Output 'fog_trace.frag.spv' -ExtraArguments @('-DNANE_FOG_TRACE=1')
+Compile-Shader -Source 'fog.frag' -Output 'fog_resolve.frag.spv' -ExtraArguments @('-DNANE_FOG_RESOLVE=1')
+Compile-Shader -Source 'clouds.frag' -Output 'cloud_trace.frag.spv' -ExtraArguments @('-DNANE_CLOUD_TRACE=1')
+Compile-Shader -Source 'clouds.frag' -Output 'cloud_resolve.frag.spv' -ExtraArguments @('-DNANE_CLOUD_RESOLVE=1')
 foreach ($source in @('terrain.vert', 'terrain_aa.vert', 'scene.frag', 'scene_aa.frag')) {
     Compile-Shader -Source $source -Output ("snow_" + $source + ".spv") -ExtraArguments @('-DNANE_SNOW_SURFACE=1')
     if ($source.EndsWith('.frag')) {

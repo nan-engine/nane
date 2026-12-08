@@ -1,6 +1,7 @@
 #include "application.hpp"
 #include "weather_control.hpp"
 #include "frame_plugins.hpp"
+#include "mcp_performance_json.hpp"
 
 #include "crash_log.hpp"
 #include "icon_system.hpp"
@@ -64,32 +65,6 @@ using Json = nlohmann::json;
 
 [[nodiscard]] std::size_t key_index(const McpInputKey key) noexcept {
     return static_cast<std::size_t>(key);
-}
-
-[[nodiscard]] Json timings_to_json(const FrameTimings& timings) {
-    return Json{
-        {"cpu_frame_ms", timings.cpu_frame_ms},
-        {"command_record_ms", timings.command_record_ms},
-        {"fence_wait_ms", timings.fence_wait_ms},
-        {"acquire_ms", timings.acquire_ms},
-        {"queue_submit_ms", timings.queue_submit_ms},
-        {"present_ms", timings.present_ms},
-        {"gpu_frame_ms", timings.gpu_frame_ms},
-        {"gpu_geometry_ms", timings.gpu_geometry_ms},
-        {"gpu_hair_color_ms", timings.gpu_hair_color_ms},
-        {"gpu_light_culling_ms", timings.gpu_light_culling_ms},
-        {"gpu_workload_ms", timings.gpu_workload_ms},
-        {"gpu_shadow_ms", timings.gpu_shadow_ms},
-        {"gpu_postprocess_ms", timings.gpu_postprocess_ms},
-        {"gpu_display_ms", timings.gpu_display_ms},
-        {"gpu_exposure_ms", timings.gpu_exposure_ms},
-        {"gpu_subsurface_ms", timings.gpu_subsurface_ms},
-        {"gpu_depth_prepass_ms", timings.gpu_depth_prepass_ms},
-        {"gpu_voxel_geometry_ms", timings.gpu_voxel_geometry_ms},
-        {"gpu_voxel_light_ms", timings.gpu_voxel_light_ms},
-        {"gpu_visibility_ms", timings.gpu_visibility_ms},
-        {"scene_prepare_ms", timings.scene_prepare_ms},
-    };
 }
 
 } // namespace
@@ -1879,26 +1854,9 @@ void Application::execute_mcp_command(const McpCommand& command) {
         succeed("live engine state", std::move(state));
         return;
     }
-    case McpCommandType::debug_get_metrics: {
-        const PerformanceSnapshot metrics =
-            renderer_.metrics_snapshot();
-        succeed(
-            "performance metrics",
-            Json{
-                {"frames_rendered", metrics.frames_rendered},
-                {"timed_frames", metrics.timed_frames},
-                {"samples_in_window", metrics.samples_in_window},
-                {"instantaneous_fps", metrics.instantaneous_fps},
-                {"one_second_average_fps",
-                 metrics.one_second_average_fps},
-                {"average_fps", metrics.average_fps},
-                {"one_percent_low_fps",
-                 metrics.one_percent_low_fps},
-                {"latest", timings_to_json(metrics.latest)},
-                {"average", timings_to_json(metrics.average)},
-            });
+    case McpCommandType::debug_get_metrics:
+        succeed("performance metrics", performance_metrics_json(renderer_.metrics_snapshot()));
         return;
-    }
     case McpCommandType::debug_reset_metrics:
         renderer_.reset_metrics();
         succeed(
