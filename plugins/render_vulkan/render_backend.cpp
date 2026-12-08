@@ -11,12 +11,12 @@ void Renderer::initialize(SDL_Window* window, bool validation, PresentPreference
                           std::uint32_t instances, std::uint32_t workload, AntiAliasingSettings aa,
                           bool capture, bool editor, bool authored, LightingSettings lighting,
                           RenderFixture fixture, ModelVertexFormat vertices,
-                          const std::filesystem::path& ocean_shader_directory, bool cluster_lod, std::uint32_t scene_draw_capacity) {
-    state_->device.initialize(window, validation);
+                          const std::filesystem::path& ocean_shader_directory, bool cluster_lod, std::uint32_t scene_draw_capacity, MeshShaderMode mesh_shaders) {
+    state_->device.initialize(window, validation, mesh_shaders != MeshShaderMode::off);
     const auto preference = present == PresentPreference::mailbox ? VK_PRESENT_MODE_MAILBOX_KHR :
         present == PresentPreference::fifo ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
     state_->renderer.initialize(state_->device, window, preference, mode, instances, workload, aa,
-                                capture, editor, authored, lighting, fixture, vertices, ocean_shader_directory, cluster_lod, scene_draw_capacity);
+                                capture, editor, authored, lighting, fixture, vertices, ocean_shader_directory, cluster_lod, scene_draw_capacity, mesh_shaders);
 }
 
 bool Renderer::wait_idle() const noexcept {
@@ -63,6 +63,10 @@ std::vector<std::string_view> Renderer::available_present_modes() const {
 std::uint32_t Renderer::surface_image_count() const noexcept {
     return static_cast<std::uint32_t>(state_->renderer.swapchain().images().size());
 }
+
+void Renderer::set_mesh_shader_drawing(bool enabled) noexcept { state_->renderer.set_mesh_shader_drawing(enabled); }
+
+MeshShaderStats Renderer::mesh_shader_stats() const noexcept { return state_->renderer.mesh_shader_stats(); }
 
 ModelVertexFormat Renderer::model_vertex_format_actual() const noexcept {
     return state_->renderer.model_vertex_format_actual();

@@ -166,6 +166,7 @@ void Application::initialize(const CliOptions& options) {
     std::filesystem::path scene_asset_root{};
     std::filesystem::path ocean_shader_directory;
     bool project_cluster_lod = false;
+    MeshShaderMode project_mesh_shaders = MeshShaderMode::off;
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
     float project_cluster_error = 1.F;
     auto initial_aa = options.anti_aliasing;
@@ -185,6 +186,7 @@ void Application::initialize(const CliOptions& options) {
         scene_asset_root = asset_root->path;
         ocean_shader_directory = asset_root->ocean_shader_directory();
         project_cluster_lod = asset_root->cluster_lod;
+        project_mesh_shaders = asset_root->mesh_shaders;
         scene_draw_capacity = asset_root->scene_draw_capacity;
         project_cluster_error = asset_root->cluster_error_pixels;
         initial_aa = options.project_anti_aliasing(asset_root->temporal_anti_aliasing);
@@ -225,7 +227,8 @@ void Application::initialize(const CliOptions& options) {
                          options.render_fixture != RenderFixture::material_spheres &&
                              options.render_fixture != RenderFixture::subsurface_profiles,
                          lighting, options.render_fixture, options.model_vertex_format, ocean_shader_directory,
-                         options.cluster_lod.value_or(project_cluster_lod) && options.visibility_backend != "cpu", scene_draw_capacity);
+                         options.cluster_lod.value_or(project_cluster_lod) && options.visibility_backend != "cpu", scene_draw_capacity,
+                         options.mesh_shaders.value_or(project_mesh_shaders));
     std::string font_error;
     if (!configure_project_overlay_font(scene_asset_root, project_overlay_font_, gameplay_, renderer_, font_error)) {
         fatal(font_error);
@@ -298,6 +301,8 @@ void Application::initialize(const CliOptions& options) {
     VisibilitySettings visibility{options.frustum_culling, options.occlusion_culling, options.lod,
                                   options.dynamic_shadows};
     visibility.spherical_impostors = options.spherical_impostors.value_or(scene_.spherical_impostors);
+    visibility.impostor_diameter_pixels = scene_.impostor_diameter_pixels;
+    visibility.foliage_alpha = scene_.foliage_alpha;
     visibility.cluster_error_pixels = options.cluster_error_pixels.value_or(
         scene_.lod_error_pixels.value_or(project_cluster_error));
     visibility.coarse_front_to_back = options.coarse_front_to_back;
@@ -591,6 +596,8 @@ void Application::bind_game_ui_callbacks() noexcept {
             out_state.sky_enabled = any_sky;
             out_state.exposure_ev = self->renderer_.exposure_settings().compensation_ev;
             out_state.spherical_impostors = self->renderer_.visibility_settings().spherical_impostors;
+            out_state.impostor_diameter_pixels = self->renderer_.visibility_settings().impostor_diameter_pixels;
+            out_state.foliage_alpha = self->renderer_.visibility_settings().foliage_alpha;
             out_state.cluster_lod = self->renderer_.cluster_lod_enabled();
             out_state.lod_error_pixels = self->renderer_.visibility_settings().cluster_error_pixels;
             out_state.bloom_enabled = self->renderer_.bloom_enabled();
@@ -701,6 +708,22 @@ void Application::bind_game_ui_callbacks() noexcept {
             auto settings = renderer.visibility_settings();
             settings.spherical_impostors = enabled;
             renderer.set_visibility_settings(settings);
+        },
+        .set_impostor_diameter_pixels = [](void* ud, float pixels) noexcept {
+            auto& renderer = static_cast<Application*>(ud)->renderer_;
+            auto settings = renderer.visibility_settings();
+            if (settings.impostor_diameter_pixels != pixels) {
+                settings.impostor_diameter_pixels = pixels;
+                renderer.set_visibility_settings(settings);
+            }
+        },
+        .set_foliage_alpha = [](void* ud, FoliageAlphaSettings value) noexcept {
+            auto& renderer = static_cast<Application*>(ud)->renderer_;
+            auto settings = renderer.visibility_settings();
+            if (settings.foliage_alpha != value) {
+                settings.foliage_alpha = value;
+                renderer.set_visibility_settings(settings);
+            }
         },
         .set_lod_error_pixels = [](void* ud, float pixels) noexcept {
             auto& renderer = static_cast<Application*>(ud)->renderer_;
@@ -1724,7 +1747,14 @@ void Application::execute_mcp_command(const McpCommand& command) {
                      {"textures_reduced", renderer_.reduced_textures()},
                      {"visibility_backend", renderer_.visibility_backend()},
                      {"wireframe", renderer_.wireframe()},
+                     {"mesh_shaders", to_token(renderer_.mesh_shader_stats().mode)},
+                     {"mesh_shaders_enabled", renderer_.mesh_shader_stats().enabled},
+                     {"mesh_shader_draws", renderer_.mesh_shader_stats().draw_commands},
+                     {"mesh_shader_terrain_draws", renderer_.mesh_shader_stats().terrain_commands},
                      {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
+                     {"impostor_diameter_pixels", renderer_.visibility_settings().impostor_diameter_pixels},
+                     {"foliage_alpha", {{"mode", to_token(renderer_.visibility_settings().foliage_alpha.mode)},
+                                       {"distance_m", renderer_.visibility_settings().foliage_alpha.distance_m}}},
                      {"impostor_instances", renderer_.visibility_statistics().impostors},
                      {"lod_error_pixels", renderer_.visibility_settings().lod_pixel_error},
                 {"cluster_error_pixels", renderer_.visibility_settings().cluster_error_pixels},
@@ -2077,6 +2107,11 @@ void Application::execute_mcp_command(const McpCommand& command) {
         });
         return;
     }
+    case McpCommandType::render_set_mesh_shaders:
+        renderer_.set_mesh_shader_drawing(command.enabled);
+        succeed("Mesh drawing updated", Json{{"enabled", renderer_.mesh_shader_stats().enabled},
+                                            {"mode", to_token(renderer_.mesh_shader_stats().mode)}});
+        return;
     case McpCommandType::render_set_vegetation_aa:
         renderer_.set_vegetation_aa(command.enabled);
         succeed("Vegetation AA applied", Json{{"enabled", renderer_.vegetation_aa_enabled()},
@@ -2124,11 +2159,21 @@ void Application::execute_mcp_command(const McpCommand& command) {
         succeed("Depth prepass applied", Json{{"depth_prepass", to_token(renderer_.depth_prepass())}});
         return;
     }
+    case McpCommandType::render_set_foliage_alpha: {
+        auto settings = renderer_.visibility_settings();
+        settings.foliage_alpha.mode = command.foliage_alpha_mode;
+        if (command.foliage_alpha_distance_m) settings.foliage_alpha.distance_m = *command.foliage_alpha_distance_m;
+        renderer_.set_visibility_settings(settings);
+        succeed("Leaf alpha mask updated", Json{{"mode", to_token(settings.foliage_alpha.mode)}, {"distance_m", settings.foliage_alpha.distance_m}});
+        return;
+    }
     case McpCommandType::render_set_spherical_impostors: {
         auto settings = renderer_.visibility_settings();
         settings.spherical_impostors = command.enabled;
+        if (command.impostor_diameter_pixels) settings.impostor_diameter_pixels = *command.impostor_diameter_pixels;
         renderer_.set_visibility_settings(settings);
-        succeed("Tree impostor setting applied", Json{{"enabled", settings.spherical_impostors}});
+        succeed("Tree impostor setting applied", Json{{"enabled", settings.spherical_impostors},
+                                                     {"diameter_pixels", settings.impostor_diameter_pixels}});
         return;
     }
     case McpCommandType::render_set_lod_fade: {
@@ -2480,6 +2525,10 @@ void Application::finish_benchmark() {
     result.visibility_backend = renderer_.visibility_backend();
     result.model_vertex_format_requested = to_token(options_.model_vertex_format);
     result.model_vertex_format_actual = to_token(renderer_.model_vertex_format_actual());
+    const auto mesh = renderer_.mesh_shader_stats();
+    result.mesh_shaders = to_token(mesh.mode);
+    result.mesh_shader_draws = mesh.draw_commands;
+    result.mesh_shader_terrain_draws = mesh.terrain_commands;
     result.gpu_grass_instances = renderer_.gpu_grass_instances();
     result.gpu_grass_wind_seconds = renderer_.gpu_grass_wind_seconds();
     result.lighting = renderer_.lighting_settings();

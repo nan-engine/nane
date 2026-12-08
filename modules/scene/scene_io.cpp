@@ -891,6 +891,20 @@ bool save_scene_file(
         metadata["lighting"] = lighting_json(*scene.lighting);
     }
     if (scene.spherical_impostors) metadata["spherical_impostors"] = true;
+    if (scene.impostor_diameter_pixels != default_impostor_diameter_pixels) {
+        if (!valid_impostor_diameter_pixels(scene.impostor_diameter_pixels)) {
+            error = "Impostor switch diameter must be between 8 and 256 pixels.";
+            return false;
+        }
+        metadata["impostor_diameter_pixels"] = scene.impostor_diameter_pixels;
+    }
+    if (scene.foliage_alpha != FoliageAlphaSettings{}) {
+        if (!valid_foliage_alpha_distance(scene.foliage_alpha.distance_m)) {
+            error = "Foliage alpha distance must be between 1 and 5000 meters.";
+            return false;
+        }
+        metadata["foliage_alpha"] = {{"mode", to_token(scene.foliage_alpha.mode)}, {"distance_m", scene.foliage_alpha.distance_m}};
+    }
     if (scene.vegetation_aa) metadata["vegetation_aa"] = true;
     if (scene.lod_error_pixels) {
         if (!valid_lod_error_pixels(*scene.lod_error_pixels)) {
@@ -1848,6 +1862,29 @@ bool load_scene_file(
         if (const auto v = root.find("spherical_impostors"); v != root.end()) {
             if (!v->is_boolean()) { error = "Scene spherical_impostors must be boolean."; return false; }
             loaded.spherical_impostors = v->get<bool>();
+        }
+        if (const auto v = root.find("foliage_alpha"); v != root.end()) {
+            if (!v->is_object() || !v->contains("mode") || !(*v)["mode"].is_string()) {
+                error = "Scene foliage_alpha requires a mode.";
+                return false;
+            }
+            const auto mode = parse_foliage_alpha_mode((*v)["mode"].get_ref<const std::string&>());
+            if (!mode) { error = "Invalid foliage alpha mode."; return false; }
+            loaded.foliage_alpha.mode = *mode;
+            if (const auto d = v->find("distance_m"); d != v->end()) {
+                if (!d->is_number() || !valid_foliage_alpha_distance(d->get<double>())) {
+                    error = "Foliage alpha distance must be between 1 and 5000 meters.";
+                    return false;
+                }
+                loaded.foliage_alpha.distance_m = d->get<float>();
+            }
+        }
+        if (const auto v = root.find("impostor_diameter_pixels"); v != root.end()) {
+            if (!v->is_number() || !valid_impostor_diameter_pixels(v->get<double>())) {
+                error = "Impostor switch diameter must be between 8 and 256 pixels.";
+                return false;
+            }
+            loaded.impostor_diameter_pixels = v->get<float>();
         }
         if (const auto v = root.find(root.contains("cluster_error_pixels") ? "cluster_error_pixels" : "lod_error_pixels"); v != root.end()) {
             if (!v->is_number() || !valid_lod_error_pixels(v->get<double>())) {

@@ -68,7 +68,7 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_model(const std
     // messages moving between cold asset jobs without discarding queued events.
     SDL_PumpEvents();
     const auto resident_textures = resident_editor_texture_paths();
-    auto prepared = prepare_model_asset(root, std::string(path), resident_textures, cluster_lod_enabled_);
+    auto prepared = prepare_model_asset(root, std::string(path), resident_textures, cluster_lod_enabled_, mesh_shader_mode_);
     SDL_PumpEvents();
     if (!prepared.model) {
         error = prepared.error;
@@ -128,7 +128,7 @@ void VulkanRenderer::preload_editor_models_batch(
         SDL_PumpEvents();
         const std::vector<std::string> resident_textures = resident_editor_texture_paths();
         BatchPreparedAssets prepared = prepare_model_assets_batch(
-            root, chunk_paths, resident_textures, cluster_lod_enabled_);
+            root, chunk_paths, resident_textures, cluster_lod_enabled_, mesh_shader_mode_);
         SDL_PumpEvents();
 
         std::unordered_map<std::string_view, std::size_t> shared_tex_by_key;
@@ -243,6 +243,7 @@ void VulkanRenderer::preload_editor_models_batch(
             };
             add_aligned_stage(static_cast<std::size_t>(vertex_bytes));
             add_aligned_stage(static_cast<std::size_t>(index_bytes));
+            add_aligned_stage(entry.meshlets.words.size() * sizeof(std::uint32_t));
             if (model.is_skinned()) {
                 if (model.skin_vertices.size() >
                     std::numeric_limits<std::size_t>::max() / sizeof(CookedSkinVertex)) {
@@ -479,7 +480,7 @@ bool VulkanRenderer::poll_assets() {
     }
     for (auto &request : asset_requests_) {
         if (!request.done && !request.queued) {
-            if (!asset_preparation_.request(request.root, request.path, resident_editor_texture_paths(), cluster_lod_enabled_)) {
+            if (!asset_preparation_.request(request.root, request.path, resident_editor_texture_paths(), cluster_lod_enabled_, mesh_shader_mode_)) {
                 break;
             }
             request.queued = true;

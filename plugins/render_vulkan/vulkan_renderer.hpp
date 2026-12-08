@@ -84,7 +84,12 @@ public:
                     LightingSettings lighting = {}, RenderFixture fixture = RenderFixture::none,
                     ModelVertexFormat model_vertices = ModelVertexFormat::automatic,
                     const std::filesystem::path& ocean_shader_directory = {}, bool cluster_lod = false,
-                    std::uint32_t scene_draw_capacity = default_scene_draw_capacity);
+                    std::uint32_t scene_draw_capacity = default_scene_draw_capacity,
+                    MeshShaderMode mesh_shaders = MeshShaderMode::off);
+    void set_mesh_shader_drawing(bool enabled) noexcept { mesh_drawing_enabled_ = enabled; }
+    [[nodiscard]] MeshShaderStats mesh_shader_stats() const noexcept {
+        return {mesh_shader_mode_, mesh_draws_, mesh_terrain_draws_, mesh_shader_mode_ != MeshShaderMode::off && mesh_drawing_enabled_};
+    }
     [[nodiscard]] ModelVertexFormat model_vertex_format_actual() const noexcept {
         return model_vertex_format_actual_;
     }
@@ -571,7 +576,7 @@ public:
         return editor_texture_assets_.size();
     }
     [[nodiscard]] VkDeviceSize editor_model_gpu_bytes() const noexcept {
-        return editor_model_gpu_bytes_;
+        return editor_model_gpu_bytes_ + meshlet_gpu_bytes_;
     }
     [[nodiscard]] VkDeviceSize editor_texture_gpu_bytes() const noexcept {
         return editor_texture_gpu_bytes_;
@@ -670,6 +675,7 @@ private:
         std::array<std::uint32_t, model_lod_count> lod_first{};
         std::array<std::uint32_t, model_lod_count> lod_count{};
         std::array<float, model_lod_count> lod_error{};
+        MeshletLods meshlet_lods{};
         std::vector<ClusterLodNode> clusters{};
     };
 
@@ -680,6 +686,9 @@ private:
         std::vector<CookedCollisionBox> occlusion_boxes{};
         GpuBuffer vertex_buffer{};
         GpuBuffer index_buffer{};
+        GpuBuffer meshlet_buffer{};
+        VkDeviceAddress meshlet_address = 0, vertex_address = 0;
+        bool meshlet_terrain = false;
         GpuBuffer skin_vertex_buffer{};
         VkDescriptorSet skin_asset_set = VK_NULL_HANDLE;
         CookedSkeletonAsset skeleton{};
@@ -704,6 +713,7 @@ private:
     enum class OpaqueSurface : std::uint8_t { generic = 0, standard = 1, skin = 2 };
 
     struct EditorModelDraw {
+        bool mesh_shader_eligible = false;
         std::uint32_t coverage = 0U;
         VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
         MaterialTessellation tessellation{};
@@ -758,6 +768,8 @@ private:
     void build_cluster_scene();
     void upload_cluster_scene(GpuVisibilityFrame& frame);
     void select_clusters(VkCommandBuffer command, GpuVisibilityFrame& frame, unsigned pass);
+    void draw_meshlets(VkCommandBuffer command, const GpuVisibilityFrame& frame, const EditorModelDraw& draw,
+                       std::size_t draw_index, bool single_lod, std::size_t lod_band);
     [[nodiscard]] bool draw_clusters(VkCommandBuffer command, const GpuVisibilityFrame& frame,
                                      std::size_t draw, unsigned pass) const;
     void destroy_gpu_visibility() noexcept;
@@ -959,7 +971,19 @@ private:
     DepthPrepass depth_prepass_ = DepthPrepass::off;
     bool depth_prepass_override_ = false;
     bool vegetation_aa_enabled_ = false;
+    bool mesh_drawing_enabled_ = true;
+    std::uint32_t mesh_draws_ = 0, mesh_terrain_draws_ = 0;
+    MeshShaderMode mesh_shader_mode_ = MeshShaderMode::off;
+    [[nodiscard]] VkPipelineStageFlags2 model_shader_stages() const noexcept {
+        return VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT |
+               (mesh_shader_mode_ != MeshShaderMode::off ? VK_PIPELINE_STAGE_2_MESH_SHADER_BIT_EXT : 0ULL);
+    }
+    [[nodiscard]] VkPipelineStageFlags2 instance_shader_stages() const noexcept {
+        return model_shader_stages() | (mesh_shader_mode_ != MeshShaderMode::off ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : 0ULL);
+    }
     bool has_local_aa_draws_ = false;
+    bool has_foliage_cards_ = false;
+    glm::vec3 foliage_shadow_camera_{};
     LodFadePattern lod_fade_pattern_ = LodFadePattern::off;
     float lod_fade_seconds_ = 0.25F;
     bool lighting_paused_ = false;
@@ -1283,6 +1307,7 @@ private:
     DeviceObject<VkPipeline> visibility_pipeline_;
     DeviceObject<VkPipeline> visibility_binned_pipeline_;
     DeviceObject<VkPipeline> visibility_prefix_pipeline_;
+    DeviceObject<VkPipeline> mesh_commands_pipeline_;
     DeviceObject<VkPipeline> visibility_scatter_pipeline_;
     GpuBuffer visibility_lod_history_;
     std::uint32_t scene_draw_capacity_ = default_scene_draw_capacity;
@@ -1301,6 +1326,7 @@ private:
     std::vector<VisibilitySource> visibility_sources_;
     std::vector<VisibilityGroup> visibility_groups_;
     std::vector<VkDrawIndexedIndirectCommand> visibility_commands_;
+    std::vector<VkDrawMeshTasksIndirectCommandEXT> mesh_commands_;
     std::vector<std::uint32_t> node_record_heads_, node_record_next_;
     std::array<std::uint32_t, 64> occluder_candidates_{};
     std::uint32_t occluder_candidate_count_ = 0;
@@ -1415,6 +1441,9 @@ private:
     GpuBuffer editor_material_emissive_factors_{};
     VkDeviceSize editor_material_emissive_stride_ = 0U;
     VkDeviceSize editor_model_gpu_bytes_ = 0U;
+    // Optional topology gets its own quota so streaming it cannot evict ordinary scene geometry.
+    static constexpr VkDeviceSize maximum_meshlet_gpu_bytes = 256ULL * 1024ULL * 1024ULL;
+    VkDeviceSize meshlet_gpu_bytes_ = 0U;
     VkDeviceSize editor_texture_gpu_bytes_ = 0U;
     VkDeviceSize texture_budget_ = maximum_editor_texture_gpu_bytes;
     bool texture_budget_pressure_ = false;

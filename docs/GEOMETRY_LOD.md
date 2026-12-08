@@ -10,7 +10,15 @@ CLOD builds a per-material hierarchy for eligible static opaque and alpha-masked
 
 Bake an asset with `nane_asset_lod_cooker cook-impostor ASSET_ROOT MODEL.naneasset.json`. The cooker samples eight azimuths and four elevations from LOD0. It writes color and opacity, object-space normals and surface depth, and material properties for lighting. Newly baked impostors respond to the current sun, sky and local lights. Re-bake older color-only impostors to supply this lighting data.
 
-Enable **Renderer → Spherical tree impostors**, use **Settings → Graphics → Distant tree impostors** in the game, or pass `--spherical-impostors on`. Impostors work with both geometry modes. With LOD fading enabled, a tree hands off to its 20-triangle shell over a projected diameter of 54 to 42 pixels. With fading disabled, the switch occurs at 48 pixels.
+Enable **Renderer → Spherical tree impostors**, use **Settings → Graphics → Distant tree impostors** in the game, or pass `--spherical-impostors on`. Impostors work with both geometry modes. The **Impostor switch diameter** slider sets the projected tree diameter from 8 to 256 pixels. A higher value switches closer to the camera. The editor saves it with the scene, and the graphics menu can override it for the current game session. The default is 48 pixels. With LOD fading enabled, the transition to the 20-triangle shell spans ±12.5% around this value (54 to 42 pixels at the default). With fading disabled, the tree switches at the selected diameter.
+
+**Leaf alpha mask** in the Renderer panel and the in-game Graphics settings controls cutouts on masked foliage cards. **Always** uses the material’s alpha mask at every distance and is the default. **Up to distance** makes the cards solid from the selected camera distance onward. The slider starts at 100 m and covers 1–5000 m. **Off** makes the cards solid at every distance. Depth and shadow passes follow the same camera distance. Spherical impostors keep their baked silhouette in all three modes. The editor saves the setting with the scene. In-game changes apply to the current session.
+
+## Experimental mesh shaders
+
+Select `--mesh-shaders vegetation`, `terrain` or `on` (both) in the game or editor. Use `--mesh-shaders off` for the indexed baseline. A project can save the same string in its `mesh_shaders` manifest field. Other projects start with indexed geometry. In a project with mesh shaders enabled, the **Mesh shaders** checkbox in **Renderer** switches drawing paths immediately for the current session.
+
+The Vulkan path groups the authored triangles of each material and LOD into meshlets of up to 64 vertices and 96 triangles. The mesh stage also rejects rigid meshlets outside the camera frustum using a conservative sphere. Camera visibility, LOD fades, impostors and shading use the same scene data in both paths. Terrain here means imported landscape tiles with a detail material, including Forest Steppe. The color pass uses mesh shaders on supported devices with GPU visibility and Mesh LOD. Shadow, depth-only, wireframe, skinned and tessellated draws retain their indexed pipelines. The benchmark JSON records the selected device path in `mesh_shaders`, the number of mesh draw calls in `mesh_shader_draws`, and the landscape subset in `mesh_shader_terrain_draws`.
 
 ## Inspecting triangles
 

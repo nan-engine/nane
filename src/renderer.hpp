@@ -1,5 +1,6 @@
 #pragma once
 #include "scene_draw_capacity.hpp"
+#include "mesh_shader_mode.hpp"
 
 #include "asset_preparation.hpp"
 #include "camera_projection.hpp"
@@ -84,7 +85,8 @@ public:
                     bool capture, bool editor = false, bool authored = false, LightingSettings lighting = {},
                     RenderFixture fixture = RenderFixture::none, ModelVertexFormat vertices = ModelVertexFormat::automatic,
                     const std::filesystem::path& ocean_shader_directory = {}, bool cluster_lod = false,
-                    std::uint32_t scene_draw_capacity = default_scene_draw_capacity);
+                    std::uint32_t scene_draw_capacity = default_scene_draw_capacity,
+                    MeshShaderMode mesh_shaders = MeshShaderMode::off);
     void shutdown() noexcept;
     [[nodiscard]] bool wait_idle() const noexcept;
     [[nodiscard]] RenderDeviceInfo device_info() const noexcept;
@@ -110,6 +112,8 @@ public:
         std::array<std::int32_t, model_lod_count> indirect_vertex_offsets{};
         std::array<std::uint32_t, model_lod_count> indirect_index_counts{};
     };
+    void set_mesh_shader_drawing(bool enabled) noexcept;
+    [[nodiscard]] MeshShaderStats mesh_shader_stats() const noexcept;
     [[nodiscard]] ModelVertexFormat model_vertex_format_actual() const noexcept;
     // In editor output mode a null UI packet renders only the scene texture.
     [[nodiscard]] bool draw_frame(

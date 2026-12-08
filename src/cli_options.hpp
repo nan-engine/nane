@@ -9,6 +9,7 @@
 #include "lod_transition.hpp"
 #include "motion_blur.hpp"
 #include "model_vertex_format.hpp"
+#include "mesh_shader_mode.hpp"
 #include "render_fixture.hpp"
 #include "subsurface.hpp"
 #include "tone_mapping.hpp"
@@ -130,6 +131,7 @@ struct CliOptions {
     bool frustum_culling = true;
     bool occlusion_culling = true;
     bool lod = true;
+    std::optional<MeshShaderMode> mesh_shaders{};
     std::optional<bool> cluster_lod{};
     std::optional<bool> spherical_impostors{};
     std::optional<float> cluster_error_pixels{};

@@ -9,6 +9,7 @@ target_sources(nane_engine PRIVATE
     icon_system.cpp
     model_lod.cpp
     cluster_lod.cpp
+    meshlets.cpp
     png_encoder.cpp
     skeletal_animation.cpp
     motion_matching.cpp

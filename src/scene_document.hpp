@@ -5,6 +5,8 @@
 #include "exposure.hpp"
 #include "lighting_settings.hpp"
 #include "lod_transition.hpp"
+#include "foliage_alpha.hpp"
+#include "model_lod_limits.hpp"
 #include "ocean_settings.hpp"
 #include "particle_effect.hpp"
 #include "pbr_material.hpp"
@@ -286,6 +288,8 @@ public:
     std::optional<LodFadePattern> lod_fade{};
     std::optional<float> lod_error_pixels{}; // Serialized as cluster_error_pixels; applies only to CLOD.
     bool spherical_impostors = false;
+    float impostor_diameter_pixels = default_impostor_diameter_pixels;
+    FoliageAlphaSettings foliage_alpha{};
     bool vegetation_aa = false;
     std::optional<ExposureSettings> exposure{};
     std::optional<SubsurfaceMode> subsurface{};

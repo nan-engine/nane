@@ -1220,6 +1220,7 @@ bool save_project_manifest(
         return false;
     }
     if (manifest.scene_draw_capacity != default_scene_draw_capacity) encoded["scene_draw_capacity"] = manifest.scene_draw_capacity;
+    if (manifest.mesh_shaders != MeshShaderMode::off) encoded["mesh_shaders"] = to_token(manifest.mesh_shaders);
     if (manifest.cluster_lod) encoded["cluster_lod"] = true;
     if (manifest.temporal_anti_aliasing) encoded["temporal_anti_aliasing"] = true;
     return atomic_write_text(manifest_file, encoded.dump(2) + "\n", error);
@@ -1286,6 +1287,11 @@ bool load_project_manifest(
             return false;
         }
         parsed.scene_draw_capacity = it->get<std::uint32_t>();
+    }
+    if (const auto it = root.find("mesh_shaders"); it != root.end()) {
+        const auto mode = it->is_string() ? parse_mesh_shader_mode(it->get_ref<const std::string&>()) : std::nullopt;
+        if (!mode) { error = "mesh_shaders must be off, vegetation, terrain or on."; return false; }
+        parsed.mesh_shaders = *mode;
     }
     if (root.contains("cluster_lod")) {
         if (!root["cluster_lod"].is_boolean()) {

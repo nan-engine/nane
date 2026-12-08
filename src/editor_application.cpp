@@ -773,7 +773,7 @@ void EditorApplication::initialize(const CliOptions& options) {
                          options.mcp_stdio, true, true, lighting, RenderFixture::none,
                          options.model_vertex_format, asset_root->ocean_shader_directory(),
                          options.cluster_lod.value_or(asset_root->cluster_lod) && options.visibility_backend != "cpu",
-                         asset_root->scene_draw_capacity);
+                         asset_root->scene_draw_capacity, options.mesh_shaders.value_or(asset_root->mesh_shaders));
     std::string font_error;
     if (!configure_project_overlay_font(asset_root->path, project_overlay_font_, gameplay_, renderer_, font_error)) {
         fatal(font_error);
@@ -818,6 +818,8 @@ void EditorApplication::initialize(const CliOptions& options) {
     project_cluster_error_pixels_ = asset_root->cluster_error_pixels;
     renderer_.set_vegetation_aa(scene_.vegetation_aa);
     visibility.spherical_impostors = options.spherical_impostors.value_or(scene_.spherical_impostors);
+    visibility.impostor_diameter_pixels = scene_.impostor_diameter_pixels;
+    visibility.foliage_alpha = scene_.foliage_alpha;
     visibility.cluster_error_pixels = options.cluster_error_pixels.value_or(scene_.lod_error_pixels.value_or(project_cluster_error_pixels_));
     visibility.coarse_front_to_back = options.coarse_front_to_back;
     visibility.cpu_hierarchy = options.cpu_hierarchy;
@@ -991,6 +993,8 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             renderer_.set_vegetation_aa(scene_.vegetation_aa);
             auto visibility = renderer_.visibility_settings();
             visibility.spherical_impostors = options_.spherical_impostors.value_or(scene_.spherical_impostors);
+            visibility.impostor_diameter_pixels = scene_.impostor_diameter_pixels;
+            visibility.foliage_alpha = scene_.foliage_alpha;
             visibility.cluster_error_pixels = options_.cluster_error_pixels.value_or(scene_.lod_error_pixels.value_or(project_cluster_error_pixels_));
             renderer_.set_visibility_settings(visibility);
             if (!renderer_.set_lod_fade(resolve_scene_lod_fade(options_, scene_.lod_fade), options_.lod_fade_seconds))
@@ -1179,6 +1183,8 @@ void EditorApplication::bind_game_ui_callbacks() noexcept {
             out_state.sky_enabled = any_sky;
             out_state.exposure_ev = self->renderer_.exposure_settings().compensation_ev;
             out_state.spherical_impostors = self->renderer_.visibility_settings().spherical_impostors;
+            out_state.impostor_diameter_pixels = self->renderer_.visibility_settings().impostor_diameter_pixels;
+            out_state.foliage_alpha = self->renderer_.visibility_settings().foliage_alpha;
             out_state.cluster_lod = self->renderer_.cluster_lod_enabled();
             out_state.lod_error_pixels = self->renderer_.visibility_settings().cluster_error_pixels;
             out_state.bloom_enabled = self->renderer_.bloom_enabled();
@@ -1272,6 +1278,22 @@ void EditorApplication::bind_game_ui_callbacks() noexcept {
             auto settings = renderer.visibility_settings();
             settings.spherical_impostors = enabled;
             renderer.set_visibility_settings(settings);
+        },
+        .set_impostor_diameter_pixels = [](void* ud, float pixels) noexcept {
+            auto& renderer = static_cast<EditorApplication*>(ud)->renderer_;
+            auto settings = renderer.visibility_settings();
+            if (settings.impostor_diameter_pixels != pixels) {
+                settings.impostor_diameter_pixels = pixels;
+                renderer.set_visibility_settings(settings);
+            }
+        },
+        .set_foliage_alpha = [](void* ud, FoliageAlphaSettings value) noexcept {
+            auto& renderer = static_cast<EditorApplication*>(ud)->renderer_;
+            auto settings = renderer.visibility_settings();
+            if (settings.foliage_alpha != value) {
+                settings.foliage_alpha = value;
+                renderer.set_visibility_settings(settings);
+            }
         },
         .set_lod_error_pixels = [](void* ud, float pixels) noexcept {
             auto& renderer = static_cast<EditorApplication*>(ud)->renderer_;
@@ -1663,6 +1685,7 @@ namespace {
 [[nodiscard]] bool is_scene_mutating_mcp_command(
     const McpCommandType type) noexcept {
     switch (type) {
+    case McpCommandType::render_set_foliage_alpha:
     case McpCommandType::render_set_vegetation_aa:
     case McpCommandType::editor_set_collider:
     case McpCommandType::editor_remove_collider:
@@ -1799,7 +1822,14 @@ void EditorApplication::execute_mcp_command(
                 {"triangles", renderer_.triangle_count()},
                 {"window_title", SDL_GetWindowTitle(window_.get())},
                 {"cluster_groups", renderer_.visibility_statistics().cluster_groups},
+                {"mesh_shaders", to_token(renderer_.mesh_shader_stats().mode)},
+                {"mesh_shaders_enabled", renderer_.mesh_shader_stats().enabled},
+                {"mesh_shader_draws", renderer_.mesh_shader_stats().draw_commands},
+                {"mesh_shader_terrain_draws", renderer_.mesh_shader_stats().terrain_commands},
                 {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
+                {"impostor_diameter_pixels", renderer_.visibility_settings().impostor_diameter_pixels},
+                {"foliage_alpha", {{"mode", to_token(renderer_.visibility_settings().foliage_alpha.mode)},
+                                  {"distance_m", renderer_.visibility_settings().foliage_alpha.distance_m}}},
                 {"impostor_instances", renderer_.visibility_statistics().impostors},
                 {"lod_error_pixels", renderer_.visibility_settings().lod_pixel_error},
                 {"cluster_error_pixels", renderer_.visibility_settings().cluster_error_pixels},
@@ -4036,6 +4066,30 @@ void EditorApplication::execute_mcp_command(
         });
         return;
     }
+    case McpCommandType::render_set_foliage_alpha: {
+        auto settings = renderer_.visibility_settings();
+        settings.foliage_alpha.mode = command.foliage_alpha_mode;
+        if (command.foliage_alpha_distance_m) settings.foliage_alpha.distance_m = *command.foliage_alpha_distance_m;
+        renderer_.set_visibility_settings(settings);
+        ui_.commit_foliage_alpha(scene_, settings.foliage_alpha);
+        succeed("Leaf alpha mask updated", Json{{"mode", to_token(settings.foliage_alpha.mode)}, {"distance_m", settings.foliage_alpha.distance_m}});
+        return;
+    }
+    case McpCommandType::render_set_spherical_impostors: {
+        auto settings = renderer_.visibility_settings();
+        settings.spherical_impostors = command.enabled;
+        if (command.impostor_diameter_pixels) settings.impostor_diameter_pixels = *command.impostor_diameter_pixels;
+        renderer_.set_visibility_settings(settings);
+        ui_.commit_tree_impostors(scene_, settings);
+        succeed("Tree impostor setting applied", Json{{"enabled", settings.spherical_impostors},
+                                                     {"diameter_pixels", settings.impostor_diameter_pixels}});
+        return;
+    }
+    case McpCommandType::render_set_mesh_shaders:
+        renderer_.set_mesh_shader_drawing(command.enabled);
+        succeed("Mesh drawing updated", Json{{"enabled", renderer_.mesh_shader_stats().enabled},
+                                            {"mode", to_token(renderer_.mesh_shader_stats().mode)}});
+        return;
     case McpCommandType::render_set_vegetation_aa:
         ui_.set_vegetation_aa(scene_, renderer_, command.enabled);
         succeed("Vegetation AA applied", Json{{"enabled", renderer_.vegetation_aa_enabled()},
@@ -4094,7 +4148,6 @@ void EditorApplication::execute_mcp_command(
     case McpCommandType::render_set_shadow_cache:
     case McpCommandType::render_set_tone_mapper:
     case McpCommandType::render_set_depth_prepass:
-    case McpCommandType::render_set_spherical_impostors:
     case McpCommandType::render_set_lod_fade:
     case McpCommandType::test_set_roof:
     case McpCommandType::render_set_present_mode:

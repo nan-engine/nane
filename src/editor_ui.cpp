@@ -12827,6 +12827,22 @@ void EditorUi::build_navigation_ai_panel(
     ImGui::End();
 }
 
+void EditorUi::commit_foliage_alpha(SceneDocument& scene, FoliageAlphaSettings settings) {
+    if (play_state_ != EditorPlayState::edit || scene.foliage_alpha == settings) return;
+    checkpoint_scene(scene);
+    scene.foliage_alpha = settings;
+    scene.mark_content_changed();
+}
+
+void EditorUi::commit_tree_impostors(SceneDocument& scene, const VisibilitySettings& settings) {
+    if (play_state_ != EditorPlayState::edit || (scene.spherical_impostors == settings.spherical_impostors &&
+        scene.impostor_diameter_pixels == settings.impostor_diameter_pixels)) return;
+    checkpoint_scene(scene);
+    scene.spherical_impostors = settings.spherical_impostors;
+    scene.impostor_diameter_pixels = settings.impostor_diameter_pixels;
+    scene.mark_content_changed();
+}
+
 void EditorUi::set_vegetation_aa(SceneDocument& scene, Renderer& renderer, bool enabled) {
     if (play_state_ == EditorPlayState::edit && scene.vegetation_aa != enabled) {
         checkpoint_scene(scene);
@@ -13166,17 +13182,49 @@ void EditorUi::build_performance(
         ImGui::EndCombo();
     }
     auto lod_settings = renderer.visibility_settings();
+    constexpr const char* foliage_modes[] = {"Always", "Up to distance", "Off"};
+    int foliage_mode = static_cast<int>(lod_settings.foliage_alpha.mode);
+    if (ImGui::Combo("Leaf alpha mask", &foliage_mode, foliage_modes, IM_ARRAYSIZE(foliage_modes))) {
+        lod_settings.foliage_alpha.mode = static_cast<FoliageAlphaMode>(foliage_mode);
+        renderer.set_visibility_settings(lod_settings);
+        commit_foliage_alpha(scene, lod_settings.foliage_alpha);
+    }
+    ImGui::SetItemTooltip("Applies to leaf cards and their shadows. Spherical tree impostors keep their silhouettes.");
+    ImGui::BeginDisabled(lod_settings.foliage_alpha.mode != FoliageAlphaMode::distance);
+    if (ImGui::SliderFloat("Leaf alpha distance", &lod_settings.foliage_alpha.distance_m,
+                           min_foliage_alpha_distance_m, max_foliage_alpha_distance_m, "%.0f m",
+                           ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp)) {
+        renderer.set_visibility_settings(lod_settings);
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) commit_foliage_alpha(scene, lod_settings.foliage_alpha);
+    ImGui::SetItemTooltip("Leaf cards become solid at this distance from the camera.");
+    ImGui::EndDisabled();
     ImGui::BeginDisabled(!lod_settings.lod);
+    const auto mesh_stats = renderer.mesh_shader_stats();
+    if (mesh_stats.mode != MeshShaderMode::off) {
+        bool enabled = mesh_stats.enabled;
+        if (ImGui::Checkbox("Mesh shaders", &enabled)) renderer.set_mesh_shader_drawing(enabled);
+        ImGui::SetItemTooltip("Switch this session between mesh and indexed drawing at the same camera position.");
+        ImGui::SameLine();
+        ImGui::TextDisabled("%u vegetation / %u terrain draws",
+                            mesh_stats.draw_commands - mesh_stats.terrain_commands, mesh_stats.terrain_commands);
+    }
     if (ImGui::Checkbox("Spherical tree impostors", &lod_settings.spherical_impostors)) {
         renderer.set_visibility_settings(lod_settings);
-        if (play_state_ == EditorPlayState::edit && scene.spherical_impostors != lod_settings.spherical_impostors) {
-            checkpoint_scene(scene);
-            scene.spherical_impostors = lod_settings.spherical_impostors;
-            scene.mark_content_changed();
-        }
+        commit_tree_impostors(scene, lod_settings);
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
         ImGui::SetTooltip("Use baked views for distant trees in both Mesh LOD and Cluster LOD.");
+    ImGui::BeginDisabled(!lod_settings.spherical_impostors);
+    ImGui::TextUnformatted("Impostor switch diameter");
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    if (ImGui::SliderFloat("##impostor_diameter", &lod_settings.impostor_diameter_pixels,
+                           min_impostor_diameter_pixels, max_impostor_diameter_pixels, "%.0f px", ImGuiSliderFlags_AlwaysClamp)) {
+        renderer.set_visibility_settings(lod_settings);
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) commit_tree_impostors(scene, lod_settings);
+    ImGui::SetItemTooltip("Projected tree diameter. Higher values switch to impostors closer to the camera.");
+    ImGui::EndDisabled();
     ImGui::BeginDisabled(!renderer.cluster_lod_enabled());
     ImGui::TextUnformatted("CLOD polygon reduction with distance");
     ImGui::SetNextItemWidth(-FLT_MIN);

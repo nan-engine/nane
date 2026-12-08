@@ -64,6 +64,11 @@ function Compile-Shader {
             throw "spirv-val failed for $Output"
         }
     }
+    if ($Source -in @('editor_model.frag','editor_model_aa.frag','editor_model_transparent.frag',
+                      'editor_model_aa_transparent.frag','editor_model_wboit.frag') -and
+        $ExtraArguments -notcontains '-DNANE_MESH_FRAGMENT=1') {
+        Compile-Shader -Source $Source -Output ("mesh_" + $Output) -ExtraArguments ($ExtraArguments + '-DNANE_MESH_FRAGMENT=1')
+    }
 }
 
 # Every ordinary source must get fresh SPIR-V. SMAA's preset shaders are
@@ -87,6 +92,8 @@ foreach ($shader in $regularShaders) {
     }
     Compile-Shader -Source $shader.Name -Output ($shader.Name + '.spv') -ExtraArguments $extraArguments
 }
+Compile-Shader -Source 'editor_model.vert' -Output 'editor_model.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1')
+Compile-Shader -Source 'editor_model_aa.vert' -Output 'editor_model_aa.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1')
 Compile-Shader -Source 'editor_model_depth.frag' -Output 'editor_model_depth_temporal.frag.spv' -ExtraArguments @('-DNANE_TEMPORAL_COVERAGE=1')
 Compile-Shader -Source 'editor_model_depth.vert' -Output 'editor_model_depth_coverage.vert.spv' -ExtraArguments @('-DNANE_DEPTH_MATERIAL_COVERAGE=1')
 Compile-Shader -Source 'triangle_edges.vert' -Output 'triangle_edges_terrain.vert.spv' -ExtraArguments @('-DNANE_EDGE_TERRAIN=1')

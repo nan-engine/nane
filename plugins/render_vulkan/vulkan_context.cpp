@@ -95,7 +95,7 @@ VulkanContext::~VulkanContext() {
     shutdown();
 }
 
-void VulkanContext::initialize(SDL_Window* window, const bool validation_requested) {
+void VulkanContext::initialize(SDL_Window* window, const bool validation_requested, bool request_mesh_shaders) {
     if (volkInitialize() != VK_SUCCESS) {
         fatal("Unable to load the Vulkan loader.");
     }
@@ -106,7 +106,7 @@ void VulkanContext::initialize(SDL_Window* window, const bool validation_request
     create_surface(window);
     trace_startup("instance and surface ready");
     select_physical_device();
-    create_device();
+    create_device(request_mesh_shaders);
     volkLoadDevice(device_);
     create_allocator();
     trace_startup("Vulkan device ready");
@@ -397,7 +397,7 @@ void VulkanContext::select_physical_device() {
     std::cout << '\n' << std::flush;
 }
 
-void VulkanContext::create_device() {
+void VulkanContext::create_device(bool request_mesh_shaders) {
     const float priority = 1.0F;
     std::vector<VkDeviceQueueCreateInfo> queue_infos;
     const std::set unique_families{
@@ -450,6 +450,26 @@ void VulkanContext::create_device() {
                 return std::strcmp(extension.extensionName, name) == 0;
             });
     };
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh_features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+    mesh_shaders_enabled_ = false;
+    if (request_mesh_shaders && has_extension(VK_EXT_MESH_SHADER_EXTENSION_NAME) && supported12.bufferDeviceAddress) {
+        VkPhysicalDeviceFeatures2 query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &mesh_features};
+        vkGetPhysicalDeviceFeatures2(physical_device_, &query);
+        mesh_limits_ = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &mesh_limits_};
+        vkGetPhysicalDeviceProperties2(physical_device_, &props);
+        // Six interpolated locations, one flat location and Position in the temporal shader.
+        constexpr std::uint32_t output_components = 8U * 4U;
+        const auto granularity = std::max(1U, mesh_limits_.meshOutputPerVertexGranularity);
+        const auto allocated_vertices = (64ULL + granularity - 1U) / granularity * granularity;
+        const auto output_bytes = allocated_vertices * output_components * sizeof(float);
+        mesh_shaders_enabled_ = mesh_features.meshShader && supported11.shaderDrawParameters && mesh_limits_.maxMeshWorkGroupInvocations >= 64 &&
+            mesh_limits_.maxMeshWorkGroupSize[0] >= 64 && mesh_limits_.maxMeshOutputVertices >= 64 &&
+            mesh_limits_.maxMeshOutputPrimitives >= 96 && mesh_limits_.maxMeshOutputComponents >= output_components &&
+            mesh_limits_.maxMeshOutputMemorySize >= output_bytes && mesh_limits_.maxMeshPayloadAndOutputMemorySize >= output_bytes;
+    }
+    if (request_mesh_shaders && !mesh_shaders_enabled_)
+        std::cout << "Mesh shading unavailable on this device, using indexed geometry.\n";
     std::uint32_t queue_family_count = 0;
     vkGetPhysicalDeviceQueueFamilyProperties(
         physical_device_, &queue_family_count, nullptr);
@@ -554,6 +574,14 @@ void VulkanContext::create_device() {
     max_sampler_anisotropy_ = sampler_anisotropy_enabled_
         ? std::clamp(properties_.limits.maxSamplerAnisotropy, 1.0F, 16.0F)
         : 1.0F;
+    if (mesh_shaders_enabled_) {
+        enabled_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        mesh_features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
+        mesh_features.meshShader = VK_TRUE;
+        features13.pNext = &mesh_features;
+        features12.bufferDeviceAddress = VK_TRUE;
+        features11.shaderDrawParameters = VK_TRUE;
+    }
     const VkDeviceCreateInfo create_info{
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &features2,
@@ -591,6 +619,7 @@ void VulkanContext::create_allocator() {
         .vkGetDeviceProcAddr = vkGetDeviceProcAddr,
     };
     const VmaAllocatorCreateInfo info{
+        .flags = mesh_shaders_enabled_ ? VmaAllocatorCreateFlags{VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT} : 0U,
         .physicalDevice = physical_device_,
         .device = device_,
         .pVulkanFunctions = &functions,

@@ -1102,6 +1102,35 @@ int main() {
             stream.write(reinterpret_cast<const char*>(vertices.data()),sizeof(vertices));
             u32(0); u32(1); u32(2);
         }
+        {
+            nane::CookedModelAsset forest;
+            forest.vegetation = true;
+            forest.vertices.resize(225);
+            for (unsigned i = 0; i < 225; ++i) forest.indices.push_back(i);
+            auto& part = forest.submeshes.emplace_back();
+            part.lod_count[0] = part.lod_count[1] = static_cast<unsigned>(forest.indices.size());
+            const auto meshlets = nane::prepare_meshlets(forest, nane::MeshShaderMode::vegetation, 8192);
+            bool matches = meshlets.submeshes.size() == 1 && !meshlets.words.empty();
+            std::vector<unsigned> decoded;
+            if (matches) {
+                const auto ranges = meshlets.submeshes[0];
+                matches = ranges[0].count > 1 && ranges[0].first_word == ranges[1].first_word &&
+                          ranges[0].count == ranges[1].count && !ranges[2].count;
+                for (unsigned m = 0; m < ranges[0].count; ++m) {
+                    const auto* h = meshlets.words.data() + ranges[0].first_word + m * 8;
+                    matches &= h[2] <= 64 && h[3] <= 96;
+                    for (unsigned t = 0; t < h[3]; ++t) {
+                        const auto tri = meshlets.words.at(h[1] + t);
+                        for (unsigned j = 0; j < 3; ++j)
+                            decoded.push_back(meshlets.words.at(h[0] + ((tri >> (8*j)) & 255U)));
+                    }
+                }
+            }
+            expect(matches && decoded == forest.indices, "meshlets preserve triangle order and reuse identical LOD ranges");
+            expect(nane::prepare_meshlets(forest, nane::MeshShaderMode::terrain, 8192).words.empty() &&
+                   nane::prepare_meshlets(forest, nane::MeshShaderMode::on, 32).words.empty(),
+                   "unselected vegetation and over-budget meshlets fall back to indexed geometry");
+        }
         const std::vector<std::string> resident{"textures/shared.nanetexture.json"};
         const auto first = nane::prepare_model_asset(root, "triangle.naneasset.json");
         expect(first.model && first.textures.size() == 1 && !first.textures[0].error.empty(),

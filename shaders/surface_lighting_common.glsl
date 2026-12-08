@@ -25,6 +25,9 @@ layout(set = 0, binding = 0, std140) uniform FrameUniforms
     layout(offset=416) vec4 oceanParameters; // level, simulation seconds, wave height, wavelength scale
     layout(offset=464) float surfaceSeconds;
 #endif
+#ifdef NANE_FOLIAGE_ALPHA_DISTANCE
+    layout(offset=492) float foliageAlphaDistanceSquared;
+#endif
 } frame;
 
 layout(set = 0, binding = 2, std430) readonly buffer WorkloadBuffer

@@ -154,6 +154,7 @@ namespace {
             .ocean_shader = inspection.manifest.ocean_shader,
             .temporal_anti_aliasing = inspection.manifest.temporal_anti_aliasing,
             .cluster_lod = inspection.manifest.cluster_lod,
+            .mesh_shaders = inspection.manifest.mesh_shaders,
             .cluster_error_pixels = inspection.manifest.cluster_error_pixels,
             .scene_draw_capacity = inspection.manifest.scene_draw_capacity,
         };
@@ -190,6 +191,7 @@ namespace {
                         .ocean_shader = inspection.manifest.ocean_shader,
                         .temporal_anti_aliasing = inspection.manifest.temporal_anti_aliasing,
                         .cluster_lod = inspection.manifest.cluster_lod,
+                        .mesh_shaders = inspection.manifest.mesh_shaders,
                         .cluster_error_pixels = inspection.manifest.cluster_error_pixels,
                         .scene_draw_capacity = inspection.manifest.scene_draw_capacity,
                     };

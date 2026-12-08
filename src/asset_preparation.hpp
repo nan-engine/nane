@@ -1,5 +1,6 @@
 #pragma once
 #include "cluster_lod.hpp"
+#include "mesh_shader_mode.hpp"
 #include "cooked_texture_asset.hpp"
 #include <array>
 #include <atomic>
@@ -22,17 +23,30 @@ struct PreparedTexture {
     std::vector<std::uint8_t> mip_chain_rgba{};
     std::vector<std::size_t> mip_byte_offsets{};
 };
+struct MeshletRange {
+    std::uint32_t first_word = 0;
+    std::uint32_t count = 0;
+};
+using MeshletLods = std::array<MeshletRange, model_lod_count>;
+struct PreparedMeshlets {
+    std::vector<std::uint32_t> words;
+    std::vector<MeshletLods> submeshes;
+    bool terrain = false;
+};
+[[nodiscard]] PreparedMeshlets prepare_meshlets(const CookedModelAsset& model, MeshShaderMode mode,
+                                               std::size_t byte_budget);
 struct PreparedModel {
     std::filesystem::path root;
     std::string path, error;
     std::optional<CookedModelAsset> model;
     std::vector<PreparedTexture> textures;
     ClusterLodForest clusters;
+    PreparedMeshlets meshlets;
     std::size_t upload_bytes = 0;
 };
 // Resident paths are an owned snapshot at the queue boundary.
 [[nodiscard]] PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
-    std::span<const std::string> resident_textures = {}, bool clustered = false);
+    std::span<const std::string> resident_textures = {}, bool clustered = false, MeshShaderMode mesh_shaders = MeshShaderMode::off);
 
 struct BatchPreparedAssets {
     std::vector<PreparedTexture> shared_textures{};
@@ -45,7 +59,7 @@ struct BatchPreparedAssets {
 [[nodiscard]] BatchPreparedAssets prepare_model_assets_batch(
     const std::filesystem::path& root,
     std::span<const std::string> model_paths,
-    std::span<const std::string> resident_textures = {}, bool clustered = false);
+    std::span<const std::string> resident_textures = {}, bool clustered = false, MeshShaderMode mesh_shaders = MeshShaderMode::off);
 
 // Precomputes CPU RGBA8 mipmap levels into `entry.mip_chain_rgba` and
 // `entry.mip_byte_offsets` when `base` has partial/cutout alpha (leaving fully
@@ -72,7 +86,7 @@ class AssetPreparation final {
     void start();
     void stop() noexcept;
     [[nodiscard]] bool request(std::filesystem::path root, std::string path,
-        std::vector<std::string> resident_textures = {}, bool clustered = false);
+        std::vector<std::string> resident_textures = {}, bool clustered = false, MeshShaderMode mesh_shaders = MeshShaderMode::off);
     [[nodiscard]] std::optional<PreparedModel> poll();
     [[nodiscard]] std::size_t high_water() const noexcept {
         return high_water_;
@@ -84,6 +98,7 @@ class AssetPreparation final {
         std::string path;
         std::vector<std::string> resident_textures;
         bool clustered = false;
+        MeshShaderMode mesh_shaders = MeshShaderMode::off;
     };
     std::mutex mutex_;
     std::condition_variable wake_;

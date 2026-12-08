@@ -7,6 +7,7 @@ const uint kMaterialGlassBit = 16u;
 const uint kMaterialDetailAaBit = 32u;
 const uint kMaterialLocalResolveBit = 64u;
 const uint kMaterialSkinSpecularBit = 8192u;
+const uint kFoliageCardBit = 32768u;
 const uint kMaterialTransparentMask = kMaterialAlphaBlendBit | kMaterialGlassBit;
 
 bool materialIsTransparent(uint coverage)
@@ -17,6 +18,15 @@ bool materialIsTransparent(uint coverage)
 bool materialIsExplicitGlass(uint coverage)
 {
     return (coverage & kMaterialGlassBit) != 0u;
+}
+
+// Both bits together select the distance-limited mask on a leaf card.
+bool materialUsesAlpha(uint coverage, vec3 worldPosition, vec3 cameraPosition, float distanceSquared)
+{
+    if ((coverage & kMaterialAlphaMaskBit) == 0u) return false;
+    if ((coverage & kFoliageCardBit) == 0u) return true;
+    const vec3 delta = worldPosition - cameraPosition;
+    return dot(delta, delta) < distanceSquared;
 }
 
 bool materialKeepsAlpha(uint coverage, float alpha)

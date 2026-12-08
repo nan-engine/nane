@@ -32,6 +32,7 @@ layout(location = 0) in vec3 inPosition;
 layout(location = 2) in vec2 inUv;
 #ifdef NANE_DEPTH_MATERIAL_COVERAGE
 layout(location = 1) out vec4 outBaseColor;
+layout(location = 4) out vec3 outWorldPosition;
 layout(location = 6) out vec2 outUv;
 #endif
 layout(location = 13) flat out uint outLodToken;
@@ -64,6 +65,7 @@ void main()
         dot(instance.modelRow1, localPosition),
         dot(instance.modelRow2, localPosition));
 #ifdef NANE_DEPTH_MATERIAL_COVERAGE
+    outWorldPosition = worldPosition;
     outBaseColor = instance.baseColor;
     outUv = surfaceUv;
 #endif

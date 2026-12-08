@@ -190,6 +190,15 @@ void append_spherical_impostor(CookedModelAsset& model, ClusterLodForest& cluste
     return true;
 }
 
+void prepare_optional_meshlets(PreparedModel& entry, const CookedModelAsset& model, MeshShaderMode mode) {
+    // Keep the ordinary geometry and textures resident first. An optional topology cache
+    // must not consume the space needed to stage an existing material.
+    if (mode == MeshShaderMode::off || entry.upload_bytes >= maximum_prepared_asset_bytes - 256U) return;
+    entry.meshlets = prepare_meshlets(model, mode, maximum_prepared_asset_bytes - entry.upload_bytes - 256U);
+    if (!entry.meshlets.words.empty())
+        entry.upload_bytes += entry.meshlets.words.size() * sizeof(std::uint32_t) + 256U;
+}
+
 [[nodiscard]] glm::vec3 compute_texture_average_linear(const CookedTextureAsset &texture) noexcept {
     if (texture.average_linear.has_value()) {
         const auto &avg = *texture.average_linear;
@@ -333,7 +342,7 @@ void build_texture_mip_chain(
 }
 
 PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
-    const std::span<const std::string> resident_textures, bool clustered) {
+    const std::span<const std::string> resident_textures, bool clustered, MeshShaderMode mesh_shaders) {
     PreparedModel result{.root = std::move(root), .path = std::move(path)};
     try {
         CookedModelAsset model{};
@@ -398,6 +407,7 @@ PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
         for (const auto &material : model.materials) {
             for_each_material_texture_request(material, texture);
         }
+        prepare_optional_meshlets(result, model, clustered ? MeshShaderMode::off : mesh_shaders);
         result.model = std::move(model);
     } catch (const std::exception &e) {
         result.error = e.what();
@@ -408,7 +418,7 @@ PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
 BatchPreparedAssets prepare_model_assets_batch(
     const std::filesystem::path &root,
     const std::span<const std::string> model_paths,
-    const std::span<const std::string> resident_textures, bool clustered) {
+    const std::span<const std::string> resident_textures, bool clustered, MeshShaderMode mesh_shaders) {
     BatchPreparedAssets batch{};
     if (model_paths.empty()) {
         return batch;
@@ -453,6 +463,7 @@ BatchPreparedAssets prepare_model_assets_batch(
                         });
                     });
             }
+            prepare_optional_meshlets(entry, model, clustered ? MeshShaderMode::off : mesh_shaders);
             entry.model = std::move(model);
         } catch (const std::exception &e) {
             entry.model.reset();
@@ -567,7 +578,7 @@ void AssetPreparation::start() {
                 request_slot->reset();
             }
             auto result = prepare_model_asset(std::move(request.root), std::move(request.path),
-                                              request.resident_textures, request.clustered);
+                                              request.resident_textures, request.clustered, request.mesh_shaders);
             {
                 std::lock_guard lock(mutex_);
                 if (stopping_) {
@@ -602,13 +613,13 @@ void AssetPreparation::stop() noexcept {
     outstanding_ = 0;
 }
 bool AssetPreparation::request(std::filesystem::path root, std::string path,
-    std::vector<std::string> resident_textures, bool clustered) {
+    std::vector<std::string> resident_textures, bool clustered, MeshShaderMode mesh_shaders) {
     std::lock_guard lock(mutex_);
     if (stopping_ || !worker_.joinable() || outstanding_ == requests_.size()) {
         return false;
     }
     const auto slot = std::ranges::find_if(requests_, [](const auto &r) { return !r.has_value(); });
-    slot->emplace(Request{std::move(root), std::move(path), std::move(resident_textures), clustered});
+    slot->emplace(Request{std::move(root), std::move(path), std::move(resident_textures), clustered, mesh_shaders});
     high_water_ = std::max(high_water_, static_cast<std::size_t>(++outstanding_));
     wake_.notify_one();
     return true;

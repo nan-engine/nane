@@ -104,12 +104,15 @@ constexpr std::array<std::string_view, 8U> kRebindActionLocKeys{{
     const std::size_t safe_rows = std::max<std::size_t>(total_rows, 1U);
     const float max_step = scaler.px(is_settings ? 42.0F : 58.0F);
     const float step_y = std::min(max_step, avail_h / static_cast<float>(safe_rows));
-    const float row_h = std::max(step_y - scaler.px(6.0F), 20.0F);
+    const float row_h = std::min(step_y, std::max(step_y - scaler.px(6.0F), 20.0F));
     const float y0 = top_y + static_cast<float>(row_index) * step_y;
     return UiRect{glm::vec2(panel.min.x + pad_x, y0), glm::vec2(panel.max.x - pad_x, y0 + row_h)};
 }
 
 constexpr std::size_t lod_slider_row = 8;
+constexpr std::size_t impostor_slider_row = 10;
+constexpr std::size_t foliage_mode_row = 11;
+constexpr std::size_t foliage_distance_row = 12;
 [[nodiscard]] UiRect lod_slider_track(const UiScaler& scaler, const UiRect& row) noexcept {
     const float y = row.center().y;
     return {{row.min.x + (row.max.x - row.min.x) * .54F, y - scaler.px(2.F)},
@@ -209,7 +212,7 @@ void GameUiRuntime::reset_session_state() noexcept {
 
 void GameUiRuntime::open_screen(const GameUiScreen screen) noexcept {
     awaiting_rebind_ = false;
-    dragging_lod_slider_ = false;
+    dragging_slider_row_.reset();
     if (screen == GameUiScreen::settings && screen_ != GameUiScreen::settings) {
         settings_return_screen_ =
             (screen_ == GameUiScreen::main_menu) ? GameUiScreen::main_menu : GameUiScreen::pause_menu;
@@ -220,7 +223,7 @@ void GameUiRuntime::open_screen(const GameUiScreen screen) noexcept {
 }
 
 void GameUiRuntime::open_settings_tab(const GameUiSettingsTab tab) noexcept {
-    dragging_lod_slider_ = false;
+    dragging_slider_row_.reset();
     settings_tab_ = tab;
     selected_index_ = 0U;
     awaiting_rebind_ = false;
@@ -546,7 +549,7 @@ std::size_t GameUiRuntime::current_menu_row_count() const noexcept {
     case GameUiScreen::settings:
         switch (settings_tab_) {
         case GameUiSettingsTab::graphics:
-            return 11U;
+            return 14U;
         case GameUiSettingsTab::audio:
             return 7U;
         case GameUiSettingsTab::controls:
@@ -876,7 +879,29 @@ void GameUiRuntime::activate_settings_item(
             if (callbacks_.set_spherical_impostors)
                 callbacks_.set_spherical_impostors(callbacks_.user_data, !host_state_.spherical_impostors);
             break;
-        case 10U:
+        case impostor_slider_row:
+            if (host_state_.spherical_impostors && callbacks_.set_impostor_diameter_pixels && adjust_dir != 0)
+                callbacks_.set_impostor_diameter_pixels(callbacks_.user_data, std::clamp(
+                    host_state_.impostor_diameter_pixels + static_cast<float>(adjust_dir), min_impostor_diameter_pixels, max_impostor_diameter_pixels));
+            break;
+        case foliage_mode_row:
+            if (callbacks_.set_foliage_alpha) {
+                auto value = host_state_.foliage_alpha;
+                const int index = (static_cast<int>(value.mode) + (adjust_dir < 0 ? 2 : 1)) % 3;
+                value.mode = static_cast<FoliageAlphaMode>(index);
+                callbacks_.set_foliage_alpha(callbacks_.user_data, value);
+            }
+            break;
+        case foliage_distance_row:
+            if (callbacks_.set_foliage_alpha && host_state_.foliage_alpha.mode == FoliageAlphaMode::distance && adjust_dir != 0) {
+                auto value = host_state_.foliage_alpha;
+                const float step_m = value.distance_m > 100.F ? 10.F : 1.F;
+                value.distance_m = std::clamp(value.distance_m + static_cast<float>(adjust_dir) * step_m,
+                                              min_foliage_alpha_distance_m, max_foliage_alpha_distance_m);
+                callbacks_.set_foliage_alpha(callbacks_.user_data, value);
+            }
+            break;
+        case 13U:
             if (adjust_dir == 0) {
                 open_screen(settings_return_screen_);
             }
@@ -1071,20 +1096,33 @@ void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept
         selected_index_ = 0U;
     }
 
-    if (!in.mouse_left_down && !in.mouse_left_pressed) dragging_lod_slider_ = false;
-    if (is_settings && settings_tab_ == GameUiSettingsTab::graphics && host_state_.cluster_lod && callbacks_.set_lod_error_pixels) {
-        const UiRect row = compute_menu_row_rect(scaler, panel, true, lod_slider_row, row_count);
-        const UiRect track = lod_slider_track(scaler, row);
-        if (in.mouse_left_pressed && row.contains(in.mouse_pos_px) && in.mouse_pos_px.x >= track.min.x)
-            dragging_lod_slider_ = true;
-        if (dragging_lod_slider_) {
-            selected_index_ = lod_slider_row;
+    if (!in.mouse_left_down && !in.mouse_left_pressed) dragging_slider_row_.reset();
+    if (is_settings && settings_tab_ == GameUiSettingsTab::graphics) {
+        const auto drag_slider = [&](std::size_t index, bool enabled, float low, float high, float step,
+                                     float& current, auto set_value) {
+            if (!enabled) return false;
+            const UiRect row = compute_menu_row_rect(scaler, panel, true, index, row_count);
+            const UiRect track = lod_slider_track(scaler, row);
+            if (in.mouse_left_pressed && row.contains(in.mouse_pos_px) && in.mouse_pos_px.x >= track.min.x)
+                dragging_slider_row_ = index;
+            if (dragging_slider_row_ != index) return false;
+            selected_index_ = index;
             const float t = std::clamp((in.mouse_pos_px.x - track.min.x) / (track.max.x - track.min.x), 0.F, 1.F);
-            const float pixels = .1F * std::round(10.F * std::lerp(min_lod_error_pixels, max_lod_error_pixels, t));
-            callbacks_.set_lod_error_pixels(callbacks_.user_data, pixels);
-            host_state_.lod_error_pixels = pixels;
-            return;
-        }
+            const float scaled = index == foliage_distance_row ? low * std::pow(high / low, t) : std::lerp(low, high, t);
+            const float value = std::clamp(step * std::round(scaled / step), low, high);
+            if (value != current) {
+                set_value(callbacks_.user_data, value);
+                current = value;
+            }
+            return true;
+        };
+        if (drag_slider(lod_slider_row, host_state_.cluster_lod && callbacks_.set_lod_error_pixels, min_lod_error_pixels, max_lod_error_pixels,
+                        .1F, host_state_.lod_error_pixels, callbacks_.set_lod_error_pixels) ||
+            drag_slider(impostor_slider_row, host_state_.spherical_impostors && callbacks_.set_impostor_diameter_pixels, min_impostor_diameter_pixels, max_impostor_diameter_pixels,
+                        1.F, host_state_.impostor_diameter_pixels, callbacks_.set_impostor_diameter_pixels) ||
+            drag_slider(foliage_distance_row, host_state_.foliage_alpha.mode == FoliageAlphaMode::distance && callbacks_.set_foliage_alpha,
+                        min_foliage_alpha_distance_m, max_foliage_alpha_distance_m, 1.F, host_state_.foliage_alpha.distance_m,
+                        [&](void* ud, float meters) { callbacks_.set_foliage_alpha(ud, {FoliageAlphaMode::distance, meters}); })) return;
     }
     // Mouse hover + click on Settings tabs and Menu/Settings rows
     if (in.mouse_pos_px.x >= 0.0F && in.mouse_pos_px.y >= 0.0F) {
@@ -1763,17 +1801,36 @@ void GameUiRuntime::render_menu_overlay(
                 left_lbl = resolve_loc(in.localization, "ui.settings.bloom");
                 right_val = bool_str(host_state_.bloom_enabled);
                 break;
-            case lod_slider_row: {
-                left_lbl = resolve_loc(in.localization, "ui.settings.lod_reduction");
-                if (!host_state_.cluster_lod) {
-                    right_val = "Mesh LOD";
-                    break;
+            case lod_slider_row:
+            case impostor_slider_row:
+            case foliage_distance_row: {
+                float value = host_state_.lod_error_pixels;
+                float low = min_lod_error_pixels;
+                float high = max_lod_error_pixels;
+                const char* format = "%.1f px";
+                if (r == foliage_distance_row) {
+                    left_lbl = resolve_loc(in.localization, "ui.settings.foliage_alpha_distance");
+                    if (host_state_.foliage_alpha.mode != FoliageAlphaMode::distance) { right_val = "-"; break; }
+                    value = host_state_.foliage_alpha.distance_m;
+                    low = min_foliage_alpha_distance_m;
+                    high = max_foliage_alpha_distance_m;
+                    format = "%.0f m";
+                } else if (r == impostor_slider_row) {
+                    left_lbl = resolve_loc(in.localization, "ui.settings.impostor_diameter");
+                    if (!host_state_.spherical_impostors) { right_val = bool_str(false); break; }
+                    value = host_state_.impostor_diameter_pixels;
+                    low = min_impostor_diameter_pixels;
+                    high = max_impostor_diameter_pixels;
+                    format = "%.0f px";
+                } else {
+                    left_lbl = resolve_loc(in.localization, "ui.settings.lod_reduction");
+                    if (!host_state_.cluster_lod) { right_val = "Mesh LOD"; break; }
                 }
-                std::snprintf(val_buf.data(), val_buf.size(), "%.1f px", static_cast<double>(host_state_.lod_error_pixels));
+                std::snprintf(val_buf.data(), val_buf.size(), format, static_cast<double>(value));
                 right_val = val_buf.data();
                 const UiRect track = lod_slider_track(scaler, rr);
-                const float t = std::clamp((host_state_.lod_error_pixels - min_lod_error_pixels) /
-                    (max_lod_error_pixels - min_lod_error_pixels), 0.F, 1.F);
+                const float bounded = std::clamp(value, low, high);
+                const float t = r == foliage_distance_row ? std::log(bounded / low) / std::log(high / low) : (bounded - low) / (high - low);
                 const float x = std::lerp(track.min.x, track.max.x, t);
                 canvas.draw_rect(track.min, track.max, kColorPanelBorder);
                 canvas.draw_rect(track.min, {x, track.max.y}, kColorAccent);
@@ -1785,7 +1842,15 @@ void GameUiRuntime::render_menu_overlay(
                 left_lbl = resolve_loc(in.localization, "ui.settings.spherical_impostors");
                 right_val = bool_str(host_state_.spherical_impostors);
                 break;
-            case 10U:
+            case foliage_mode_row:
+                left_lbl = resolve_loc(in.localization, "ui.settings.foliage_alpha");
+                switch (host_state_.foliage_alpha.mode) {
+                case FoliageAlphaMode::always: right_val = resolve_loc(in.localization, "ui.settings.foliage_alpha_always"); break;
+                case FoliageAlphaMode::distance: right_val = resolve_loc(in.localization, "ui.settings.foliage_alpha_near"); break;
+                case FoliageAlphaMode::off: right_val = bool_str(false); break;
+                }
+                break;
+            case 13U:
                 left_lbl = resolve_loc(in.localization, "ui.settings.back");
                 break;
             default:

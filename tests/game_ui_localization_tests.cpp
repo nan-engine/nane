@@ -472,7 +472,9 @@ void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
     struct HostTrack {
         bool clustered = false;
         float lod_error = 3.F;
+        float diameter = nane::default_impostor_diameter_pixels;
         bool impostors = false;
+        nane::FoliageAlphaSettings foliage_alpha{};
         int new_game_calls = 0;
         int restart_calls = 0;
         int quit_calls = 0;
@@ -481,11 +483,15 @@ void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
     nane::GameUiHostCallbacks cb{};
     cb.user_data = &track;
     cb.query_host_state = [](void* ud, nane::GameUiHostState& state) noexcept {
+        state.foliage_alpha = static_cast<HostTrack*>(ud)->foliage_alpha;
         state.spherical_impostors = static_cast<HostTrack*>(ud)->impostors;
+        state.impostor_diameter_pixels = static_cast<HostTrack*>(ud)->diameter;
         state.cluster_lod = static_cast<HostTrack*>(ud)->clustered;
         state.lod_error_pixels = static_cast<HostTrack*>(ud)->lod_error;
     };
+    cb.set_foliage_alpha = [](void* ud, nane::FoliageAlphaSettings settings) noexcept { static_cast<HostTrack*>(ud)->foliage_alpha = settings; };
     cb.set_spherical_impostors = [](void* ud, bool on) noexcept { static_cast<HostTrack*>(ud)->impostors = on; };
+    cb.set_impostor_diameter_pixels = [](void* ud, float pixels) noexcept { static_cast<HostTrack*>(ud)->diameter = pixels; };
     cb.set_lod_error_pixels = [](void* ud, float pixels) noexcept { static_cast<HostTrack*>(ud)->lod_error = pixels; };
     cb.on_new_game = [](void* ud) noexcept {
         ++static_cast<HostTrack*>(ud)->new_game_calls;
@@ -592,7 +598,7 @@ void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
     ui.open_settings_tab(nane::GameUiSettingsTab::graphics);
     auto drag = make_input(1.F / 60.F);
     // Graphics row 8 in the 1920 x 1080 reference layout.
-    drag.mouse_pos_px = {1100.F, 685.F};
+    drag.mouse_pos_px = {1100.F, 632.F};
     drag.mouse_left_pressed = drag.mouse_left_down = true;
     ui.update(drag);
     REQUIRE(track.lod_error == 3.F);
@@ -610,10 +616,50 @@ void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
     ui.update(drag);
     REQUIRE(ui.screen() == nane::GameUiScreen::settings);
 
-    drag.mouse_pos_px = {1100.F, 728.F};
+    // The impostor diameter has its own slider in Mesh LOD.
+    track.clustered = false;
+    drag.mouse_pos_px = {1100.F, 705.F};
+    drag.mouse_left_pressed = drag.mouse_left_down = true;
+    ui.update(drag);
+    REQUIRE(track.diameter == nane::default_impostor_diameter_pixels);
+    drag.mouse_pos_px = {1100.F, 668.F};
     drag.mouse_left_pressed = drag.mouse_left_down = true;
     ui.update(drag);
     REQUIRE(ui.selected_index() == 9U && track.impostors);
+    drag.mouse_pos_px = {1100.F, 705.F};
+    ui.update(drag);
+    REQUIRE(ui.selected_index() == 10U && track.diameter > 48.F);
+    drag.mouse_left_pressed = false;
+    drag.mouse_pos_px.x = 1800.F;
+    ui.update(drag);
+    REQUIRE(track.diameter == nane::max_impostor_diameter_pixels);
+    drag.mouse_pos_px.x = 200.F;
+    ui.update(drag);
+    REQUIRE(track.diameter == nane::min_impostor_diameter_pixels);
+    drag.mouse_left_down = false;
+    ui.update(drag);
+
+    drag.mouse_pos_px = {1100.F, 740.F};
+    drag.mouse_left_pressed = drag.mouse_left_down = true;
+    ui.update(drag);
+    REQUIRE(track.foliage_alpha.mode == nane::FoliageAlphaMode::distance);
+    drag.mouse_pos_px = {1100.F, 776.F};
+    ui.update(drag);
+    REQUIRE(ui.selected_index() == 12U);
+    drag.mouse_left_pressed = false;
+    drag.mouse_pos_px.x = 1800.F;
+    ui.update(drag);
+    REQUIRE(track.foliage_alpha.distance_m == nane::max_foliage_alpha_distance_m);
+    drag.mouse_left_down = false;
+    ui.update(drag);
+    drag.mouse_pos_px = {1100.F, 740.F};
+    drag.mouse_left_pressed = drag.mouse_left_down = true;
+    ui.update(drag);
+    REQUIRE(track.foliage_alpha.mode == nane::FoliageAlphaMode::off);
+    REQUIRE(track.foliage_alpha.distance_m == nane::max_foliage_alpha_distance_m);
+    drag.mouse_left_pressed = drag.mouse_left_down = false;
+    ui.update(drag);
+    REQUIRE(track.lod_error == nane::min_lod_error_pixels);
 
     // Controls row 3 starts rebinding move_forward.
     ui.open_settings_tab(nane::GameUiSettingsTab::controls);

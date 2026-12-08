@@ -32,7 +32,7 @@ public:
     VulkanContext(VulkanContext&&) = delete;
     VulkanContext& operator=(VulkanContext&&) = delete;
 
-    void initialize(SDL_Window* window, bool validation_requested);
+    void initialize(SDL_Window* window, bool validation_requested, bool request_mesh_shaders = false);
     void shutdown() noexcept;
 
     [[nodiscard]] VkInstance instance() const noexcept { return instance_; }
@@ -71,6 +71,8 @@ public:
     }
     [[nodiscard]] bool fill_mode_non_solid() const noexcept { return fill_mode_non_solid_; }
     [[nodiscard]] bool indirect_count() const noexcept { return indirect_count_; }
+    [[nodiscard]] bool mesh_shaders_enabled() const noexcept { return mesh_shaders_enabled_; }
+    [[nodiscard]] const VkPhysicalDeviceMeshShaderPropertiesEXT& mesh_limits() const noexcept { return mesh_limits_; }
     [[nodiscard]] bool multi_draw_indirect() const noexcept {
         return multi_draw_indirect_;
     }
@@ -92,6 +94,8 @@ public:
 
 private:
   bool indirect_first_instance_ = false;
+  bool mesh_shaders_enabled_ = false;
+  VkPhysicalDeviceMeshShaderPropertiesEXT mesh_limits_{};
   bool multi_draw_indirect_ = false;
   bool indirect_count_ = false;
   bool fill_mode_non_solid_ = false;
@@ -104,7 +108,7 @@ private:
   void create_debug_messenger();
   void create_surface(SDL_Window *window);
   void select_physical_device();
-  void create_device();
+  void create_device(bool request_mesh_shaders);
   void create_allocator();
 
   [[nodiscard]] QueueFamilySelection find_queue_families(VkPhysicalDevice device) const;

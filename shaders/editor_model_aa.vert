@@ -1,5 +1,21 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#ifdef NANE_MESH_STAGE
+#extension GL_EXT_mesh_shader : require
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#extension GL_ARB_shader_draw_parameters : require
+#include "model_meshlet_layout.glsl"
+#define MODEL_VARYING(index)
+#define MODEL_FLAT_VARYING(index)
+#define MODEL_CLIP clipPosition
+#define MODEL_INSTANCE instanceIndex
+#else
+#define MODEL_VARYING(index) layout(location = index) out
+#define MODEL_FLAT_VARYING(index) layout(location = index) flat out
+#define MODEL_CLIP gl_Position
+#define MODEL_INSTANCE gl_InstanceIndex
+#endif
 #include "visibility_layout.glsl"
 #include "pbr_material.glsl"
 #include "lod_fade.glsl"
@@ -21,48 +37,34 @@ layout(set = 0, binding = 0, std140) uniform FrameUniforms
     mat4 previousUnjitteredViewProjection;
 } frame;
 
-// This must stay ABI-compatible with the host's 144-byte RuntimeGpuInstance.
-struct EditorInstanceData
-{
-    vec4 modelRow0;
-    vec4 modelRow1;
-    vec4 modelRow2;
-    vec4 baseColor;
-    vec4 materialParameters;
-    float indexOfRefraction; uint shadingModel; uint subsurfaceProfile; float subsurfaceStrength;
-    vec4 previousRow0;
-    vec4 previousRow1;
-    vec4 previousRow2;
-};
+#include "model_instance_data.glsl"
 
-layout(set = 0, binding = 1, std430) readonly buffer InstanceBuffer
-{
-    EditorInstanceData instances[];
-};
-
-layout(location = 0) in vec3 inPosition;
 layout(set = 0, binding = 5, std430) readonly buffer VisibilityBuffer
 {
     uint visibilityCounters[kVisibilityCounters];
     uint visibleIndices[];
 };
+
+#ifndef NANE_MESH_STAGE
+layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUv;
 layout(location = 3) in vec4 inTangent;
 layout(location = 4) in vec3 inPreviousPosition;
+#endif
 
 // Locations 0..7 intentionally match editor_scene_aa.vert.
-layout(location = 0) out vec3 outWorldNormal;
-layout(location = 1) out vec4 outBaseColor;
-layout(location = 2) flat out uint outInstanceIndex;
-layout(location = 3) out vec4 outShadowPosition;
-layout(location = 4) out vec4 outCurrentClip;
-layout(location = 5) out vec4 outPreviousClip;
-layout(location = 6) out vec3 outWorldPosition;
-layout(location = 7) out vec4 outMaterialParameters;
-layout(location = 8) out vec2 outUv;
-layout(location = 9) out vec3 outWorldTangent;
-layout(location = 10) out vec3 outWorldBitangent;
+MODEL_VARYING(0) vec3 outWorldNormal;
+MODEL_VARYING(1) vec4 outBaseColor;
+MODEL_FLAT_VARYING(2) uint outInstanceIndex;
+MODEL_VARYING(3) vec4 outShadowPosition;
+MODEL_VARYING(4) vec4 outCurrentClip;
+MODEL_VARYING(5) vec4 outPreviousClip;
+MODEL_VARYING(6) vec3 outWorldPosition;
+MODEL_VARYING(7) vec4 outMaterialParameters;
+MODEL_VARYING(8) vec2 outUv;
+MODEL_VARYING(9) vec3 outWorldTangent;
+MODEL_VARYING(10) vec3 outWorldBitangent;
 
 vec3 safeNormalize(vec3 value, vec3 fallback)
 {
@@ -74,19 +76,27 @@ vec3 safeNormalize(vec3 value, vec3 fallback)
     return value * inversesqrt(lengthSquared);
 }
 
-layout(location = 11) flat out float outDielectricF0;
-layout(location = 12) flat out uint outMaterialModel;
-layout(location = 13) flat out uint outLodToken;
-layout(location = 14) flat out uint outSubsurfaceProfile;
-layout(location = 15) flat out float outSubsurfaceStrength;
+MODEL_FLAT_VARYING(11) float outDielectricF0;
+MODEL_FLAT_VARYING(12) uint outMaterialModel;
+MODEL_FLAT_VARYING(13) uint outLodToken;
+MODEL_FLAT_VARYING(14) uint outSubsurfaceProfile;
+MODEL_FLAT_VARYING(15) float outSubsurfaceStrength;
 
 // Identical clip depth across the depth-only and EQUAL color pipelines.
+#ifdef NANE_MESH_STAGE
+#define NANE_MESH_TEMPORAL 1
+#include "model_mesh_surface.glsl"
+void shadeMeshVertex(uint lane, uint instanceIndex, vec3 inPosition, vec3 inNormal, vec2 inUv, vec4 inTangent)
+{
+    vec4 clipPosition;
+    vec3 inPreviousPosition = inPosition;
+#else
 invariant gl_Position;
-
 void main()
 {
+#endif
     const uint token = frame.globalRotation.x > 0.5
-        ? visibleIndices[gl_InstanceIndex] : gl_InstanceIndex;
+        ? visibleIndices[MODEL_INSTANCE] : MODEL_INSTANCE;
     const uint sourceIndex = lodSource(token);
     const EditorInstanceData instance = instances[sourceIndex];
     outLodToken = modelCoverageToken(token, instance.materialParameters.w);
@@ -199,7 +209,7 @@ void main()
 
     vec4 vertexBaseColor = instance.baseColor;
     vec4 vertexMaterialParameters = materialParameters;
-    gl_Position = frame.viewProjection * world;
+    MODEL_CLIP = frame.viewProjection * world;
     if (shadingModel == 4u)
     {
         if (inUv.x >= 1.0)
@@ -245,15 +255,15 @@ void main()
                     vec3(1.0, 0.0, 0.0));
 
             const vec4 clipSide4 = frame.viewProjection * vec4(sideWorld, 0.0);
-            const vec2 ndcPos = gl_Position.xy / max(abs(gl_Position.w), 1.0e-4);
+            const vec2 ndcPos = MODEL_CLIP.xy / max(abs(MODEL_CLIP.w), 1.0e-4);
             const vec2 sidePxVec =
-                ((clipSide4.xy - ndcPos * clipSide4.w) / max(abs(gl_Position.w), 1.0e-4))
+                ((clipSide4.xy - ndcPos * clipSide4.w) / max(abs(MODEL_CLIP.w), 1.0e-4))
                 * vec2(viewportWidth, viewportHeight) * 0.5;
             const float sidePxPerMeter = length(sidePxVec);
             const float trueHalfWidthPx = halfWidthModel * modelScale * sidePxPerMeter;
             const float minHalfWidthPx = 0.72;
             const float sideSign = (sourceTangent.w < 0.0 ? -1.0 : 1.0);
-            if (trueHalfWidthPx < minHalfWidthPx && gl_Position.w > 1.0e-4)
+            if (trueHalfWidthPx < minHalfWidthPx && MODEL_CLIP.w > 1.0e-4)
             {
                 vec2 expandDirPx = vec2(0.0);
                 if (sidePxPerMeter > 1.0e-4)
@@ -264,7 +274,7 @@ void main()
                 {
                     const vec4 clipTang4 = frame.viewProjection * vec4(worldTangent, 0.0);
                     const vec2 tangPxVec =
-                        ((clipTang4.xy - ndcPos * clipTang4.w) / gl_Position.w)
+                        ((clipTang4.xy - ndcPos * clipTang4.w) / MODEL_CLIP.w)
                         * vec2(viewportWidth, viewportHeight) * 0.5;
                     const float tangPxLen = length(tangPxVec);
                     if (tangPxLen > 1.0e-5)
@@ -272,9 +282,9 @@ void main()
                         expandDirPx = vec2(-tangPxVec.y, tangPxVec.x) / tangPxLen;
                     }
                 }
-                gl_Position.xy += expandDirPx
+                MODEL_CLIP.xy += expandDirPx
                     * (sideSign * (minHalfWidthPx - trueHalfWidthPx) * 2.0
-                       / vec2(viewportWidth, viewportHeight) * gl_Position.w);
+                       / vec2(viewportWidth, viewportHeight) * MODEL_CLIP.w);
             }
             vertexBaseColor = vec4(
                 instance.baseColor.rgb,
@@ -320,4 +330,11 @@ void main()
         outWorldNormal = cross(column0, column1) * orientation;
         outShadowPosition = impostorDepthRay;
     }
+#ifdef NANE_MESH_STAGE
+    gl_MeshVerticesEXT[lane].gl_Position = clipPosition;
+    writeMeshSurface(lane, sourceIndex);
+#endif
 }
+#ifdef NANE_MESH_STAGE
+#include "model_meshlet_main.glsl"
+#endif

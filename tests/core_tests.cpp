@@ -2420,7 +2420,9 @@ int main() {
             local["nodes"][5]["kind"] = "stream";
             local["lod_error_pixels"] = 4.75;
             local["spherical_impostors"] = true;
+            local["impostor_diameter_pixels"] = 120.F;
             local["vegetation_aa"] = true;
+            local["foliage_alpha"] = {{"mode", "distance"}, {"distance_m", 135.F}};
             local["nodes"][5].erase("ocean");
             local["nodes"][5]["water"] = {{"sound_volume",0.23}, {"bend",-0.8}, {"flow_speed",2.1}};
             { std::ofstream output(invalid_material_file); output << local; }
@@ -2429,7 +2431,10 @@ int main() {
             expect(nane::load_scene_file(invalid_material_file,stream_scene,error) &&
                    nane::save_scene_file(stream_scene,invalid_material_file,error) &&
                    nane::load_scene_file(invalid_material_file,stream_scene,error), "stream scene round-trips");
-            expect(stream_scene.spherical_impostors, "saved spherical impostors round-trip");
+            expect(stream_scene.spherical_impostors && stream_scene.impostor_diameter_pixels == 120.F,
+                   "saved spherical impostors and switch diameter round-trip");
+            expect(stream_scene.foliage_alpha == nane::FoliageAlphaSettings{nane::FoliageAlphaMode::distance, 135.F},
+                   "saved leaf alpha mode and distance round-trip");
             expect(stream_scene.vegetation_aa, "saved vegetation AA round-trips");
             expect(stream_scene.lod_error_pixels == 4.75F, "saved polygon reduction round-trips");
             stream_scene.build_node_records(water_records);
@@ -2443,6 +2448,22 @@ int main() {
             nane::SceneDocument legacy_scene;
             expect(nane::load_scene_file(invalid_material_file, legacy_scene, error),
                    "legacy ocean without settings still loads");
+            expect(legacy_scene.impostor_diameter_pixels == 48.F, "legacy scenes use the original impostor switch diameter");
+            expect(legacy_scene.foliage_alpha == nane::FoliageAlphaSettings{}, "legacy scenes use the authored leaf alpha mask");
+            for (const nlohmann::json& invalid : {nlohmann::json{{"mode", "typo"}}, nlohmann::json{{"mode", "distance"}, {"distance_m", 0}}}) {
+                auto bad = legacy;
+                bad["foliage_alpha"] = invalid;
+                { std::ofstream output(invalid_material_file); output << bad; }
+                expect(!nane::load_scene_file(invalid_material_file, legacy_scene, error) &&
+                       legacy_scene.foliage_alpha == nane::FoliageAlphaSettings{}, "invalid foliage alpha settings are rejected transactionally");
+            }
+            for (const auto& invalid : {nlohmann::json(7), nlohmann::json(257), nlohmann::json("48")}) {
+                auto bad = legacy;
+                bad["impostor_diameter_pixels"] = invalid;
+                { std::ofstream output(invalid_material_file); output << bad; }
+                expect(!nane::load_scene_file(invalid_material_file, legacy_scene, error) &&
+                       legacy_scene.impostor_diameter_pixels == 48.F, "invalid impostor diameter is rejected transactionally");
+            }
             std::vector<nane::SceneNodeRecord> legacy_records;
             legacy_scene.build_node_records(legacy_records);
             expect(legacy_records.size() == 6 && legacy_records[5].value.ocean == nane::OceanSettings{},

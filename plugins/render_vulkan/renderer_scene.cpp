@@ -61,6 +61,14 @@ void VulkanRenderer::set_visibility_settings(VisibilitySettings settings) noexce
                                    : 1.0F;
     settings.cluster_error_pixels = valid_lod_error_pixels(settings.cluster_error_pixels)
         ? settings.cluster_error_pixels : 1.0F;
+    if (!valid_impostor_diameter_pixels(settings.impostor_diameter_pixels))
+        settings.impostor_diameter_pixels = default_impostor_diameter_pixels;
+    if (!valid_foliage_alpha_distance(settings.foliage_alpha.distance_m))
+        settings.foliage_alpha.distance_m = FoliageAlphaSettings{}.distance_m;
+    const auto& previous_alpha = visibility_settings_.foliage_alpha;
+    if (settings.foliage_alpha.mode != previous_alpha.mode ||
+        (settings.foliage_alpha.mode == FoliageAlphaMode::distance && settings.foliage_alpha.distance_m != previous_alpha.distance_m))
+        invalidate_temporal_history();
     visibility_settings_ = settings;
     hiz_valid_ = false;
     packet_document_revision_ = 0;
@@ -500,7 +508,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
                 unsigned coverage = 0;
                 if (scene_impostors_fit_ && visibility_settings_.spherical_impostors && visibility_settings_.lod && depth > 0.F) {
                     const float diameter = 2.F * radius * focal_pixels;
-                    const float limit = depth * spherical_impostor_diameter_pixels;
+                    const float limit = depth * visibility_settings_.impostor_diameter_pixels;
                     if (!fade_enabled) coverage = diameter <= limit ? 254U : 0U;
                     else if (diameter <= .875F * limit) coverage = 254U;
                     else if (diameter < 1.125F * limit)

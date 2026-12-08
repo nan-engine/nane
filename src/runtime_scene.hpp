@@ -1,4 +1,5 @@
 #pragma once
+#include "foliage_alpha.hpp"
 #include "model_lod_limits.hpp"
 
 #include "scene_document.hpp"
@@ -70,9 +71,9 @@ struct VisibilitySettings {
     bool cpu_hierarchy = false;
     bool spherical_impostors = false;
     float cluster_error_pixels = 1.0F;
+    float impostor_diameter_pixels = default_impostor_diameter_pixels;
+    FoliageAlphaSettings foliage_alpha{};
 };
-// Midpoint of the mesh-to-impostor handoff, in projected pixels.
-inline constexpr float spherical_impostor_diameter_pixels = 48.F;
 struct VisibilityStatistics {
     std::uint32_t submitted = 0, visible = 0, frustum_rejected = 0, occlusion_rejected = 0;
     std::array<std::uint32_t, model_lod_count> lod_instances{};

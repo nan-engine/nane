@@ -5,6 +5,7 @@
 #define NANE_SURFACE_SHADOW_EXPLICIT_LOD 1
 #endif
 #define NANE_TIDAL_SURFACES 1
+#define NANE_FOLIAGE_ALPHA_DISTANCE 1
 #include "surface_lighting_common.glsl"
 #include "tidal_surface.glsl"
 #if defined(NANE_TRANSPARENT_PASS)
@@ -24,6 +25,11 @@ layout(early_fragment_tests) in;
 
 layout(constant_id = 8) const bool useAlphaToCoverage = false;
 
+#ifdef NANE_MESH_FRAGMENT
+#include "model_instance_data.glsl"
+#include "model_mesh_surface.glsl"
+vec4 inBaseColor;
+#else
 // Locations 0..5 (non-temporal) and 0..7 (temporal) intentionally match
 // scene.frag / scene_aa.frag's vertex interface.
 layout(location = 0) in vec3 inWorldNormal;
@@ -51,6 +57,7 @@ layout(location = 12) flat in uint inMaterialModel;
 layout(location = 13) flat in uint inLodToken;
 layout(location = 14) flat in uint inSubsurfaceProfile;
 layout(location = 15) flat in float inSubsurfaceStrength;
+#endif
 
 // Base color uses an sRGB image view so Vulkan performs the transfer-function
 // decode. Normal maps use linear views, including signed BC5.
@@ -128,6 +135,15 @@ vec3 sampleWorldNormal(vec2 uvDx, vec2 uvDy, bool foliage, out float mapVariance
 
 void main()
 {
+#ifdef NANE_MESH_FRAGMENT
+    const uint sourceIndex = meshMaterial.x & 0x1ffffu;
+    const vec4 material = instances[sourceIndex].materialParameters;
+    const vec4 color = instances[sourceIndex].baseColor;
+    const bool shellDepth = (meshMaterial.x & (1u << 23u)) != 0u;
+    const vec4 inMaterialParameters = shellDepth ? material : vec4(material.x, meshAux.yzw);
+    inBaseColor = vec4(color.rgb, shellDepth ? color.a : meshAux.x);
+    const uint inInstanceIndex = uint(material.w);
+#endif
     const uint model = opaqueSkinClass == regularOpaqueClass ? 0u :
         (opaqueSkinClass == skinOpaqueClass ? 2u : inMaterialModel);
     const uint profile = opaqueSkinClass == regularOpaqueClass ? 0u :
@@ -215,7 +231,7 @@ void main()
     // On a minified leaf card a large UV derivative is the real pixel footprint.
     // Use the same gradients as the cutout depth and shadow passes.
     const bool filteredDetail = (pushConstants.padding & kMaterialDetailAaBit) != 0u;
-    const bool correctWrap = !filteredDetail && (pushConstants.padding & kMaterialAlphaMaskBit) == 0u;
+    const bool correctWrap = !filteredDetail && (pushConstants.padding & (kMaterialAlphaMaskBit | kFoliageCardBit)) == 0u;
     const bool wrapJumpX =
         correctWrap && inUnitUv && dot(dWorldDx, dWorldDx) < 0.01 &&
         (abs(rawUvDx.x) > 0.50 || abs(rawUvDx.y) > 0.50);
@@ -286,6 +302,7 @@ void main()
     const vec4 sampledBaseColor =
         textureGrad(materialBaseColorTexture, inUv, uvDx, uvDy);
     const vec4 baseColor = sampledBaseColor * inBaseColor;
+    const bool useMask = materialUsesAlpha(pushConstants.padding, inWorldPosition, frame.cameraPosition.xyz, frame.foliageAlphaDistanceSquared);
     float cutoutCoverage = baseColor.a;
     if (useAlphaToCoverage && (pushConstants.padding & kMaterialAlphaMaskBit) != 0u) {
         // MSAA samples represent coverage of the authored isocontour. Raw
@@ -295,7 +312,7 @@ void main()
     }
 #if !defined(NANE_OPAQUE_EARLY_Z) && !defined(NANE_TRANSPARENT_PASS)
     if (!lodKeep(inLodToken, uvec2(gl_FragCoord.xy))) discard;
-    if (model != 4u && !materialKeepsAlpha(pushConstants.padding, baseColor.a)) discard;
+    if (useMask && model != 4u && !materialKeepsAlpha(pushConstants.padding, baseColor.a)) discard;
 #endif
 
     const float kHairOpaqueCoreThreshold = 0.78;
@@ -444,7 +461,7 @@ void main()
     // Negative HDR alpha is reserved for selected visible surfaces on the 1x
     // spatial path. MSAA alpha-to-coverage and temporal inputs keep normal alpha.
     const float opaqueOutputAlpha = (pushConstants.padding & kMaterialLocalResolveBit) != 0u ? -1.0 :
-        ((pushConstants.padding & kMaterialAlphaMaskBit) != 0u)
+        useMask
             ? cutoutCoverage
             : 1.0;
     writeLitSurface(

@@ -95,13 +95,53 @@ struct HizPushConstants {
 static_assert(sizeof(HizPushConstants) == 16);
 } // namespace
 
+void VulkanRenderer::draw_meshlets(VkCommandBuffer command, const GpuVisibilityFrame& frame,
+                                  const EditorModelDraw& draw, std::size_t draw_index,
+                                  bool single_lod, std::size_t lod_band) {
+    const auto& asset = editor_model_assets_[draw.asset_index];
+    const auto& part = asset.submeshes[draw.submesh_index];
+    const auto tail = visibility_commands_.size() * sizeof(VkDrawIndexedIndirectCommand);
+    struct MeshPush {
+        VkDeviceAddress vertices, topology;
+        std::array<std::uint32_t, model_lod_count> first_words;
+        std::uint32_t first_instance, instance_stride, vertex_stride_words, first_lod;
+        VkDeviceAddress frustum;
+    } push{asset.vertex_address, asset.meshlet_address, {}, draw.first_instance,
+           static_cast<std::uint32_t>(scene_metadata_.size()), static_cast<std::uint32_t>(model_vertex_stride_ / 4U), 0U};
+    static_assert(sizeof(MeshPush) == 64 && model_lod_count == 6);
+    if (visibility_settings_.frustum && !(draw.coverage & material_grass_wind_bit) &&
+        part.material.model != MaterialModel::gpu_grass && part.material.model != MaterialModel::strand_hair)
+        push.frustum = frame.mesh_view_address;
+    for (std::size_t lod = 0; lod < model_lod_count; ++lod)
+        push.first_words[lod] = part.meshlet_lods[lod].first_word;
+    auto first = single_lod ? lod_band : 0U;
+    auto end = single_lod ? first + 1U : model_lod_count;
+    while (first < end && !part.meshlet_lods[first].count) ++first;
+    while (end > first && !part.meshlet_lods[end-1].count) --end;
+    while (first < end) {
+        const auto count = context_->multi_draw_indirect() ? static_cast<unsigned>(end - first) : 1U;
+        push.first_lod = static_cast<unsigned>(first);
+        // The shadow matrix and mesh constants reuse offset 16 in the shared graphics layout.
+        vkCmdPushConstants(command, pipeline_layout_, VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_VERTEX_BIT |
+            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, 16U, sizeof(push), &push);
+        const auto slot = (draw_index + 2U) * model_lod_count + first;
+        vkCmdDrawMeshTasksIndirectEXT(command, frame.indirect.handle(), tail + slot * sizeof(VkDrawMeshTasksIndirectCommandEXT),
+                                      count, sizeof(VkDrawMeshTasksIndirectCommandEXT));
+        ++mesh_draws_;
+        if (asset.meshlet_terrain) ++mesh_terrain_draws_;
+        first += count;
+    }
+}
+
 void VulkanRenderer::create_gpu_visibility() {
     if (!authored_scene_enabled_) {
         return;
     }
     const auto source_capacity = scene_draw_capacity_;
     const auto group_capacity = std::size_t{source_capacity} + 1U;
-    const VkDeviceSize command_capacity = group_capacity * model_lod_count * sizeof(VkDrawIndexedIndirectCommand);
+    const auto command_stride = sizeof(VkDrawIndexedIndirectCommand) +
+        (mesh_shader_mode_ == MeshShaderMode::off ? 0U : sizeof(VkDrawMeshTasksIndirectCommandEXT));
+    const VkDeviceSize command_capacity = group_capacity * model_lod_count * command_stride;
     const auto groups_offset = group_staging_offset(source_capacity);
     const auto commands_offset = command_staging_offset(source_capacity);
     const VkDeviceSize visible_capacity = visibility_header_bytes +
@@ -220,6 +260,13 @@ void VulkanRenderer::create_gpu_visibility() {
         context_->device(), pipeline_cache_, 1, &scatter_pipeline, nullptr,
         visibility_scatter_pipeline_.put(context_->device(), vkDestroyPipeline)));
 
+    if (mesh_shader_mode_ != MeshShaderMode::off && command_capacity <= limits.maxStorageBufferRange) {
+        const auto shader_module = load_shader("mesh_visibility_commands.comp.spv");
+        auto mesh_pipeline = pipeline;
+        mesh_pipeline.stage.module = shader_module.get();
+        VK_CHECK(vkCreateComputePipelines(context_->device(), pipeline_cache_, 1, &mesh_pipeline, nullptr,
+            mesh_commands_pipeline_.put(context_->device(), vkDestroyPipeline)));
+    }
     std::array<VkDescriptorSetLayoutBinding, 6> shadow_bindings{};
     for (unsigned i = 0; i < shadow_bindings.size(); ++i) {
         shadow_bindings[i] = {.binding = i,
@@ -347,8 +394,13 @@ void VulkanRenderer::create_gpu_visibility() {
         device_buffer(f.metadata, groups_offset, storage, "GPU visibility source bounds");
         device_buffer(f.groups, group_capacity * sizeof(VisibilityGroup), storage,
                       "GPU visibility draw groups");
-        mapped_buffer(f.uniform, sizeof(VisibilityUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        const VkBufferUsageFlags address_usage = mesh_commands_pipeline_.get() ? VkBufferUsageFlags{VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT} : 0U;
+        mapped_buffer(f.uniform, sizeof(VisibilityUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | address_usage,
                       "GPU visibility uniforms");
+        if (address_usage) {
+            const VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, f.uniform.handle()};
+            f.mesh_view_address = vkGetBufferDeviceAddress(context_->device(), &address);
+        }
         mapped_buffer(f.shadow_uniform, sizeof(ShadowVisibilityUniforms),
                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, "GPU shadow visibility uniforms");
         mapped_buffer(f.staging, commands_offset + command_capacity,
@@ -489,6 +541,8 @@ void VulkanRenderer::destroy_gpu_visibility() noexcept {
     shadow_visibility_layout_.reset();
 
     visibility_scatter_pipeline_.reset();
+    mesh_commands_pipeline_.reset();
+    mesh_commands_.clear();
     visibility_prefix_pipeline_.reset();
     visibility_binned_pipeline_.reset();
     visibility_pipeline_.reset();
@@ -860,7 +914,7 @@ void VulkanRenderer::record_shadow_visibility(VkCommandBuffer command, FrameCont
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U,
             cmd_bytes);
-    barrier(command, f.visible.handle(), VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+    barrier(command, f.visible.handle(), model_shader_stages(),
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, shadow_visible_offset, shadow_visible_bytes);
 
@@ -871,7 +925,7 @@ void VulkanRenderer::record_shadow_visibility(VkCommandBuffer command, FrameCont
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
             VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, 0U, cmd_bytes);
     barrier(command, f.visible.handle(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, model_shader_stages(),
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT, shadow_visible_offset, shadow_visible_bytes);
     if (cluster_stride_words_)
         for (unsigned c = 0; c < cascades; ++c)
@@ -911,6 +965,28 @@ void VulkanRenderer::build_gpu_visibility_scene(std::uint32_t plane_count, std::
         const bool skinned = draw.uses_skinned_pool && !editor_model_assets_[draw.asset_index].skinned_lods;
         group(draw.first_instance, draw.instance_count, draw.vertex_offset, tessellated || skinned,
               model_visibility_group(mesh.lod_count, mesh.lod_first, mesh.lod_error, skinned), mesh.lod_sphere, mesh.impostor_sphere);
+    }
+    mesh_commands_.clear();
+    if (mesh_commands_pipeline_.get() && !cluster_lod_enabled_) {
+        const auto& limits = context_->mesh_limits();
+        for (std::size_t i = 0; i < editor_model_draws_.size(); ++i) {
+            auto& draw = editor_model_draws_[i];
+            const auto& asset = editor_model_assets_[draw.asset_index];
+            const auto& part = asset.submeshes[draw.submesh_index];
+            const bool dynamic_shell = (draw.coverage & material_impostor_lighting_bit) &&
+                ((draw.coverage & material_grass_wind_bit) || part.material.model == MaterialModel::gpu_grass ||
+                 part.material.model == MaterialModel::strand_hair);
+            draw.mesh_shader_eligible = asset.meshlet_address && !dynamic_shell && !draw.uses_skinned_pool && !draw.vertex_offset &&
+                draw.instance_count <= limits.maxMeshWorkGroupCount[1] &&
+                std::ranges::all_of(part.meshlet_lods, [&](auto range) {
+                    return range.count <= limits.maxMeshWorkGroupCount[0] &&
+                           std::uint64_t{range.count} * draw.instance_count <= limits.maxMeshWorkGroupTotalCount;
+                });
+            if (!draw.mesh_shader_eligible) continue;
+            if (mesh_commands_.empty()) mesh_commands_.resize(visibility_commands_.size());
+            for (std::size_t lod = 0; lod < model_lod_count; ++lod)
+                mesh_commands_[(i+2U)*model_lod_count+lod] = {part.meshlet_lods[lod].count, 0U, 1U};
+        }
     }
     if (cluster_lod_enabled_) build_cluster_scene();
     std::fill(node_record_heads_.begin(), node_record_heads_.end(), UINT32_MAX);
@@ -1216,12 +1292,12 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
          occlusion_flags,
          unsigned(visibility_settings_.lod) |
              (fade_enabled ? (unsigned(lod_fade_pattern_) << 1U) : 0U) |
-             (binned ? (8U | (command_count << 4U)) : 0U)},
+             (binned ? 8U : 0U) | ((binned || !mesh_commands_.empty()) ? command_count << 4U : 0U)},
         grid.depths(),
         frustum.covered_region() ? glm::vec4(frustum.covered_region()->center, 1.F) : glm::vec4(0),
         {frustum.covered_region() ? frustum.covered_region()->extent : glm::vec3(0),
          scene_impostors_fit_ && visibility_settings_.spherical_impostors && visibility_settings_.lod
-             ? (lod_fade_pattern_ == LodFadePattern::off ? -spherical_impostor_diameter_pixels : spherical_impostor_diameter_pixels)
+             ? (lod_fade_pattern_ == LodFadePattern::off ? -visibility_settings_.impostor_diameter_pixels : visibility_settings_.impostor_diameter_pixels)
              : 0.F}};
     if (!gpu_visibility_bypassed_) {
         frames_[frame_index_].visibility.uniform.write(std::as_bytes(std::span{&uniform, 1}));
@@ -1262,7 +1338,7 @@ void VulkanRenderer::upload_gpu_scene_records(VkCommandBuffer command, FrameCont
                         static_cast<unsigned>(record_copies_.size()), record_copies_.data());
         barrier(command, frame.scene_instance_buffer.handle(), VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                 VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+                VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | instance_shader_stages(),
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     }
     for (auto i : f.dirty_records) {
@@ -1289,7 +1365,10 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
         if (cluster_stride_words_) upload_cluster_scene(f);
         f.staging.write(std::as_bytes(std::span{visibility_sources_}), metadata_offset);
         f.staging.write(std::as_bytes(std::span{visibility_groups_}), groups_offset);
-        f.staging.write(std::as_bytes(std::span{visibility_commands_}), commands_offset);
+        const auto indexed = std::as_bytes(std::span{visibility_commands_});
+        f.staging.write(indexed, commands_offset);
+        if (!mesh_commands_.empty())
+            f.staging.write(std::as_bytes(std::span(mesh_commands_)), commands_offset + indexed.size());
         const VkBufferCopy metadata{metadata_offset, 0,
                                     visibility_sources_.size() * sizeof(VisibilitySource)};
         const VkBufferCopy groups{groups_offset, 0,
@@ -1357,7 +1436,9 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
         visibility_header_bytes + scratch_offset(scene_metadata_.size()) * sizeof(std::uint32_t);
     const VkDeviceSize scratch_bytes =
         4ULL * VkDeviceSize{scene_metadata_.size()} * sizeof(std::uint32_t);
-    const VkBufferCopy commands{commands_offset, 0, commands_bytes};
+    const auto mesh_bytes = mesh_drawing_enabled_ ? mesh_commands_.size() * sizeof(VkDrawMeshTasksIndirectCommandEXT) : 0U;
+    const auto all_commands_bytes = commands_bytes + mesh_bytes;
+    const VkBufferCopy commands{commands_offset, 0, all_commands_bytes};
     vkCmdCopyBuffer(command, f.staging.handle(), f.indirect.handle(), 1, &commands);
     vkCmdFillBuffer(command, f.visible.handle(), 0, visibility_header_bytes, 0);
     if (binned) {
@@ -1366,9 +1447,9 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
     barrier(command, f.indirect.handle(), VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U,
-            commands_bytes);
+            all_commands_bytes);
     barrier(command, f.visible.handle(),
-            VK_PIPELINE_STAGE_2_TRANSFER_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+            VK_PIPELINE_STAGE_2_TRANSFER_BIT | model_shader_stages(),
             VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -1431,12 +1512,19 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
     }
     barrier(command, f.visible.handle(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            model_shader_stages() | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT, 0U,
             main_visible_bytes);
-    barrier(command, f.indirect.handle(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
-            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, 0U, commands_bytes);
+    if (mesh_bytes) {
+        barrier(command, f.indirect.handle(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_READ_BIT, 0U, commands_bytes);
+        vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, mesh_commands_pipeline_.get());
+        vkCmdDispatch(command, (static_cast<unsigned>(mesh_commands_.size()) + 63U) / 64U, 1, 1);
+    }
+    barrier(command, f.indirect.handle(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT,
+            VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT, 0U, all_commands_bytes);
     if (cluster_stride_words_) select_clusters(command, f, 0);
     const VkBufferCopy counters{0, 0, visibility_header_bytes};
     vkCmdCopyBuffer(command, f.visible.handle(), f.readback.handle(), 1, &counters);

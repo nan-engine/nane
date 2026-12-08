@@ -45,6 +45,7 @@ static_assert(sizeof(VisibilitySource) == 32 && offsetof(VisibilityGroup, lod_sp
 static_assert(offsetof(VisibilityUniforms, grid) == 288);
 static_assert(sizeof(ShadowVisibilityUniforms) == 432);
 struct GpuVisibilityFrame {
+    VkDeviceAddress mesh_view_address = 0;
     GpuBuffer visible, indirect, metadata, groups, uniform, staging, readback;
     GpuBuffer shadow_indirect, shadow_uniform;
     GpuBuffer cluster_nodes, cluster_groups;

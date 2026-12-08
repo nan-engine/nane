@@ -404,6 +404,12 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
             result.options.cluster_error_pixels = static_cast<float>(pixels);
             continue;
         }
+        if (argument.name == "--mesh-shaders") {
+            if (!take_value(argument, index, argc, argv, value, result.error)) return result;
+            result.options.mesh_shaders = parse_mesh_shader_mode(value);
+            if (!result.options.mesh_shaders) { result.error = invalid_value(argument.name, value); return result; }
+            continue;
+        }
         if (argument.name == "--spherical-impostors") {
             if (!take_value(argument, index, argc, argv, value, result.error)) return result;
             if (value != "on" && value != "off") { result.error = invalid_value(argument.name, value); return result; }
@@ -1224,6 +1230,7 @@ std::string cli_usage(std::string_view executable_name) {
                   "  --cpu-culling MODE      linear, hierarchy (CPU frustum; default: linear)\n"
                   "  --cluster-error PIXELS  Cluster screen error, 0.1..8 (default: project or 1)\n"
                   "  --wireframe             Start with triangle edges over the scene (F4 toggles)\n"
+                  "  --mesh-shaders off|vegetation|terrain|on  Mesh shading for authored vegetation and landscape (default: project/off)\n"
                   "  --spherical-impostors on|off  Baked distant trees in mesh and cluster modes (default: scene/off)\n"
                   "  --geometry-lod MODE     mesh or cluster (default: project)\n"
                   "  --lod on|off            Screen-error mesh/terrain LOD (default: on)\n"

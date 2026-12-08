@@ -34,6 +34,7 @@
 namespace nane {
 
 class Renderer;
+struct VisibilitySettings;
 class EditorAgents;
 class AssetImportWorker;
 struct AssetImportUiState;
@@ -235,6 +236,8 @@ public:
     [[nodiscard]] bool scene_is_dirty(
         const SceneDocument& scene) const noexcept;
     void checkpoint_scene(const SceneDocument& scene);
+    void commit_foliage_alpha(SceneDocument& scene, FoliageAlphaSettings settings);
+    void commit_tree_impostors(SceneDocument& scene, const VisibilitySettings& settings);
     void set_vegetation_aa(SceneDocument& scene, Renderer& renderer, bool enabled);
     void start_agent_host();
     void tick_agents(SceneDocument& scene);

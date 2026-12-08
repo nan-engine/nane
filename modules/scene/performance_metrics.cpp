@@ -527,6 +527,15 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     append_key(output, "model_vertex_format_actual");
     append_json_string(output, result.model_vertex_format_actual);
     output.append(",\n");
+    append_key(output, "mesh_shaders");
+    append_json_string(output, result.mesh_shaders);
+    output.append(",\n");
+    append_key(output, "mesh_shader_draws");
+    append_json_number(output, result.mesh_shader_draws);
+    output.append(",\n");
+    append_key(output, "mesh_shader_terrain_draws");
+    append_json_number(output, result.mesh_shader_terrain_draws);
+    output.append(",\n");
     append_key(output, "gpu_grass_instances");
     append_json_u64(output, result.gpu_grass_instances);
     output.append(",\n");

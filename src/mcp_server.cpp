@@ -1,4 +1,5 @@
 #include "mcp_server.hpp"
+#include "model_lod_limits.hpp"
 #include "weather_json.hpp"
 #include "water_json.hpp"
 #include "vegetation_layer.hpp"
@@ -44,7 +45,7 @@ using namespace std::chrono_literals;
 
 constexpr std::string_view protocol_version{"2025-11-25"};
 constexpr std::size_t maximum_input_message_bytes = 1024U * 1024U;
-constexpr std::array<std::string_view, 35> runtime_tool_names{
+constexpr std::array<std::string_view, 37> runtime_tool_names{
     "weather.get", "weather.set", "weather.simulate",
     "debug.get_capabilities",
     "debug.get_state",
@@ -65,9 +66,11 @@ constexpr std::array<std::string_view, 35> runtime_tool_names{
     "render.set_motion_blur",
     "render.set_anti_aliasing",
     "render.set_vegetation_aa",
+    "render.set_mesh_shaders",
     "render.set_depth_prepass",
     "render.set_lod_fade",
     "render.set_spherical_impostors",
+    "render.set_foliage_alpha",
     "test.set_roof",
     "render.set_present_mode",
     "window.set_fullscreen",
@@ -89,6 +92,9 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "render.set_motion_blur",
     "render.set_anti_aliasing",
     "render.set_vegetation_aa",
+    "render.set_mesh_shaders",
+    "render.set_spherical_impostors",
+    "render.set_foliage_alpha",
     "editor.get_state",
     "editor.renderer.set_geometry_lod",
     "editor.selection.set",
@@ -431,6 +437,26 @@ void append_weather_tools(Json& tools) {
             {"day_seconds", {{"type","number"},{"minimum",1},{"maximum",864000}}}}), false, false, true));
 }
 
+[[nodiscard]] Json foliage_alpha_tool() {
+    return tool_definition(
+        "render.set_foliage_alpha", "Set leaf alpha mask",
+        "Control leaf card coverage in camera and shadow passes. Distance is measured from the camera in meters.",
+        object_schema(Json{{"mode", {{"type", "string"}, {"enum", {"always", "distance", "off"}}}},
+                           {"distance_m", {{"type", "number"}, {"minimum", min_foliage_alpha_distance_m},
+                                           {"maximum", max_foliage_alpha_distance_m}}}}, Json::array({"mode"})),
+        false, false, true);
+}
+
+[[nodiscard]] Json spherical_impostors_tool() {
+    return tool_definition(
+        "render.set_spherical_impostors", "Set spherical tree impostors",
+        "Set distant tree impostors and optionally their projected switch diameter in pixels.",
+        object_schema(Json{{"enabled", {{"type", "boolean"}}},
+                           {"diameter_pixels", {{"type", "number"}, {"minimum", min_impostor_diameter_pixels},
+                                                {"maximum", max_impostor_diameter_pixels}}}}, Json::array({"enabled"})),
+        false, false, true);
+}
+
 [[nodiscard]] Json vegetation_aa_tool() {
     return tool_definition(
         "render.set_vegetation_aa", "Set vegetation AA",
@@ -447,6 +473,11 @@ void append_weather_tools(Json& tools) {
     Json tools = Json::array();
     append_weather_tools(tools);
     tools.push_back(vegetation_aa_tool());
+    tools.push_back(spherical_impostors_tool());
+    tools.push_back(foliage_alpha_tool());
+    tools.push_back(tool_definition("render.set_mesh_shaders", "Toggle mesh shaders",
+        "Switch a provisioned vegetation/terrain mesh path on or off for this session.",
+        object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
 
     tools.push_back(tool_definition(
         "debug.get_capabilities",
@@ -603,11 +634,6 @@ void append_weather_tools(Json& tools) {
         "applies on the next frame using prewarmed pipelines.",
         object_schema(Json{{"mode", Json{{"type", "string"},
             {"enum", Json::array({"off", "partial", "full"})}}}}, Json::array({"mode"})),
-        false, false, true));
-    tools.push_back(tool_definition(
-        "render.set_spherical_impostors", "Toggle spherical tree impostors",
-        "Use baked distant tree views in the current geometry LOD mode.",
-        object_schema(Json{{"enabled", Json{{"type", "boolean"}}}}, Json::array({"enabled"})),
         false, false, true));
     tools.push_back(tool_definition(
         "render.set_lod_fade", "Set model LOD fade",
@@ -813,6 +839,11 @@ void append_weather_tools(Json& tools) {
     Json tools = Json::array();
     append_weather_tools(tools);
     tools.push_back(vegetation_aa_tool());
+    tools.push_back(spherical_impostors_tool());
+    tools.push_back(foliage_alpha_tool());
+    tools.push_back(tool_definition("render.set_mesh_shaders", "Toggle mesh shaders",
+        "Switch a provisioned vegetation/terrain mesh path on or off for this session.",
+        object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
     tools.push_back(tool_definition("editor.weather.preview", "Preview scene weather",
         "Toggle cloud motion, rain and storms in Edit mode. Paused clouds stay visible and resume from the same wind position.",
         object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
@@ -5016,13 +5047,46 @@ void append_weather_tools(Json& tools) {
     command = {};
     command.token = token;
 
-    if (name == "render.set_vegetation_aa") {
-        const auto enabled = get_bool(arguments, "enabled");
-        if (!enabled || arguments.size() != 1U) {
-            error = "render.set_vegetation_aa requires a boolean enabled";
+    if (name == "render.set_foliage_alpha") {
+        const auto token_value = get_string(arguments, "mode");
+        const auto mode = token_value ? parse_foliage_alpha_mode(*token_value) : std::nullopt;
+        if (!mode || !only_keys(arguments, {"mode", "distance_m"})) {
+            error = "Expected foliage alpha mode always, distance or off and optional distance_m";
             return false;
         }
-        command.type = McpCommandType::render_set_vegetation_aa;
+        if (arguments.contains("distance_m")) {
+            command.foliage_alpha_distance_m = get_finite_float(arguments, "distance_m", min_foliage_alpha_distance_m, max_foliage_alpha_distance_m);
+            if (!command.foliage_alpha_distance_m) { error = "distance_m must be between 1 and 5000 meters"; return false; }
+        }
+        command.type = McpCommandType::render_set_foliage_alpha;
+        command.foliage_alpha_mode = *mode;
+        return true;
+    }
+    if (name == "render.set_spherical_impostors") {
+        const auto enabled = get_bool(arguments, "enabled");
+        if (!enabled || !only_keys(arguments, {"enabled", "diameter_pixels"})) {
+            error = "Expected boolean enabled and optional diameter_pixels";
+            return false;
+        }
+        if (arguments.contains("diameter_pixels")) {
+            command.impostor_diameter_pixels = get_finite_float(arguments, "diameter_pixels",
+                min_impostor_diameter_pixels, max_impostor_diameter_pixels);
+            if (!command.impostor_diameter_pixels) {
+                error = "diameter_pixels must be between 8 and 256 pixels";
+                return false;
+            }
+        }
+        command.type = McpCommandType::render_set_spherical_impostors;
+        command.enabled = *enabled;
+        return true;
+    }
+    if (name == "render.set_vegetation_aa" || name == "render.set_mesh_shaders") {
+        const auto enabled = get_bool(arguments, "enabled");
+        if (!enabled || arguments.size() != 1U) {
+            error = std::string(name) + " requires a boolean enabled";
+            return false;
+        }
+        command.type = name == "render.set_mesh_shaders" ? McpCommandType::render_set_mesh_shaders : McpCommandType::render_set_vegetation_aa;
         command.enabled = *enabled;
         return true;
     }
@@ -5181,16 +5245,6 @@ void append_weather_tools(Json& tools) {
         }
         command.type = McpCommandType::render_set_depth_prepass;
         command.value = static_cast<std::uint32_t>(*prepass);
-        return true;
-    }
-    if (name == "render.set_spherical_impostors") {
-        const auto enabled = get_bool(arguments, "enabled");
-        if (!enabled || arguments.size() != 1U) {
-            error = "enabled must be the only argument and a boolean";
-            return false;
-        }
-        command.type = McpCommandType::render_set_spherical_impostors;
-        command.enabled = *enabled;
         return true;
     }
     if (name == "render.set_lod_fade") {

@@ -4,6 +4,8 @@
 #include "game_overlay.hpp"
 #include "input_actions.hpp"
 #include "localization.hpp"
+#include "foliage_alpha.hpp"
+#include "model_lod_limits.hpp"
 #include "scene_components.hpp"
 #include "scene_document.hpp"
 
@@ -14,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -63,6 +66,8 @@ struct GameUiHostState {
     float exposure_ev = 0.0F;
     float lod_error_pixels = 1.0F; // Cluster simplification tolerance in pixels.
     bool spherical_impostors = false;
+    float impostor_diameter_pixels = default_impostor_diameter_pixels;
+    FoliageAlphaSettings foliage_alpha{};
     bool bloom_enabled = false;
     bool cluster_lod = false;
 
@@ -86,6 +91,8 @@ struct GameUiHostCallbacks {
     void (*adjust_exposure_ev)(void* user_data, float delta_ev) noexcept = nullptr;
     void (*set_bloom_enabled)(void* user_data, bool enabled) noexcept = nullptr;
     void (*set_spherical_impostors)(void* user_data, bool enabled) noexcept = nullptr;
+    void (*set_impostor_diameter_pixels)(void* user_data, float pixels) noexcept = nullptr;
+    void (*set_foliage_alpha)(void* user_data, FoliageAlphaSettings settings) noexcept = nullptr;
     void (*set_lod_error_pixels)(void* user_data, float pixels) noexcept = nullptr;
     void (*on_new_game)(void* user_data) noexcept = nullptr;
     void (*on_restart_game)(void* user_data) noexcept = nullptr;
@@ -277,7 +284,7 @@ private:
 
     GameUiScreen screen_ = GameUiScreen::in_game;
     GameUiScreen settings_return_screen_ = GameUiScreen::pause_menu;
-    bool dragging_lod_slider_ = false;
+    std::optional<std::size_t> dragging_slider_row_{};
     GameUiSettingsTab settings_tab_ = GameUiSettingsTab::graphics;
     std::size_t selected_index_ = 0U;
     bool has_started_gameplay_ = false;

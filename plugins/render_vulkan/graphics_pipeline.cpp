@@ -52,19 +52,21 @@ struct GraphicsPipeline::Definition {
         : context(device), cache(pipeline_cache), name(label), info(source) {
         const auto* target = static_cast<const VkPipelineRenderingCreateInfo*>(info.pNext);
         if (!target || target->sType != VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO ||
-            target->pNext || !source.pVertexInputState || !source.pInputAssemblyState ||
+            target->pNext || (!source.pVertexInputState != !source.pInputAssemblyState) ||
             !source.pViewportState || !source.pRasterizationState || !source.pMultisampleState ||
             !source.pDepthStencilState || !source.pColorBlendState || !source.pDynamicState)
             fatal("Unexpected graphics pipeline definition.");
         rendering = *target;
         rendering.pColorAttachmentFormats = own_array(formats, target->pColorAttachmentFormats, target->colorAttachmentCount);
         info.pNext = &rendering;
-        vertex = *info.pVertexInputState;
-        vertex.pVertexBindingDescriptions = own_array(bindings, vertex.pVertexBindingDescriptions, vertex.vertexBindingDescriptionCount);
-        vertex.pVertexAttributeDescriptions = own_array(attributes, vertex.pVertexAttributeDescriptions, vertex.vertexAttributeDescriptionCount);
-        info.pVertexInputState = &vertex;
-        assembly = *info.pInputAssemblyState;
-        info.pInputAssemblyState = &assembly;
+        if (info.pVertexInputState) {
+            vertex = *info.pVertexInputState;
+            vertex.pVertexBindingDescriptions = own_array(bindings, vertex.pVertexBindingDescriptions, vertex.vertexBindingDescriptionCount);
+            vertex.pVertexAttributeDescriptions = own_array(attributes, vertex.pVertexAttributeDescriptions, vertex.vertexAttributeDescriptionCount);
+            info.pVertexInputState = &vertex;
+            assembly = *info.pInputAssemblyState;
+            info.pInputAssemblyState = &assembly;
+        }
         if (info.pTessellationState) {
             tessellation = *info.pTessellationState;
             info.pTessellationState = &tessellation;
