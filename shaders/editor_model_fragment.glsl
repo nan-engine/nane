@@ -11,7 +11,9 @@
 #if defined(NANE_TRANSPARENT_PASS)
 #include "lod_fade.glsl"
 #include "material_coverage.glsl"
+#ifndef NANE_SPOM
 layout(early_fragment_tests) in;
+#endif
 #elif !defined(NANE_OPAQUE_EARLY_Z)
 #include "lod_fade.glsl"
 #include "material_coverage.glsl"
@@ -57,6 +59,16 @@ layout(location = 12) flat in uint inMaterialModel;
 layout(location = 13) flat in uint inLodToken;
 layout(location = 14) flat in uint inSubsurfaceProfile;
 layout(location = 15) flat in float inSubsurfaceStrength;
+#endif
+
+#ifdef NANE_SPOM
+#include "spom_trace.glsl"
+vec2 materialSampleUv;
+#ifdef NANE_SSS_TEMPORAL
+layout(location = 17) in vec4 inPreviousLayerClip;
+#endif
+#else
+#define materialSampleUv inUv
 #endif
 
 // Base color uses an sRGB image view so Vulkan performs the transfer-function
@@ -110,7 +122,7 @@ vec3 sampleWorldNormal(vec2 uvDx, vec2 uvDy, bool foliage, out float mapVariance
         dot(unorientedBitangent, inWorldBitangent) < 0.0
         ? -unorientedBitangent
         : unorientedBitangent;
-    const vec3 sampleValue = textureGrad(materialNormalTexture, inUv, uvDx, uvDy).xyz;
+    const vec3 sampleValue = textureGrad(materialNormalTexture, materialSampleUv, uvDx, uvDy).xyz;
     vec3 filtered = sampleValue * 2.0 - 1.0;
     if (materialEmission.normalXYEncoding != 0.0) {
         const vec2 xy = materialEmission.normalXYEncoding > 0.0 ? filtered.xy : sampleValue.xy;
@@ -135,6 +147,9 @@ vec3 sampleWorldNormal(vec2 uvDx, vec2 uvDy, bool foliage, out float mapVariance
 
 void main()
 {
+#ifdef NANE_SPOM
+    gl_FragDepth = gl_FragCoord.z;
+#endif
 #ifdef NANE_MESH_FRAGMENT
     const uint sourceIndex = meshMaterial.x & 0x1ffffu;
     const vec4 material = instances[sourceIndex].materialParameters;
@@ -265,13 +280,25 @@ void main()
     }
     const bool litImpostor = (pushConstants.padding & 16384u) != 0u;
     vec3 lightingPosition = inWorldPosition;
+#ifdef NANE_SPOM
+    SpomHit hit = traceSpom(inWorldPosition, inWorldNormal, inUv,
+        frame.cameraPosition.xyz - inWorldPosition, rawUvDx, rawUvDy);
+    materialSampleUv = hit.uv;
+    lightingPosition = hit.world;
+    gl_FragDepth = spomDeviceDepth(frame.viewProjection, hit.world);
+#ifdef NANE_SSS_TEMPORAL
+    vec4 currentHitClip = inCurrentClip + frame.unjitteredViewProjection * vec4(hit.world - inWorldPosition, 0.0);
+    vec4 previousHitClip = inPreviousClip + dFdx(inPreviousClip) * hit.pixelOffset.x
+        + dFdy(inPreviousClip) * hit.pixelOffset.y - inPreviousLayerClip * hit.depth;
+#endif
+#endif
     float subsurfaceStrength = inSubsurfaceStrength;
     vec3 surfaceNormal = geomNormal;
     float normVar = 0.0;
     float hairTanVar = 0.0;
     if (model != 1u) {
         if (litImpostor) {
-            const vec4 normalDepth = textureGrad(materialNormalTexture, inUv, uvDx, uvDy) * 2.0 - 1.0;
+            const vec4 normalDepth = textureGrad(materialNormalTexture, materialSampleUv, uvDx, uvDy) * 2.0 - 1.0;
             const mat3 objectNormalToWorld = mat3(inWorldTangent, inWorldBitangent, inWorldNormal);
             surfaceNormal = safeNormalize(objectNormalToWorld * normalDepth.xyz,
                                           safeNormalize(objectNormalToWorld[1], vec3(0,1,0)));
@@ -300,7 +327,10 @@ void main()
     }
 
     const vec4 sampledBaseColor =
-        textureGrad(materialBaseColorTexture, inUv, uvDx, uvDy);
+        textureGrad(materialBaseColorTexture, materialSampleUv, uvDx, uvDy);
+#ifdef NANE_SPOM
+    if (!hit.visible) discard;
+#endif
     const vec4 baseColor = sampledBaseColor * inBaseColor;
     const bool useMask = materialUsesAlpha(pushConstants.padding, inWorldPosition, frame.cameraPosition.xyz, frame.foliageAlphaDistanceSquared);
     float cutoutCoverage = baseColor.a;
@@ -345,7 +375,7 @@ void main()
     lightingComponents.specular = vec3(0.0);
     if (model != 1u) {
         const vec4 sampledMetallicRoughness =
-            textureGrad(materialMetallicRoughnessTexture, inUv, uvDx, uvDy);
+            textureGrad(materialMetallicRoughnessTexture, materialSampleUv, uvDx, uvDy);
         if (litImpostor) subsurfaceStrength *= sampledMetallicRoughness.a;
         surfaceMaterialParameters = vec3(
             inMaterialParameters.x * sampledMetallicRoughness.b,
@@ -365,7 +395,7 @@ void main()
             if (!proceduralHair) {
                 // The card atlas resolves the fiber ridges across a lock. Tilt
                 // the fiber frame together so highlights still follow the flow.
-                vec2 tilt = textureGrad(materialNormalTexture, inUv, uvDx, uvDy).rg;
+                vec2 tilt = textureGrad(materialNormalTexture, materialSampleUv, uvDx, uvDy).rg;
                 if (materialEmission.normalXYEncoding >= 0.0) tilt = tilt * 2.0 - 1.0;
                 vec3 along = safeNormalize(inWorldTangent, vec3(0.0, -1.0, 0.0));
                 vec3 across = safeNormalize(cross(geomNormal, along), vec3(1.0, 0.0, 0.0));
@@ -406,7 +436,7 @@ void main()
 
     vec3 emittedRadiance = vec3(0.0);
     if (any(greaterThan(materialEmission.emissiveFactor.rgb, vec3(0.0)))) {
-        emittedRadiance = textureGrad(materialEmissiveTexture, inUv, uvDx, uvDy).rgb
+        emittedRadiance = textureGrad(materialEmissiveTexture, materialSampleUv, uvDx, uvDy).rgb
             * materialEmission.emissiveFactor.rgb;
     }
 
@@ -471,9 +501,16 @@ void main()
         subsurfaceStrength);
 #endif
 #ifdef NANE_SSS_TEMPORAL
+#ifdef NANE_SPOM
+    writeTemporalSurfaceOutputs(currentHitClip, previousHitClip);
+#else
     writeTemporalSurfaceOutputs(inCurrentClip, inPreviousClip);
+#endif
 #else
     writeNonTemporalSurfaceOutputs();
+#endif
+#if defined(NANE_SPOM) && (defined(NANE_SSS_TEMPORAL) || defined(NANE_SSS_OUTPUT))
+    outDepth = gl_FragDepth;
 #endif
 }
 

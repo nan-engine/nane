@@ -39,7 +39,7 @@ RenderDeviceInfo Renderer::device_info() const noexcept {
     const auto& p = device.properties();
     return {"vulkan", p.deviceName, p.vendorID, p.deviceID, p.driverVersion,
             VK_API_VERSION_MAJOR(p.apiVersion), VK_API_VERSION_MINOR(p.apiVersion), VK_API_VERSION_PATCH(p.apiVersion),
-            device.validation_enabled(), device.timestamp_valid_bits() > 0, device.tessellation_shader_enabled(),
+            device.validation_enabled(), device.timestamp_valid_bits() > 0, device.tessellation_shader_supported(),
             p.limits.maxTessellationGenerationLevel};
 }
 
@@ -609,11 +609,19 @@ std::size_t Renderer::upload_high_water() const noexcept {
 }
 
 bool Renderer::tessellation_supported() const noexcept {
-    return state_->renderer.tessellation_supported();
+    return state_->device.tessellation_shader_supported();
 }
 
 std::uint32_t Renderer::tessellated_material_count() const noexcept {
-    return state_->renderer.tessellated_material_count();
+    return 0U;
+}
+
+bool Renderer::spom_supported() const noexcept {
+    return state_->renderer.spom_supported();
+}
+
+std::uint32_t Renderer::spom_material_count() const noexcept {
+    return state_->renderer.spom_material_count();
 }
 
 bool Renderer::update_editor_scene(

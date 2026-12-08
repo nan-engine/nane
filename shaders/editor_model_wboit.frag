@@ -12,7 +12,11 @@ void main() {
     shadeTransparent();
     float alpha = outColor.a;
     // Reverse-Z increases towards the viewer. Bound weights to preserve FP16 range.
+#ifdef NANE_SPOM
+    float weight = clamp((0.02 + alpha * alpha) * (0.1 + gl_FragDepth * 8.0), 0.01, 1.0);
+#else
     float weight = clamp((0.02 + alpha * alpha) * (0.1 + gl_FragCoord.z * 8.0), 0.01, 1.0);
+#endif
     outColor = vec4(min(outColor.rgb, vec3(1024.0)), alpha) * weight;
     revealage = vec4(alpha);
 }

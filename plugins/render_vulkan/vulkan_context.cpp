@@ -557,9 +557,7 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
     fill_mode_non_solid_ = supported2.features.fillModeNonSolid == VK_TRUE;
     features2.features.fillModeNonSolid = fill_mode_non_solid_;
     features2.features.multiDrawIndirect = multi_draw_indirect_ ? VK_TRUE : VK_FALSE;
-    tessellation_shader_enabled_ = supported2.features.tessellationShader == VK_TRUE;
-    features2.features.tessellationShader =
-        tessellation_shader_enabled_ ? VK_TRUE : VK_FALSE;
+    tessellation_shader_supported_ = supported2.features.tessellationShader == VK_TRUE;
     independent_blend_enabled_ = supported2.features.independentBlend == VK_TRUE;
     features2.features.independentBlend = independent_blend_enabled_ ? VK_TRUE : VK_FALSE;
     sampler_anisotropy_enabled_ =
@@ -599,8 +597,8 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
                       ? (fsr3_fp16_enabled_ ? "FP16" : "FP32")
                       : "unavailable")
               << '\n'
-              << "  tessellation shader: "
-              << (tessellation_shader_enabled_ ? "enabled" : "unavailable")
+              << "  material displacement: SPOM; hardware tessellation: "
+              << (tessellation_shader_supported_ ? "supported" : "unavailable")
               << '\n'
               << "  BC texture compression: "
               << (texture_compression_bc_enabled_ ? "enabled" : "unavailable")

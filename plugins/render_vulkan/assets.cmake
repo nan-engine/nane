@@ -3,11 +3,12 @@
 # same shader and asset files.
 set(NANE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 # copy_directory preserves retired binaries in existing build trees.
-file(GLOB NANE_RETIRED_SHADOW_SHADERS LIST_DIRECTORIES false
+file(GLOB NANE_RETIRED_SHADERS LIST_DIRECTORIES false
+    "${NANE_RUNTIME_OUTPUT_DIRECTORY}/shaders/editor_model_tess*.spv"
     "${NANE_RUNTIME_OUTPUT_DIRECTORY}/shaders/*_rt.frag.spv"
     "${NANE_RUNTIME_OUTPUT_DIRECTORY}/shaders/voxel_light_rt.comp.spv")
-if(NANE_RETIRED_SHADOW_SHADERS)
-    file(REMOVE ${NANE_RETIRED_SHADOW_SHADERS})
+if(NANE_RETIRED_SHADERS)
+    file(REMOVE ${NANE_RETIRED_SHADERS})
 endif()
 add_custom_target(nane_runtime_assets
     COMMAND "${CMAKE_COMMAND}" -E make_directory

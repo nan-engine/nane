@@ -1570,9 +1570,10 @@ void Application::execute_mcp_command(const McpCommand& command) {
                  properties.gpu_timestamps},
                 {"screenshot_supported",
                  renderer_.screenshot_supported()},
+                {"spom", Json{{"supported", renderer_.spom_supported()}}},
                 {"tessellation", Json{
                     {"supported", properties.tessellation},
-                    {"material_driven", true},
+                    {"material_driven", false},
                     {"maximum_factor",
                      properties.max_tessellation_level},
                 }},
@@ -1631,10 +1632,12 @@ void Application::execute_mcp_command(const McpCommand& command) {
                      {"mode", std::string(to_string(renderer_.mode()))},
                      {"instances", renderer_.instance_count()},
                      {"triangles", renderer_.triangle_count()},
-                     {"tessellation", Json{
-                         {"supported", renderer_.tessellation_supported()},
+                     {"tessellation", Json{{"supported", renderer_.tessellation_supported()},
+                                           {"active_materials", renderer_.tessellated_material_count()}}},
+                     {"spom", Json{
+                         {"supported", renderer_.spom_supported()},
                          {"active_materials",
-                          renderer_.tessellated_material_count()},
+                          renderer_.spom_material_count()},
                      }},
                      {"depth_convention", "reverse-z"},
                      {"render_fixture", to_token(options_.render_fixture)},

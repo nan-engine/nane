@@ -23,6 +23,23 @@ Choose `standard` for direct and environment lighting, `unlit` for linear base c
 
 Base-color and emissive maps use sRGB decoding. Normal maps use a linear view with the model tangent basis. Cooked FBX/OBJ geometry preserves the original UVs. Published model manifests retain per-submesh material assignments. See [Emission](MATERIAL_EMISSION.md) for emissive texture factors and exposure.
 
+## Silhouette parallax occlusion mapping
+
+Set a linear `textures.displacement` map and enable **Silhouette Parallax Occlusion Mapping (SPOM)** in the material editor. The red channel runs from the deepest point at 0 to the highest point at 1. A cooked brick material can use these fields.
+
+```json
+{
+  "textures": { "displacement": "textures/brick_height.nanetexture.json" },
+  "spom": { "enabled": true, "displacement_scale": 0.042, "displacement_center": 0.5, "max_steps": 32 }
+}
+```
+
+`displacement_scale` is the full relief thickness in model units. Heights equal to `displacement_center` lie on the original mesh. The renderer adapts the ray step count to the projected texture footprint. `max_steps` accepts integers from 4 to 64 and defaults to 32. `up_facing_only`, `normal_threshold` and `uv_edge_fade` can limit relief to upward-facing surfaces and taper it at the outer UV bounds. Existing `tessellation` blocks select SPOM automatically and preserve their height scale, midpoint and enable state.
+
+The indexed triangles rasterize a shell. The color and depth passes trace the view ray through that shell. Directional shadow maps trace from the light. Material maps use the hit UVs, and lighting, depth and temporal reprojection use the hit position. Collider geometry stays on the authored mesh.
+
+For an open edge, give the face its own submesh with a rectangular UV domain. UVs can tile across that domain. Silhouette clipping uses its outer bounds and a local curvature approximation on smooth surfaces. Irregular atlas islands, overhangs and disconnected layers need modeled geometry for an accurate outline.
+
 ## Skin and indoor reflections
 
 Use `pbr.model = "subsurface"`, `pbr.subsurface_profile = "skin"` and positive `pbr.subsurface_strength` for skin. Direct lights and sky reflections share two equally weighted GGX lobes with roughness scales of 0.80 and 1.10. Pore normals shape the reflections. Curvature and the skin profile control the diffuse transition into shadow. The skin BRDF also works with screen-space scattering off. In full mode the red, green and blue diffusion widths are 2.8, 1.1 and 0.55 mm respectively.

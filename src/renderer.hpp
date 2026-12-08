@@ -265,6 +265,8 @@ public:
     [[nodiscard]] std::size_t upload_high_water() const noexcept;
     [[nodiscard]] bool tessellation_supported() const noexcept;
     [[nodiscard]] std::uint32_t tessellated_material_count() const noexcept;
+    [[nodiscard]] bool spom_supported() const noexcept;
+    [[nodiscard]] std::uint32_t spom_material_count() const noexcept;
     [[nodiscard]] bool update_editor_scene(
         const SceneRenderView& view,
         const std::filesystem::path& asset_root,

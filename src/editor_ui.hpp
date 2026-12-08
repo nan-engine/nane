@@ -418,7 +418,7 @@ private:
         FlyCamera& camera);
     void build_import_window();
     void build_import_results();
-    void build_material_editor(Renderer& renderer);
+    void build_material_editor();
     void build_audio_input_panel();
     void build_animation_gameplay_panel(
         SceneDocument& scene,

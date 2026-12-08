@@ -66,6 +66,7 @@ struct MaterialTessellation {
     // Model-local displacement = scale * (height - center).
     float displacement_scale = 0.05F;
     float displacement_center = 0.5F;
+    // Compatibility fields for materials and editor clients authored with hardware tessellation.
     float target_edge_pixels = 24.0F;
     float maximum_factor = 8.0F;
     // World-space Y threshold used to keep displacement off vertical faces.
@@ -74,6 +75,7 @@ struct MaterialTessellation {
     float uv_edge_fade = 0.0F;
     std::uint32_t enabled_flag = 0U;
     std::uint32_t up_facing_only = 0U;
+    std::uint32_t max_steps = 32U;
 
     [[nodiscard]] bool enabled() const noexcept {
         return enabled_flag != 0U &&
@@ -81,7 +83,7 @@ struct MaterialTessellation {
     }
 };
 
-static_assert(sizeof(MaterialTessellation) == 32U);
+static_assert(sizeof(MaterialTessellation) == 36U);
 
 struct CookedModelMaterial {
     std::filesystem::path relative_path{};

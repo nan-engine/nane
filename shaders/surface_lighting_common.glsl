@@ -21,6 +21,9 @@ layout(set = 0, binding = 0, std140) uniform FrameUniforms
     mat4 lightViewProjection;
     // XY: inverse shadow-map extent. Z: slope-scaled bias. W: minimum bias.
     vec4 shadowMapParameters;
+#if defined(NANE_SPOM) && defined(NANE_SSS_TEMPORAL)
+    mat4 unjitteredViewProjection;
+#endif
 #ifdef NANE_TIDAL_SURFACES
     layout(offset=416) vec4 oceanParameters; // level, simulation seconds, wave height, wavelength scale
     layout(offset=464) float surfaceSeconds;
@@ -38,13 +41,7 @@ layout(set = 0, binding = 2, std430) readonly buffer WorkloadBuffer
 layout(set = 0, binding = 3) uniform sampler2D skyTexture;
 layout(set = 0, binding = 4) uniform sampler2DShadow shadowMap;
 
-layout(push_constant) uniform GraphicsPushConstants
-{
-    uint workloadElementCount;
-    float workloadMix;
-    uint frameIndex;
-    uint padding;
-} pushConstants;
+#include "graphics_push.glsl"
 
 uint mixBits(uint value)
 {

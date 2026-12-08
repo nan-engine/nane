@@ -1,4 +1,5 @@
 #include "cooked_model_asset.hpp"
+#include "material_spom_json.hpp"
 #include "native_asset_path.hpp"
 #include "motion_matching.hpp"
 #include "scene_components.hpp"
@@ -877,101 +878,20 @@ parse_material(
     }
 
     MaterialTessellation tessellation{};
-    const auto tessellation_value = metadata.find("tessellation");
-    const bool has_tessellation = tessellation_value != metadata.end();
-    if (has_tessellation) {
-        tessellation.enabled_flag = 1U;
-        if (!tessellation_value->is_object() ||
-            !json_float_in_range(
-                *tessellation_value,
-                "displacement_scale",
-                0.0F,
-                10'000.0F,
-                tessellation.displacement_scale) ||
-            !json_float_in_range(
-                *tessellation_value,
-                "displacement_center",
-                0.0F,
-                1.0F,
-                tessellation.displacement_center) ||
-            !json_float_in_range(
-                *tessellation_value,
-                "target_edge_pixels",
-                1.0F,
-                1024.0F,
-                tessellation.target_edge_pixels) ||
-            !json_float_in_range(
-                *tessellation_value,
-                "maximum_factor",
-                1.0F,
-                64.0F,
-                tessellation.maximum_factor)) {
-            return CookedModelLoadError{
-                .code = CookedModelLoadErrorCode::invalid_material,
-                .message = "Material tessellation settings are invalid.",
-                .path = material_diag_path,
-            };
-        }
-        const auto enabled = tessellation_value->find("enabled");
-        if (enabled != tessellation_value->end()) {
-            if (!enabled->is_boolean()) {
-                return CookedModelLoadError{
-                    .code = CookedModelLoadErrorCode::invalid_material,
-                    .message = "Material tessellation enabled flag is invalid.",
-                    .path = material_diag_path,
-                };
-            }
-            tessellation.enabled_flag = enabled->get<bool>() ? 1U : 0U;
-        }
-        const auto up_facing_only =
-            tessellation_value->find("up_facing_only");
-        if (up_facing_only != tessellation_value->end()) {
-            if (!up_facing_only->is_boolean()) {
-                return CookedModelLoadError{
-                    .code = CookedModelLoadErrorCode::invalid_material,
-                    .message = "Material tessellation face filter is invalid.",
-                    .path = material_diag_path,
-                };
-            }
-            tessellation.up_facing_only =
-                up_facing_only->get<bool>() ? 1U : 0U;
-        }
-        const auto normal_threshold =
-            tessellation_value->find("normal_threshold");
-        if (normal_threshold != tessellation_value->end() &&
-            !json_float_in_range(
-                *tessellation_value,
-                "normal_threshold",
-                -1.0F,
-                1.0F,
-                tessellation.normal_threshold)) {
-            return CookedModelLoadError{
-                .code = CookedModelLoadErrorCode::invalid_material,
-                .message = "Material tessellation normal threshold is invalid.",
-                .path = material_diag_path,
-            };
-        }
-        const auto uv_edge_fade =
-            tessellation_value->find("uv_edge_fade");
-        if (uv_edge_fade != tessellation_value->end() &&
-            !json_float_in_range(
-                *tessellation_value,
-                "uv_edge_fade",
-                0.0F,
-                0.5F,
-                tessellation.uv_edge_fade)) {
-            return CookedModelLoadError{
-                .code = CookedModelLoadErrorCode::invalid_material,
-                .message = "Material tessellation UV edge fade is invalid.",
-                .path = material_diag_path,
-            };
-        }
+    const bool has_relief = metadata.contains("spom") || metadata.contains("tessellation");
+    if (has_relief) {
+        const auto settings = read_material_spom(metadata);
+        if (!settings) return CookedModelLoadError{
+            .code = CookedModelLoadErrorCode::invalid_material,
+            .message = "Invalid SPOM material settings or conflicting legacy tessellation block.",
+            .path = material_diag_path};
+        tessellation = *settings;
     }
-    if (has_tessellation && !displacement_texture.has_value()) {
+    if (has_relief && !displacement_texture.has_value()) {
         return CookedModelLoadError{
             .code = CookedModelLoadErrorCode::invalid_material,
             .message =
-                "Enabled material tessellation requires a displacement texture.",
+                "SPOM requires a displacement texture.",
             .path = material_diag_path,
         };
     }
@@ -1016,7 +936,7 @@ parse_material(
         const bool sand = *shore == "sand";
         const bool swash = *shore == "swash";
         const auto mode = coverage & (material_coverage_transparent_mask | material_coverage_alpha_mask_bit);
-        if (factors.model != MaterialModel::standard || has_tessellation || metadata.contains("landscape") ||
+        if (factors.model != MaterialModel::standard || has_relief || metadata.contains("landscape") ||
             !((sand && mode == 0U) || (swash && mode == material_coverage_alpha_blend_bit))) {
             return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
                 .message = "Tidal sand requires opaque standard PBR; swash requires standard alpha blend.",
@@ -1028,7 +948,7 @@ parse_material(
         if (!stream->is_boolean()) return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
             .message = "stream_water must be boolean.", .path = material_diag_path};
         if (stream->get<bool>()) {
-            if (factors.model != MaterialModel::standard || has_tessellation || metadata.contains("tidal_surface") ||
+            if (factors.model != MaterialModel::standard || has_relief || metadata.contains("tidal_surface") ||
                 (coverage & (material_coverage_transparent_mask | material_coverage_alpha_mask_bit)) != material_coverage_alpha_blend_bit ||
                 !metallic_roughness_texture) return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
                     .message = "Stream water requires alpha-blended standard PBR and a channel map.", .path = material_diag_path};
@@ -1066,13 +986,13 @@ parse_material(
         coverage |= static_cast<std::uint32_t>(std::lround(alpha_cutoff * 65535.0F)) << 16U;
         if (tessellation.enabled()) {
             return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
-                .message = "Alpha-masked tessellation is not supported.", .path = material_diag_path};
+                .message = "Alpha-masked SPOM is not supported.", .path = material_diag_path};
         }
     }
     if (factors.model == MaterialModel::gpu_grass &&
-        ((coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask)) != 0U || has_tessellation)) {
+        ((coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask)) != 0U || has_relief)) {
         return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
-            .message = "GPU grass requires opaque coverage and no tessellation settings.",
+            .message = "GPU grass requires opaque coverage and cannot use SPOM.",
             .path = material_diag_path};
     }
     std::optional<std::filesystem::path> landscape_detail;
@@ -1081,7 +1001,7 @@ parse_material(
     if (landscape_detail || metadata.contains("landscape")) {
         const auto settings = metadata.find("landscape");
         if (!base_color_texture || !landscape_detail || emissive_texture ||
-            emissive_factor != glm::vec4(0.0F) || has_tessellation ||
+            emissive_factor != glm::vec4(0.0F) || has_relief ||
             normal_texture || metallic_roughness_texture || factors.model != MaterialModel::standard ||
             (coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask)) != 0 ||
             settings == metadata.end() || !settings->is_object() ||
@@ -1098,7 +1018,7 @@ parse_material(
     }
     GrassWindSettings wind;
     if (const auto settings = metadata.find("grass_wind"); settings != metadata.end()) {
-        if (!settings->is_object() || has_tessellation || (coverage & material_coverage_transparent_mask) ||
+        if (!settings->is_object() || has_relief || (coverage & material_coverage_transparent_mask) ||
             !json_float_in_range(*settings, "direction_degrees", -180.F, 180.F, wind.direction_degrees) ||
             !json_float_in_range(*settings, "wavelength_m", 0.5F, 32.F, wind.wavelength) ||
             !json_float_in_range(*settings, "speed_mps", 0.F, 8.F, wind.speed) ||

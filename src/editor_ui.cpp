@@ -1,4 +1,5 @@
 #include "editor_ui.hpp"
+#include "material_spom_json.hpp"
 #include "editor_agents.hpp"
 
 #include "asset_importer.hpp"
@@ -1083,60 +1084,13 @@ bool edit_water_surface(OceanSettings& water, WaterKind kind, float sea_state) {
         const bool has_displacement_texture =
             document["textures"].contains("displacement");
         MaterialTessellation tessellation{};
-        if (document.contains("tessellation")) {
-            const nlohmann::json& authored =
-                document["tessellation"];
-            if (!has_displacement_texture || !authored.is_object() ||
-                !authored.contains("displacement_scale") ||
-                !read_material_factor(
-                    authored["displacement_scale"], 0.0F, 10'000.0F,
-                    tessellation.displacement_scale) ||
-                !authored.contains("displacement_center") ||
-                !read_material_factor(
-                    authored["displacement_center"], 0.0F, 1.0F,
-                    tessellation.displacement_center) ||
-                !authored.contains("target_edge_pixels") ||
-                !read_material_factor(
-                    authored["target_edge_pixels"], 1.0F, 1024.0F,
-                    tessellation.target_edge_pixels) ||
-                !authored.contains("maximum_factor") ||
-                !read_material_factor(
-                    authored["maximum_factor"], 1.0F, 64.0F,
-                    tessellation.maximum_factor)) {
-                error = "Material tessellation settings are invalid.";
+        if (document.contains("spom") || document.contains("tessellation")) {
+            const auto settings = read_material_spom(document);
+            if (!has_displacement_texture || !settings) {
+                error = "SPOM requires a height map and valid material settings.";
                 return false;
             }
-            tessellation.enabled_flag = 1U;
-            if (authored.contains("enabled")) {
-                if (!authored["enabled"].is_boolean()) {
-                    error = "Material tessellation enabled flag is invalid.";
-                    return false;
-                }
-                tessellation.enabled_flag =
-                    authored["enabled"].get<bool>() ? 1U : 0U;
-            }
-            if (authored.contains("up_facing_only")) {
-                if (!authored["up_facing_only"].is_boolean()) {
-                    error = "Material tessellation face filter is invalid.";
-                    return false;
-                }
-                tessellation.up_facing_only =
-                    authored["up_facing_only"].get<bool>() ? 1U : 0U;
-            }
-            if (authored.contains("normal_threshold") &&
-                !read_material_factor(
-                    authored["normal_threshold"], -1.0F, 1.0F,
-                    tessellation.normal_threshold)) {
-                error = "Material tessellation normal threshold is invalid.";
-                return false;
-            }
-            if (authored.contains("uv_edge_fade") &&
-                !read_material_factor(
-                    authored["uv_edge_fade"], 0.0F, 0.5F,
-                    tessellation.uv_edge_fade)) {
-                error = "Material tessellation UV edge fade is invalid.";
-                return false;
-            }
+            tessellation = *settings;
         }
 
         MaterialAlphaMode alpha_mode = MaterialAlphaMode::opaque;
@@ -1444,6 +1398,14 @@ write_exclusive_material_file(
         error = "No material is loaded.";
         return false;
     }
+    const bool supports_relief = state.material.model != MaterialModel::gpu_grass &&
+        !state.document.contains("grass_wind") && !state.document.contains("tidal_surface") &&
+        !state.document.contains("landscape") &&
+        !(state.document.contains("stream_water") && state.document["stream_water"] == true);
+    if (state.tessellation.enabled() && (!supports_relief || state.alpha_mode == MaterialAlphaMode::mask)) {
+        error = "This material type does not support SPOM.";
+        return false;
+    }
     if (state.document.contains("landscape") &&
         (state.material.model != MaterialModel::standard || state.alpha_mode != MaterialAlphaMode::opaque ||
          state.glass || state.tessellation.enabled())) {
@@ -1529,24 +1491,28 @@ write_exclusive_material_file(
             {"subsurface_profile", to_token(material.subsurface_profile)},
             {"subsurface_strength", material.subsurface_strength},
         };
-        if (state.has_displacement_texture && material.model != MaterialModel::gpu_grass) {
-            state.document["tessellation"] = {
+        if (state.has_displacement_texture && supports_relief) {
+            const bool legacy = state.document.contains("tessellation");
+            auto& relief = state.document[legacy ? "tessellation" : "spom"];
+            relief = {
                 {"enabled", state.tessellation.enabled_flag != 0U},
                 {"displacement_scale", readable_float(
                     state.tessellation.displacement_scale)},
                 {"displacement_center", readable_float(
                     state.tessellation.displacement_center)},
-                {"target_edge_pixels", readable_float(
-                    state.tessellation.target_edge_pixels)},
-                {"maximum_factor", readable_float(
-                    state.tessellation.maximum_factor)},
+                {"max_steps", state.tessellation.max_steps},
                 {"up_facing_only", state.tessellation.up_facing_only != 0U},
                 {"normal_threshold", readable_float(
                     state.tessellation.normal_threshold)},
                 {"uv_edge_fade", readable_float(
                     state.tessellation.uv_edge_fade)},
             };
+            if (legacy) {
+                relief["target_edge_pixels"] = readable_float(state.tessellation.target_edge_pixels);
+                relief["maximum_factor"] = readable_float(state.tessellation.maximum_factor);
+            }
         } else {
+            state.document.erase("spom");
             state.document.erase("tessellation");
         }
         const std::string serialized =
@@ -2605,7 +2571,7 @@ void EditorUi::build_workspace(
     }
     build_import_window();
     build_import_results();
-    build_material_editor(renderer);
+    build_material_editor();
     build_audio_input_panel();
     build_animation_gameplay_panel(scene, renderer);
     build_ui_localization_panel(scene, renderer);
@@ -9421,6 +9387,7 @@ bool EditorUi::set_material_tessellation(
     }
     if (tessellation.enabled_flag > 1U ||
         tessellation.up_facing_only > 1U ||
+        tessellation.max_steps < 4U || tessellation.max_steps > 64U ||
         !std::isfinite(tessellation.displacement_scale) ||
         tessellation.displacement_scale < 0.0F ||
         tessellation.displacement_scale > 10'000.0F ||
@@ -9439,7 +9406,7 @@ bool EditorUi::set_material_tessellation(
         !std::isfinite(tessellation.uv_edge_fade) ||
         tessellation.uv_edge_fade < 0.0F ||
         tessellation.uv_edge_fade > 0.5F) {
-        error = "Material tessellation settings are outside supported ranges.";
+        error = "SPOM material settings are outside the supported ranges.";
         return false;
     }
 
@@ -9449,7 +9416,7 @@ bool EditorUi::set_material_tessellation(
         return false;
     }
     if (!state.has_displacement_texture) {
-        error = "A displacement texture is required before tessellation can be configured.";
+        error = "SPOM requires a displacement texture.";
         return false;
     }
     state.tessellation = tessellation;
@@ -9468,7 +9435,7 @@ bool EditorUi::set_material_tessellation(
     return true;
 }
 
-void EditorUi::build_material_editor(Renderer& renderer) {
+void EditorUi::build_material_editor() {
     if (material_editor_ == nullptr ||
         !material_editor_->open) {
         return;
@@ -9480,7 +9447,7 @@ void EditorUi::build_material_editor(Renderer& renderer) {
         ui_kit_.panel_header(
             EditorIcon::material,
             "MATERIAL EDITOR",
-            "PBR textures and adaptive tessellation");
+            "PBR textures and silhouette parallax occlusion mapping");
         if (!material_editor_->loaded) {
             ui_kit_.empty_state(
                 EditorIcon::material,
@@ -9669,12 +9636,7 @@ void EditorUi::build_material_editor(Renderer& renderer) {
             }
             ui_kit_.section_header(
                 EditorIcon::environment,
-                "Tessellation");
-            ui_kit_.badge(
-                renderer.tessellation_supported()
-                    ? "GPU SUPPORTED" : "GPU FALLBACK",
-                renderer.tessellation_supported()
-                    ? EditorTone::success : EditorTone::warning);
+                "Silhouette Parallax Occlusion Mapping (SPOM)");
             if (!material_editor_->has_displacement_texture) {
                 ImGui::SameLine();
                 ui_kit_.badge("NO HEIGHT MAP", EditorTone::warning);
@@ -9686,11 +9648,14 @@ void EditorUi::build_material_editor(Renderer& renderer) {
             if (ui_kit_.begin_property_grid(
                     "MaterialTessellationProperties")) {
                 bool enabled =
-                    material_editor_->tessellation.enabled_flag != 0U;
+                    material_editor_->tessellation.enabled_flag != 0U &&
+                    material_editor_->tessellation.maximum_factor > 1.F;
                 ui_kit_.property_row("Enabled");
                 if (ImGui::Checkbox("##TessellationEnabled", &enabled)) {
                     material_editor_->tessellation.enabled_flag =
                         enabled ? 1U : 0U;
+                    if (enabled && material_editor_->tessellation.maximum_factor <= 1.F)
+                        material_editor_->tessellation.maximum_factor = MaterialTessellation{}.maximum_factor;
                     changed = true;
                 }
                 ui_kit_.property_row("Displacement (m)");
@@ -9703,16 +9668,12 @@ void EditorUi::build_material_editor(Renderer& renderer) {
                     "##TessellationCenter",
                     &material_editor_->tessellation.displacement_center,
                     0.0F, 1.0F, "%.3f");
-                ui_kit_.property_row("Target edge");
-                changed |= ImGui::SliderFloat(
-                    "##TessellationEdgePixels",
-                    &material_editor_->tessellation.target_edge_pixels,
-                    2.0F, 128.0F, "%.1f px");
-                ui_kit_.property_row("Maximum factor");
-                changed |= ImGui::SliderFloat(
-                    "##TessellationMaximumFactor",
-                    &material_editor_->tessellation.maximum_factor,
-                    1.0F, 64.0F, "%.0f");
+                ui_kit_.property_row("Maximum ray steps");
+                int steps = static_cast<int>(material_editor_->tessellation.max_steps);
+                if (ImGui::SliderInt("##SpomMaxSteps", &steps, 4, 64)) {
+                    material_editor_->tessellation.max_steps = static_cast<std::uint32_t>(steps);
+                    changed = true;
+                }
                 bool up_facing_only =
                     material_editor_->tessellation.up_facing_only != 0U;
                 ui_kit_.property_row("Up-facing only");
@@ -9737,11 +9698,8 @@ void EditorUi::build_material_editor(Renderer& renderer) {
             }
             ImGui::EndDisabled();
             ImGui::TextWrapped(
-                "Displacement follows the height map and is faded from "
-                "vertical faces when Up-facing only is enabled. UV edge fade "
-                "fades the outer UV bounds of the whole material surface, "
-                "including tiled textures. Lower Target edge gives finer geometry; "
-                "Height midpoint shifts the surface without adding relief.");
+                "Height midpoint anchors the relief to the mesh. Maximum ray steps controls detail at "
+                "grazing angles. UV edge fade tapers relief at the outer bounds of the material.");
             if (changed) {
                 material_editor_->material =
                     sanitize_pbr_material(

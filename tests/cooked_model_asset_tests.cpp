@@ -613,7 +613,24 @@ int main() {
             displaced_loaded->materials[0].tessellation.uv_edge_fade ==
                 0.04F,
         "material preserves validated tessellation and displacement settings");
+    displaced.material["spom"] = {{"max_steps", 24}, {"displacement_scale", 0.12F}};
+    expect(write_json(displaced.material_absolute, displaced.material) &&
+           !nane::load_cooked_model_asset(asset_root, displaced.metadata_relative),
+           "conflicting SPOM and legacy material blocks are rejected");
     displaced.material.erase("tessellation");
+    expect(write_json(displaced.material_absolute, displaced.material), "SPOM material is written");
+    const auto spom = nane::load_cooked_model_asset(asset_root, displaced.metadata_relative);
+    expect(spom && spom->materials[0].tessellation.enabled() &&
+           spom->materials[0].tessellation.max_steps == 24U &&
+           spom->materials[0].tessellation.displacement_scale == 0.12F,
+           "SPOM preserves ray budget and thickness without legacy tessellation fields");
+    for (const auto& invalid_steps : {Json(3), Json(65), Json(12.5)}) {
+        displaced.material["spom"]["max_steps"] = invalid_steps;
+        expect(write_json(displaced.material_absolute, displaced.material) &&
+               !nane::load_cooked_model_asset(asset_root, displaced.metadata_relative),
+               "SPOM rejects invalid ray budgets");
+    }
+    displaced.material.erase("spom");
     expect(write_json(displaced.material_absolute, displaced.material),
            "unpaired displacement fixture is written");
     expect(

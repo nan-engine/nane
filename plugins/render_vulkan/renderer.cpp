@@ -772,6 +772,18 @@ VulkanRenderer::~VulkanRenderer() {
 }
 
 #if NANE_EDITOR_ENABLED
+void VulkanRenderer::push_spom(VkCommandBuffer command, const EditorModelDraw& draw) const {
+    const auto& settings = draw.tessellation;
+    const std::array parameters{
+        glm::vec4(settings.displacement_scale, settings.displacement_center,
+                  static_cast<float>(settings.max_steps), (draw.coverage & material_coverage_two_sided_bit) ? 1.F : 0.F),
+        glm::vec4(static_cast<float>(settings.up_facing_only), settings.normal_threshold, settings.uv_edge_fade, 0.F),
+        draw.spom_uv_bounds};
+    const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
+        (mesh_shader_mode_ != MeshShaderMode::off ? VkShaderStageFlags{VK_SHADER_STAGE_MESH_BIT_EXT} : 0U);
+    vkCmdPushConstants(command, pipeline_layout_, stages, 80U, sizeof(parameters), parameters.data());
+}
+
 GraphicsPipeline* VulkanRenderer::model_geometry_pipeline(
     GraphicsPipeline* ordinary, const EditorModelDraw& draw) const {
     const auto& submesh = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
@@ -854,8 +866,6 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     max_skinned_pool_vertices_ = std::min<std::uint32_t>(
         16'777'216U, context.properties().limits.maxStorageBufferRange /
                          static_cast<std::uint32_t>(model_vertex_stride_));
-    model_tessellation_enabled_ =
-        authored_scene_enabled_ && context.tessellation_shader_enabled();
     editor_scene_instances_.reserve(
         scene_draw_capacity_);
     local_lights_.reserve(maximum_local_lights);
@@ -3151,7 +3161,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
             .material = sanitize_pbr_material(material),
             .material_descriptor_set = material_descriptor,
             .tessellation = tessellation,
-            .tessellation_uv_bounds = glm::vec4(minimum_uv, maximum_uv),
+            .spom_uv_bounds = glm::vec4(minimum_uv, maximum_uv),
             .first_index = static_cast<std::uint32_t>(source.first_index),
             .index_count = static_cast<std::uint32_t>(source.index_count),
             .lod_sphere = lod_sphere,
@@ -3172,7 +3182,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
     }
 
     float maximum_displacement = 0.0F;
-    std::uint32_t tessellated_submeshes = 0U;
+    std::uint32_t spom_submeshes = 0U;
     for (const EditorModelSubmesh& submesh : gpu_asset.submeshes) {
         if (!submesh.tessellation.enabled()) {
             continue;
@@ -3183,9 +3193,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                 std::max(
                     submesh.tessellation.displacement_center,
                     1.0F - submesh.tessellation.displacement_center));
-        if (model_tessellation_enabled_) {
-            ++tessellated_submeshes;
-        }
+        ++spom_submeshes;
     }
     gpu_asset.bounds.extent += glm::vec3(maximum_displacement);
     float wind_pad = 0.F;
@@ -3283,7 +3291,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         editor_model_assets_[asset_index].relative_path, asset_index);
     editor_model_gpu_bytes_ += gpu_bytes;
     if (use_meshlets) meshlet_gpu_bytes_ += meshlet_bytes;
-    tessellated_material_count_ += tessellated_submeshes;
+    spom_material_count_ += spom_submeshes;
     return asset_index;
 }
 
@@ -3654,7 +3662,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
                         .coverage = draw_coverage,
                         .material_descriptor_set = submesh.material_descriptor_set,
                         .tessellation = submesh.tessellation,
-                        .tessellation_uv_bounds = submesh.tessellation_uv_bounds,
+                        .spom_uv_bounds = submesh.spom_uv_bounds,
                         .asset_index = *asset_index,
                         .first_index = submesh.first_index,
                         .index_count = submesh.index_count,
@@ -3677,7 +3685,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
                     .coverage = draw_coverage,
                     .material_descriptor_set = submesh.material_descriptor_set,
                     .tessellation = submesh.tessellation,
-                    .tessellation_uv_bounds = submesh.tessellation_uv_bounds,
+                    .spom_uv_bounds = submesh.spom_uv_bounds,
                     .asset_index = *asset_index,
                     .first_index = submesh.first_index,
                     .index_count = submesh.index_count,
@@ -3857,15 +3865,13 @@ bool VulkanRenderer::apply_editor_material(
                         : 0.0F;
                 };
                 const bool was_active =
-                    model_tessellation_enabled_ &&
                     submesh.tessellation.enabled();
-                const bool is_active =
-                    model_tessellation_enabled_ && tessellation.enabled();
+                const bool is_active = tessellation.enabled();
                 if (was_active != is_active) {
                     if (is_active) {
-                        ++tessellated_material_count_;
-                    } else if (tessellated_material_count_ > 0U) {
-                        --tessellated_material_count_;
+                        ++spom_material_count_;
+                    } else if (spom_material_count_ > 0U) {
+                        --spom_material_count_;
                     }
                 }
                 maximum_growth = std::max(
@@ -3991,7 +3997,7 @@ void VulkanRenderer::reset_editor_asset_cache([[maybe_unused]] bool keep_texture
         texture_budget_pressure_ = false;
     }
     editor_material_descriptor_count_ = 0U;
-    tessellated_material_count_ = 0U;
+    spom_material_count_ = 0U;
     if (editor_material_descriptor_pool_ != VK_NULL_HANDLE) {
         VK_CHECK(vkResetDescriptorPool(
             context_->device(),
@@ -5353,7 +5359,7 @@ void VulkanRenderer::destroy_scene_resources() noexcept {
     editor_material_descriptor_count_ = 0U;
     editor_material_emissive_factors_.destroy();
     editor_material_emissive_stride_ = 0U;
-    tessellated_material_count_ = 0U;
+    spom_material_count_ = 0U;
     editor_model_assets_.clear();
     editor_model_asset_lookup_.clear();
     editor_texture_assets_.clear();
@@ -5362,7 +5368,6 @@ void VulkanRenderer::destroy_scene_resources() noexcept {
     editor_default_metallic_roughness_texture_.destroy();
     editor_default_normal_texture_.destroy();
     editor_default_base_color_texture_.destroy();
-    model_tessellation_enabled_ = false;
     editor_model_gpu_bytes_ = meshlet_gpu_bytes_ = 0U;
     editor_texture_gpu_bytes_ = 0U;
 #endif
@@ -6098,9 +6103,7 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
             cascades == 4 ? lighting_uniforms_.shadow_matrices[cascade] : light_view_projection_;
         const VkShaderStageFlags shadow_push_stages =
             (mesh_shader_mode_ != MeshShaderMode::off ? VkShaderStageFlags{VK_SHADER_STAGE_MESH_BIT_EXT} : 0U) |
-            VK_SHADER_STAGE_VERTEX_BIT |
-            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
-            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
         vkCmdPushConstants(command_buffer, pipeline_layout_, shadow_push_stages, 16, 64,
                            &matrix);
         const VkViewport viewport{
@@ -6191,11 +6194,10 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                     const bool alpha_masked_draw =
                         (draw.coverage & material_coverage_alpha_mask_bit) != 0U;
                     if (alpha_masked_draw != (coverage_pass == 1U)) continue;
-                    const bool tessellated_draw =
-                        model_tessellation_enabled_ &&
+                    const bool spom_draw =
                         draw.tessellation.enabled();
-                    GraphicsPipeline* const desired_pipeline = model_geometry_pipeline(tessellated_draw
-                        ? tessellated_model_shadow_pipeline_
+                    GraphicsPipeline* const desired_pipeline = model_geometry_pipeline(spom_draw
+                        ? spom_model_shadow_pipeline_
                         : model_shadow_pipeline_, draw);
                     if (desired_pipeline != bound_model_shadow_pipeline) {
                         desired_pipeline->bind(command_buffer);
@@ -6213,29 +6215,8 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                             &draw.material_descriptor_set, 0U, nullptr);
                         bound_shadow_material_set = draw.material_descriptor_set;
                     }
-                    if (tessellated_draw) {
-                        const MaterialTessellation& settings = draw.tessellation;
-                        const std::array tessellation_push{
-                            settings.displacement_scale,
-                            settings.displacement_center,
-                            static_cast<float>(tile) /
-                                (2.0F * std::max(settings.target_edge_pixels, 1.0F)),
-                            settings.maximum_factor,
-                            settings.up_facing_only != 0U ? 1.0F : 0.0F,
-                            settings.normal_threshold,
-                            settings.uv_edge_fade,
-                            1.0F, // Shadow cascade viewports are square.
-                            draw.tessellation_uv_bounds.x,
-                            draw.tessellation_uv_bounds.y,
-                            draw.tessellation_uv_bounds.z,
-                            draw.tessellation_uv_bounds.w,
-                        };
-                        vkCmdPushConstants(
-                            command_buffer, pipeline_layout_,
-                            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
-                                VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-                            80U, sizeof(tessellation_push),
-                            tessellation_push.data());
+                    if (spom_draw) {
+                        push_spom(command_buffer, draw);
                     }
                     const auto &asset = editor_model_assets_[draw.asset_index];
                     const VkBuffer shadow_vb =
@@ -6259,7 +6240,7 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                             cascade_indirect_base +
                             (draw_index + 2U) * model_lod_count *
                                 sizeof(VkDrawIndexedIndirectCommand);
-                        if (tessellated_draw || (draw.uses_skinned_pool && !asset.skinned_lods)) {
+                        if (spom_draw || (draw.uses_skinned_pool && !asset.skinned_lods)) {
                             vkCmdDrawIndexedIndirect(
                                 command_buffer, frame.visibility.shadow_indirect.handle(),
                                 group_base, 1U, sizeof(VkDrawIndexedIndirectCommand));
@@ -6518,8 +6499,7 @@ void VulkanRenderer::upload_to_device_texture(
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_TRANSFER_WRITE_BIT,
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
             0U,
             destination.mip_levels());
@@ -6620,8 +6600,7 @@ void VulkanRenderer::upload_to_device_texture(
             VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_PIPELINE_STAGE_2_TRANSFER_BIT,
             VK_ACCESS_2_TRANSFER_READ_BIT,
-            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
-                VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
             source_level,
             1U);
@@ -6638,8 +6617,7 @@ void VulkanRenderer::upload_to_device_texture(
         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
         VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
-            VK_PIPELINE_STAGE_2_TESSELLATION_EVALUATION_SHADER_BIT,
+        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
         VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
         final_level,
         1U);
@@ -7465,8 +7443,6 @@ void VulkanRenderer::create_pipeline() {
             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
             .descriptorCount = 1,
             .stageFlags = model_stages |
-                VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
-                VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT |
                 VK_SHADER_STAGE_FRAGMENT_BIT,
             .pImmutableSamplers = nullptr,
         },
@@ -7543,7 +7519,7 @@ void VulkanRenderer::create_pipeline() {
                 .binding = 3U,
                 .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 .descriptorCount = 1U,
-                .stageFlags = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
+                .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
                 .pImmutableSamplers = nullptr,
             },
             VkDescriptorSetLayoutBinding{
@@ -7575,16 +7551,8 @@ void VulkanRenderer::create_pipeline() {
 #endif
 
     const std::array push_constants{
-        VkPushConstantRange{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 16},
-        VkPushConstantRange{model_stages, 16, 64},
-        VkPushConstantRange{
-            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
-            16,
-            112},
-        VkPushConstantRange{
-            VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-            16,
-            112},
+        VkPushConstantRange{VK_SHADER_STAGE_FRAGMENT_BIT, 0U, 128U},
+        VkPushConstantRange{model_stages, 16U, 112U},
     };
     const std::array geometry_set_layouts{
         descriptor_set_layout_, editor_material_descriptor_set_layout_, lighting_layout_.get()};
@@ -7800,7 +7768,8 @@ void VulkanRenderer::create_pipeline() {
         return shader_cache.back().second.get();
     };
 
-    VkShaderModule edge_fragment = VK_NULL_HANDLE, plain_edges = VK_NULL_HANDLE, tess_vertex = VK_NULL_HANDLE;
+    VkShaderModule edge_fragment = VK_NULL_HANDLE, plain_edges = VK_NULL_HANDLE;
+    std::array<VkShaderModule, 2> spom_vertices{};
     std::array<VkShaderModule, 4> builtin_vertices{};
     std::array<VkShaderModule, 2> builtin_edge_vertices{};
     std::array<VkShaderModule, 5> grass_capable_modules{};
@@ -7815,7 +7784,7 @@ void VulkanRenderer::create_pipeline() {
             builtin_edge_vertices = {cached_shader("triangle_edges.vert.spv"), cached_shader("triangle_edges_terrain.vert.spv")};
             builtin_vertices = {cached_shader("editor_scene.vert.spv"), cached_shader("editor_scene_aa.vert.spv"),
                                 cached_shader("terrain.vert.spv"), cached_shader("terrain_aa.vert.spv")};
-            if (model_tessellation_enabled_) tess_vertex = cached_shader("editor_model_tess.vert.spv");
+            spom_vertices = {cached_shader("spom.vert.spv"), cached_shader("spom_aa.vert.spv")};
         }
         grass_capable_modules = {cached_shader("editor_model.vert.spv"),
             cached_shader("editor_model_aa.vert.spv"),
@@ -7903,7 +7872,8 @@ void VulkanRenderer::create_pipeline() {
                 !source.pColorBlendState->pAttachments[0].blendEnable) {
                 const auto vertex = source.pStages[0].module;
                 const bool builtin = std::ranges::find(builtin_vertices, vertex) != builtin_vertices.end();
-                const bool model = vertex == grass_capable_modules[0] || vertex == grass_capable_modules[1] || vertex == tess_vertex;
+                const bool model = vertex == grass_capable_modules[0] || vertex == grass_capable_modules[1] ||
+                    std::ranges::find(spom_vertices, vertex) != spom_vertices.end();
                 if (builtin || (model && source.pDepthStencilState->depthWriteEnable &&
                                 source.pDepthStencilState->depthCompareOp == VK_COMPARE_OP_GREATER)) {
                     const bool terrain = vertex == builtin_vertices[2] || vertex == builtin_vertices[3];
@@ -8125,14 +8095,6 @@ void VulkanRenderer::create_pipeline() {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
     };
-    const VkPipelineInputAssemblyStateCreateInfo patch_input_assembly{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-        .topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST,
-    };
-    const VkPipelineTessellationStateCreateInfo tessellation_state{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
-        .patchControlPoints = 3U,
-    };
     const VkVertexInputBindingDescription terrain_vertex_binding{
         .binding = 0,
         .stride = sizeof(TerrainVertex),
@@ -8244,7 +8206,7 @@ void VulkanRenderer::create_pipeline() {
             const VkGraphicsPipelineCreateInfo &source,
             GraphicsPipeline*& equal,
             GraphicsPipeline*& depth,
-            GraphicsPipeline** fade_depth = nullptr) {
+            GraphicsPipeline** fade_depth = nullptr, bool spom = false) {
             VkPipelineDepthStencilStateCreateInfo equal_state = depth_stencil;
             equal_state.depthCompareOp = VK_COMPARE_OP_EQUAL;
             equal_state.depthWriteEnable = VK_FALSE;
@@ -8282,33 +8244,16 @@ void VulkanRenderer::create_pipeline() {
             info.pNext = &rendering;
             info.pStages = source.pStages;
             if (source.pDynamicState == &model_dynamic_state) {
-                std::array<VkPipelineShaderStageCreateInfo, 4U> stages{};
-                std::copy_n(source.pStages, source.stageCount, stages.begin());
-                const bool temporal_model =
-                    source.pStages[0].module == cached_shader("editor_model_aa.vert.spv") ||
-                    (source.stageCount == 4U &&
-                     source.pStages[2].module == cached_shader("editor_model_tess_aa.tese.spv"));
-                if (source.pTessellationState == nullptr && source.stageCount == 2U) {
-                    stages[0] = VkPipelineShaderStageCreateInfo{
-                        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                        .stage = VK_SHADER_STAGE_VERTEX_BIT,
-                        .module = cached_shader("editor_model_depth_coverage.vert.spv"),
-                        .pName = "main"};
-                    stages[1] = VkPipelineShaderStageCreateInfo{
-                        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                        .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                        .module = cached_shader("editor_model_depth.frag.spv"),
-                        .pName = "main"};
-                    info.pVertexInputState = &editor_model_depth_vertex_input;
-                } else {
-                    stages[source.stageCount - 1U] = VkPipelineShaderStageCreateInfo{
-                        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                        .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                        .module = cached_shader(temporal_model
-                                                    ? "editor_model_depth_temporal.frag.spv"
-                                                    : "editor_model_depth.frag.spv"),
-                        .pName = "main"};
+                std::array stages{source.pStages[0], source.pStages[1]};
+                stages[0].module = cached_shader(spom ? "spom_depth.vert.spv" : "editor_model_depth_coverage.vert.spv");
+                stages[1].module = cached_shader(spom ? "spom_depth.frag.spv" : "editor_model_depth.frag.spv");
+                stages[1].pSpecializationInfo = nullptr;
+                auto depth_input = spom ? *source.pVertexInputState : editor_model_depth_vertex_input;
+                if (spom) {
+                    depth_input.vertexBindingDescriptionCount = 1U;
+                    depth_input.vertexAttributeDescriptionCount = 3U; // position, normal, UV
                 }
+                info.pVertexInputState = &depth_input;
                 info.pStages = stages.data();
                 info.pDepthStencilState = &depth_stencil;
                 info.pColorBlendState = &no_color;
@@ -8318,45 +8263,17 @@ void VulkanRenderer::create_pipeline() {
                 }
                 return;
             }
-            const bool tessellated = source.pTessellationState != nullptr;
-            std::array<VkPipelineShaderStageCreateInfo, 3U>
-                tessellated_depth_stages{};
-            if (tessellated) {
-                std::copy_n(
-                    source.pStages, 3U,
-                    tessellated_depth_stages.begin());
-                tessellated_depth_stages[2U].module =
-                    cached_shader("editor_model_tess_depth.tese.spv");
-                info.stageCount = static_cast<std::uint32_t>(
-                    tessellated_depth_stages.size());
-                info.pStages = tessellated_depth_stages.data();
-            } else {
-                info.stageCount = 1U;
-            }
+            info.stageCount = 1U;
             info.pDepthStencilState = &depth_stencil;
             info.pColorBlendState = &no_color;
             depth = define_geometry(info, "opaque depth-only prepass pipeline");
             if (fade_depth != nullptr) {
                 const VkShaderModule coverage = cached_shader("lod_depth.frag.spv");
-                std::array<VkPipelineShaderStageCreateInfo, 4U> coverage_stages{};
-                std::uint32_t coverage_stage_count = 0U;
-                if (tessellated) {
-                    std::copy_n(source.pStages, 3U, coverage_stages.begin());
-                    coverage_stages[2U].module =
-                        cached_shader("editor_model_tess_depth_fade.tese.spv");
-                    coverage_stage_count = 3U;
-                } else {
-                    coverage_stages[0] = VkPipelineShaderStageCreateInfo{
-                        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                        .stage = VK_SHADER_STAGE_VERTEX_BIT,
-                        .module = cached_shader("editor_model_depth.vert.spv"), .pName = "main"};
-                    coverage_stage_count = 1U;
-                }
-                coverage_stages[coverage_stage_count++] = VkPipelineShaderStageCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                    .module = coverage, .pName = "main"};
-                info.stageCount = coverage_stage_count;
+                std::array coverage_stages{source.pStages[0], source.pStages[1]};
+                coverage_stages[0].module = cached_shader("editor_model_depth.vert.spv");
+                coverage_stages[1].module = coverage;
+                coverage_stages[1].pSpecializationInfo = nullptr;
+                info.stageCount = 2U;
                 info.pStages = coverage_stages.data();
                 *fade_depth = define_geometry(info, "complementary LOD depth coverage pipeline");
             }
@@ -8447,53 +8364,16 @@ void VulkanRenderer::create_pipeline() {
                                 depth_geometry_.models, &lod_depth_model_);
         editor_model_pipeline_ = define_geometry(editor_model_pipeline_info, "textured editor model graphics pipeline");
 
-        if (model_tessellation_enabled_) {
-            const VkShaderModule tessellated_vertex =
-                cached_shader("editor_model_tess.vert.spv");
-            const VkShaderModule tessellated_control =
-                cached_shader("editor_model_tess.tesc.spv");
-            const VkShaderModule tessellated_evaluation =
-                cached_shader("editor_model_tess.tese.spv");
-            const std::array tessellated_stages{
-                VkPipelineShaderStageCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    .stage = VK_SHADER_STAGE_VERTEX_BIT,
-                    .module = tessellated_vertex,
-                    .pName = "main",
-                },
-                VkPipelineShaderStageCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    .stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
-                    .module = tessellated_control,
-                    .pName = "main",
-                },
-                VkPipelineShaderStageCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    .stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-                    .module = tessellated_evaluation,
-                    .pName = "main",
-                },
-                VkPipelineShaderStageCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                    .module = editor_model_fragment_module,
-                    .pName = "main",
-                    .pSpecializationInfo = &gi_specialization,
-                },
-            };
-            VkGraphicsPipelineCreateInfo tessellated_info =
-                editor_model_pipeline_info;
-            tessellated_info.stageCount =
-                static_cast<std::uint32_t>(tessellated_stages.size());
-            tessellated_info.pStages = tessellated_stages.data();
-            tessellated_info.pInputAssemblyState = &patch_input_assembly;
-            tessellated_info.pTessellationState = &tessellation_state;
-            create_prepass_variants(
-                tessellated_info, equal_direct_.tessellated_models,
-                depth_geometry_.tessellated_models,
-                &lod_depth_tessellated_model_);
-            tessellated_editor_model_pipeline_ = define_geometry(tessellated_info, "tessellated editor model graphics pipeline");
-        }
+        auto relief_stages = editor_model_stages;
+        relief_stages[0].module = cached_shader("spom.vert.spv");
+        relief_stages[1].module = cached_shader("spom_editor_model.frag.spv");
+        auto spom_info = editor_model_pipeline_info;
+        spom_info.pStages = relief_stages.data();
+        create_prepass_variants(
+            spom_info, equal_direct_.spom_models,
+            depth_geometry_.spom_models,
+            &lod_depth_spom_model_, true);
+        spom_editor_model_pipeline_ = define_geometry(spom_info, "SPOM editor model graphics pipeline");
     }
 #endif
     const VkShaderModule terrain_vertex_module =
@@ -8536,10 +8416,20 @@ void VulkanRenderer::create_pipeline() {
     };
     VkPipelineRenderingCreateInfo spatial_rendering_info = aa_rendering_info;
     spatial_rendering_info.colorAttachmentCount = 1U;
+    const auto model_stages_for = [&](bool spom, bool temporal, const std::filesystem::path& vertex,
+                                      const std::string& fragment, const VkSpecializationInfo* specialization) {
+        return std::array{
+            VkPipelineShaderStageCreateInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = cached_shader(spom
+                    ? std::filesystem::path(temporal ? "spom_aa.vert.spv" : "spom.vert.spv") : vertex), .pName = "main"},
+            VkPipelineShaderStageCreateInfo{.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = cached_shader(spom ? "spom_" + fragment : fragment),
+                .pName = "main", .pSpecializationInfo = specialization}};
+    };
     const auto create_aa_geometry_pipeline =
         [this, &gi_specialization, &coverage_specialization, &pipeline_info, &aa_rendering_info, &aa_color_blend,
          &spatial_rendering_info, &color_blend, &create_prepass_variants,
-         &patch_input_assembly, &tessellation_state, &cached_shader, &model_dynamic_state,
+         &model_stages_for, &model_dynamic_state,
          &define_geometry](
             const std::filesystem::path &vertex_path, const std::filesystem::path &fragment_path,
             const VkPipelineVertexInputStateCreateInfo &vertex_input_state,
@@ -8548,56 +8438,11 @@ void VulkanRenderer::create_pipeline() {
             GraphicsPipeline*& depth, const bool temporal = true,
             const VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
             GraphicsPipeline** const fade_depth = nullptr,
-            const bool tessellated_model = false,
+            const bool spom_model = false,
             const bool alpha_to_coverage = false) {
-            const VkShaderModule vertex =
-                cached_shader(tessellated_model
-                    ? std::filesystem::path("editor_model_tess.vert.spv")
-                    : vertex_path);
-            VkShaderModule tessellation_control = VK_NULL_HANDLE;
-            VkShaderModule tessellation_evaluation = VK_NULL_HANDLE;
-            if (tessellated_model) {
-                tessellation_control =
-                    cached_shader("editor_model_tess.tesc.spv");
-                tessellation_evaluation = cached_shader(
-                    temporal
-                    ? "editor_model_tess_aa.tese.spv"
-                    : "editor_model_tess.tese.spv");
-            }
-            const VkShaderModule fragment =
-                cached_shader(fragment_path);
-            std::array<VkPipelineShaderStageCreateInfo, 4U> shader_stages{};
-            shader_stages[0] = VkPipelineShaderStageCreateInfo{
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .stage = VK_SHADER_STAGE_VERTEX_BIT,
-                .module = vertex,
-                .pName = "main",
-            };
-            std::uint32_t shader_stage_count = 1U;
-            if (tessellated_model) {
-                shader_stages[shader_stage_count++] =
-                    VkPipelineShaderStageCreateInfo{
-                        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                        .stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
-                        .module = tessellation_control,
-                        .pName = "main",
-                    };
-                shader_stages[shader_stage_count++] =
-                    VkPipelineShaderStageCreateInfo{
-                        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                        .stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-                        .module = tessellation_evaluation,
-                        .pName = "main",
-                    };
-            }
-            shader_stages[shader_stage_count++] =
-                VkPipelineShaderStageCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                    .module = fragment,
-                    .pName = "main",
-                    .pSpecializationInfo = alpha_to_coverage ? &coverage_specialization : &gi_specialization,
-                };
+            const auto stages = model_stages_for(
+                spom_model, temporal, vertex_path, fragment_path.string(),
+                alpha_to_coverage ? &coverage_specialization : &gi_specialization);
             VkGraphicsPipelineCreateInfo info = pipeline_info;
             VkPipelineMultisampleStateCreateInfo sample_state =
                 *pipeline_info.pMultisampleState;
@@ -8607,18 +8452,14 @@ void VulkanRenderer::create_pipeline() {
                 (samples != VK_SAMPLE_COUNT_1_BIT && alpha_to_coverage) ? VK_TRUE : VK_FALSE;
             info.pMultisampleState = &sample_state;
             info.pNext = temporal ? &aa_rendering_info : &spatial_rendering_info;
-            info.stageCount = shader_stage_count;
-            info.pStages = shader_stages.data();
+            info.stageCount = 2U;
+            info.pStages = stages.data();
             info.pVertexInputState = &vertex_input_state;
             if (vertex_path.string().starts_with("editor_model"))
                 info.pDynamicState = &model_dynamic_state;
             info.pInputAssemblyState = &input_assembly_state;
-            if (tessellated_model) {
-                info.pInputAssemblyState = &patch_input_assembly;
-                info.pTessellationState = &tessellation_state;
-            }
             info.pColorBlendState = temporal ? &aa_color_blend : &color_blend;
-            create_prepass_variants(info, equal, depth, fade_depth);
+            create_prepass_variants(info, equal, depth, fade_depth, spom_model);
             return define_geometry(info, debug_name);
         };
     aa_pipeline_ = create_aa_geometry_pipeline(
@@ -8657,19 +8498,17 @@ void VulkanRenderer::create_pipeline() {
                 "AA textured editor model graphics pipeline", equal_temporal_.models,
                 depth_temporal_geometry_.models, true, VK_SAMPLE_COUNT_1_BIT,
                 &lod_depth_temporal_model_);
-        if (model_tessellation_enabled_) {
-            aa_tessellated_editor_model_pipeline_ =
-                create_aa_geometry_pipeline(
-                    "editor_model_aa.vert.spv",
-                    editor_model_aa_frag_spv,
-                    editor_model_vertex_input,
-                    input_assembly,
-                    "AA tessellated editor model graphics pipeline",
-                    equal_temporal_.tessellated_models,
-                    depth_temporal_geometry_.tessellated_models,
-                    true, VK_SAMPLE_COUNT_1_BIT,
-                    &lod_depth_temporal_tessellated_model_, true);
-        }
+        aa_spom_editor_model_pipeline_ =
+            create_aa_geometry_pipeline(
+                "editor_model_aa.vert.spv",
+                editor_model_aa_frag_spv,
+                aa_editor_model_vertex_input,
+                input_assembly,
+                "AA SPOM editor model graphics pipeline",
+                equal_temporal_.spom_models,
+                depth_temporal_geometry_.spom_models,
+                true, VK_SAMPLE_COUNT_1_BIT,
+                &lod_depth_temporal_spom_model_, true);
     }
 #endif
     aa_terrain_pipeline_ = create_aa_geometry_pipeline(
@@ -8692,16 +8531,14 @@ void VulkanRenderer::create_pipeline() {
             editor_model_vertex_input, input_assembly,
             "SMAA color-only model pipeline", equal_spatial_.models,
             depth_geometry_.models, false);
-        if (model_tessellation_enabled_) {
-            smaa_geometry_.tessellated_models =
-                create_aa_geometry_pipeline(
-                    "editor_model.vert.spv", editor_model_frag_spv,
-                    editor_model_vertex_input, input_assembly,
-                    "SMAA color-only tessellated model pipeline",
-                    equal_spatial_.tessellated_models,
-                    depth_geometry_.tessellated_models, false,
-                    VK_SAMPLE_COUNT_1_BIT, nullptr, true);
-        }
+        smaa_geometry_.spom_models =
+            create_aa_geometry_pipeline(
+                "editor_model.vert.spv", editor_model_frag_spv,
+                editor_model_vertex_input, input_assembly,
+                "SMAA color-only SPOM model pipeline",
+                equal_spatial_.spom_models,
+                depth_geometry_.spom_models, false,
+                VK_SAMPLE_COUNT_1_BIT, nullptr, true);
     }
 #endif
     smaa_geometry_.terrain = create_aa_geometry_pipeline(
@@ -8730,16 +8567,14 @@ void VulkanRenderer::create_pipeline() {
                 editor_model_vertex_input, input_assembly, debug_name,
                 equal_msaa_[index].models, depth_msaa_geometry_[index].models,
                 false, msaa_samples[index], &lod_depth_msaa_model_[index], false, true);
-            if (model_tessellation_enabled_) {
-                msaa_geometry_[index].tessellated_models =
-                    create_aa_geometry_pipeline(
-                        "editor_model.vert.spv", editor_model_frag_spv,
-                        editor_model_vertex_input, input_assembly, debug_name,
-                        equal_msaa_[index].tessellated_models,
-                        depth_msaa_geometry_[index].tessellated_models,
-                        false, msaa_samples[index],
-                        &lod_depth_msaa_tessellated_model_[index], true, true);
-            }
+            msaa_geometry_[index].spom_models =
+                create_aa_geometry_pipeline(
+                    "editor_model.vert.spv", editor_model_frag_spv,
+                    editor_model_vertex_input, input_assembly, debug_name,
+                    equal_msaa_[index].spom_models,
+                    depth_msaa_geometry_[index].spom_models,
+                    false, msaa_samples[index],
+                    &lod_depth_msaa_spom_model_[index], true, true);
         }
 #endif
         msaa_geometry_[index].terrain = create_aa_geometry_pipeline(
@@ -8782,7 +8617,7 @@ void VulkanRenderer::create_pipeline() {
         [this, &gi_specialization, &pipeline_info, &create_prepass_variants, &define_geometry,
          &sss_spatial_rendering, &sss_temporal_rendering,
          &sss_spatial_blend, &sss_temporal_blend,
-         &patch_input_assembly, &tessellation_state, &cached_shader, &model_dynamic_state](
+         &model_stages_for, &model_dynamic_state](
             const std::filesystem::path& vertex_path,
             const std::filesystem::path& fragment_path,
             const VkPipelineVertexInputStateCreateInfo& vertex_input_state,
@@ -8791,67 +8626,22 @@ void VulkanRenderer::create_pipeline() {
             GraphicsPipeline*& equal,
             GraphicsPipeline*& existing_depth,
             const char* debug_name,
-            const bool tessellated_model = false) {
-            const VkShaderModule vertex = cached_shader(
-                tessellated_model
-                ? std::filesystem::path("editor_model_tess.vert.spv")
-                : vertex_path);
-            VkShaderModule tessellation_control = VK_NULL_HANDLE;
-            VkShaderModule tessellation_evaluation = VK_NULL_HANDLE;
-            if (tessellated_model) {
-                tessellation_control =
-                    cached_shader("editor_model_tess.tesc.spv");
-                tessellation_evaluation = cached_shader(
-                    temporal
-                    ? "editor_model_tess_aa.tese.spv"
-                    : "editor_model_tess.tese.spv");
-            }
-            const VkShaderModule fragment = cached_shader(fragment_path);
-            std::array<VkPipelineShaderStageCreateInfo, 4U> stages{};
-            stages[0] = VkPipelineShaderStageCreateInfo{
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .stage = VK_SHADER_STAGE_VERTEX_BIT,
-                .module = vertex,
-                .pName = "main",
-            };
-            std::uint32_t stage_count = 1U;
-            if (tessellated_model) {
-                stages[stage_count++] = VkPipelineShaderStageCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    .stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
-                    .module = tessellation_control,
-                    .pName = "main",
-                };
-                stages[stage_count++] = VkPipelineShaderStageCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    .stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-                    .module = tessellation_evaluation,
-                    .pName = "main",
-                };
-            }
-            stages[stage_count++] = VkPipelineShaderStageCreateInfo{
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                .module = fragment,
-                .pName = "main",
-                .pSpecializationInfo = &gi_specialization,
-            };
+            const bool spom_model = false) {
+            const auto stages = model_stages_for(
+                spom_model, temporal, vertex_path, fragment_path.string(),
+                &gi_specialization);
             VkGraphicsPipelineCreateInfo info = pipeline_info;
             info.pNext = temporal
                 ? static_cast<const void*>(&sss_temporal_rendering)
                 : static_cast<const void*>(&sss_spatial_rendering);
-            info.stageCount = stage_count;
+            info.stageCount = 2U;
             info.pStages = stages.data();
             info.pVertexInputState = &vertex_input_state;
             if (vertex_path.string().starts_with("editor_model"))
                 info.pDynamicState = &model_dynamic_state;
             info.pInputAssemblyState = &input_assembly_state;
-            if (tessellated_model) {
-                info.pInputAssemblyState = &patch_input_assembly;
-                info.pTessellationState = &tessellation_state;
-            }
             info.pColorBlendState = temporal ? &sss_temporal_blend : &sss_spatial_blend;
-            create_prepass_variants(info, equal, existing_depth);
+            create_prepass_variants(info, equal, existing_depth, nullptr, spom_model);
             return define_geometry(info, debug_name);
         };
     subsurface_spatial_.cubes = create_subsurface_geometry_pipeline(
@@ -8895,23 +8685,21 @@ void VulkanRenderer::create_pipeline() {
             aa_sss_editor_model_vertex_input, input_assembly, true,
             equal_subsurface_temporal_.models, depth_temporal_geometry_.models,
             "SSS temporal editor model pipeline");
-        if (model_tessellation_enabled_) {
-            subsurface_spatial_.tessellated_models =
-                create_subsurface_geometry_pipeline(
-                    "editor_model.vert.spv", editor_model_sss_frag_spv,
-                    editor_model_vertex_input, input_assembly, false,
-                    equal_subsurface_spatial_.tessellated_models,
-                    depth_geometry_.tessellated_models,
-                    "SSS spatial tessellated editor model pipeline", true);
-            subsurface_temporal_.tessellated_models =
-                create_subsurface_geometry_pipeline(
-                    "editor_model_aa.vert.spv",
-                    editor_model_aa_sss_frag_spv,
-                    editor_model_vertex_input, input_assembly, true,
-                    equal_subsurface_temporal_.tessellated_models,
-                    depth_temporal_geometry_.tessellated_models,
-                    "SSS temporal tessellated editor model pipeline", true);
-        }
+        subsurface_spatial_.spom_models =
+            create_subsurface_geometry_pipeline(
+                "editor_model.vert.spv", editor_model_sss_frag_spv,
+                editor_model_vertex_input, input_assembly, false,
+                equal_subsurface_spatial_.spom_models,
+                depth_geometry_.spom_models,
+                "SSS spatial SPOM editor model pipeline", true);
+        subsurface_temporal_.spom_models =
+            create_subsurface_geometry_pipeline(
+                "editor_model_aa.vert.spv",
+                editor_model_aa_sss_frag_spv,
+                aa_sss_editor_model_vertex_input, input_assembly, true,
+                equal_subsurface_temporal_.spom_models,
+                depth_temporal_geometry_.spom_models,
+                "SSS temporal SPOM editor model pipeline", true);
     }
 #endif
 
@@ -9086,45 +8874,11 @@ void VulkanRenderer::create_pipeline() {
                 const char* const debug_name,
                 const bool temporal,
                 const bool subsurface,
-                const bool tessellated_model,
+                const bool spom_model,
                 const VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
-                const VkShaderModule vertex = cached_shader(
-                    tessellated_model
-                        ? "editor_model_tess.vert.spv"
-                        : (temporal ? "editor_model_aa.vert.spv" : "editor_model.vert.spv"));
-                const VkShaderModule fragment = cached_shader(fragment_shader);
-                std::array<VkPipelineShaderStageCreateInfo, 4U> stages{};
-                stages[0] = VkPipelineShaderStageCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    .stage = VK_SHADER_STAGE_VERTEX_BIT,
-                    .module = vertex,
-                    .pName = "main",
-                };
-                std::uint32_t stage_count = 1U;
-                if (tessellated_model) {
-                    stages[stage_count++] = VkPipelineShaderStageCreateInfo{
-                        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                        .stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
-                        .module = cached_shader("editor_model_tess.tesc.spv"),
-                        .pName = "main",
-                    };
-                    stages[stage_count++] = VkPipelineShaderStageCreateInfo{
-                        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                        .stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-                        .module = cached_shader(
-                            temporal
-                                ? "editor_model_tess_aa.tese.spv"
-                                : "editor_model_tess.tese.spv"),
-                        .pName = "main",
-                    };
-                }
-                stages[stage_count++] = VkPipelineShaderStageCreateInfo{
-                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                    .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-                    .module = fragment,
-                    .pName = "main",
-                    .pSpecializationInfo = &gi_specialization,
-                };
+                const auto stages = model_stages_for(
+                    spom_model, temporal, (temporal ? "editor_model_aa.vert.spv" : "editor_model.vert.spv"), std::string(fragment_shader),
+                    &gi_specialization);
                 VkPipelineDepthStencilStateCreateInfo depth = depth_stencil;
                 depth.depthTestEnable = VK_TRUE;
                 depth.depthWriteEnable = VK_FALSE;
@@ -9192,14 +8946,12 @@ void VulkanRenderer::create_pipeline() {
                 blend.pAttachments = attachments.data();
 
                 VkGraphicsPipelineCreateInfo info = base_info;
-                info.stageCount = stage_count;
+                info.stageCount = 2U;
                 info.pStages = stages.data();
-                info.pVertexInputState = (temporal && !tessellated_model)
+                info.pVertexInputState = temporal
                     ? &transparent_aa_vertex_input
                     : &editor_model_vertex_input;
-                info.pInputAssemblyState =
-                    tessellated_model ? &patch_input_assembly : &input_assembly;
-                info.pTessellationState = tessellated_model ? &tessellation_state : nullptr;
+                info.pInputAssemblyState = &input_assembly;
                 info.pRasterizationState = &rasterization;
                 info.pMultisampleState = &sample_state;
                 info.pDepthStencilState = &depth;
@@ -9220,11 +8972,11 @@ void VulkanRenderer::create_pipeline() {
                 target.models = create_transparent(
                     base_info, fragment_shader, model_name.c_str(),
                     temporal, subsurface, false, samples);
-                if (model_tessellation_enabled_) {
-                    const std::string tess_name =
-                        std::string(debug_prefix) + " transparent tessellated model pipeline";
-                    target.tessellated_models = create_transparent(
-                        base_info, fragment_shader, tess_name.c_str(),
+                if (authored_scene_enabled_) {
+                    const std::string spom_name =
+                        std::string(debug_prefix) + " transparent SPOM model pipeline";
+                    target.spom_models = create_transparent(
+                        base_info, fragment_shader, spom_name.c_str(),
                         temporal, subsurface, true, samples);
                 }
             };
@@ -9342,8 +9094,6 @@ void VulkanRenderer::create_pipeline() {
     auto authored_shadow_info = scene_shadow_pipeline_info;
     authored_shadow_info.pStages = &authored_shadow_stage;
     authored_shadow_pipeline_ = define_pipeline(authored_shadow_info, "authored cube shadow pipeline");
-    auto model_shadow_input = editor_model_vertex_input;
-    model_shadow_input.vertexAttributeDescriptionCount = 3U;
     const auto model_shadow_shader = cached_shader("editor_model_shadow.vert.spv");
     const VkShaderModule model_shadow_fragment = cached_shader("editor_model_depth.frag.spv");
     const std::array model_shadow_stages{
@@ -9353,44 +9103,20 @@ void VulkanRenderer::create_pipeline() {
             .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = model_shadow_fragment, .pName = "main"},
     };
     VkGraphicsPipelineCreateInfo model_shadow_info = authored_shadow_info;
-    model_shadow_info.pVertexInputState = &model_shadow_input;
+    model_shadow_info.pVertexInputState = &editor_model_depth_vertex_input;
     model_shadow_info.stageCount = static_cast<std::uint32_t>(model_shadow_stages.size());
     model_shadow_info.pStages = model_shadow_stages.data();
     model_shadow_info.pDynamicState = &model_dynamic_state;
     model_shadow_pipeline_ = define_geometry(model_shadow_info, "imported model shadow pipeline");
-    if (model_tessellation_enabled_) {
-        const VkShaderModule model_shadow_vertex = cached_shader("editor_model_tess_shadow.vert.spv");
-        const VkShaderModule model_shadow_control = cached_shader("editor_model_tess_shadow.tesc.spv");
-        const VkShaderModule model_shadow_evaluation = cached_shader("editor_model_tess_shadow.tese.spv");
-        const std::array model_tess_shadow_stages{
-            VkPipelineShaderStageCreateInfo{
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .stage = VK_SHADER_STAGE_VERTEX_BIT,
-                .module = model_shadow_vertex,
-                .pName = "main",
-            },
-            VkPipelineShaderStageCreateInfo{
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT,
-                .module = model_shadow_control,
-                .pName = "main",
-            },
-            VkPipelineShaderStageCreateInfo{
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-                .module = model_shadow_evaluation,
-                .pName = "main",
-            },
-        };
-        auto model_shadow_tess_input = editor_model_vertex_input;
-        model_shadow_tess_input.vertexAttributeDescriptionCount = 3U;
-        model_shadow_info.stageCount =
-            static_cast<std::uint32_t>(model_tess_shadow_stages.size());
-        model_shadow_info.pStages = model_tess_shadow_stages.data();
-        model_shadow_info.pVertexInputState = &model_shadow_tess_input;
-        model_shadow_info.pInputAssemblyState = &patch_input_assembly;
-        model_shadow_info.pTessellationState = &tessellation_state;
-        tessellated_model_shadow_pipeline_ = define_pipeline(model_shadow_info, "tessellated imported model shadow pipeline");
+    if (authored_scene_enabled_) {
+        auto relief_stages = model_shadow_stages;
+        relief_stages[0].module = cached_shader("spom_shadow.vert.spv");
+        relief_stages[1].module = cached_shader("spom_shadow.frag.spv");
+        auto relief_input = editor_model_vertex_input;
+        relief_input.vertexAttributeDescriptionCount = 3U;
+        model_shadow_info.pVertexInputState = &relief_input;
+        model_shadow_info.pStages = relief_stages.data();
+        spom_model_shadow_pipeline_ = define_pipeline(model_shadow_info, "SPOM model shadow pipeline");
     }
 #endif
 
@@ -9850,7 +9576,7 @@ void VulkanRenderer::destroy_pipeline() noexcept {
         depth_msaa_geometry_[index] = {};
         equal_msaa_[index] = {};
         lod_depth_msaa_model_[index] = {};
-        lod_depth_msaa_tessellated_model_[index] = {};
+        lod_depth_msaa_spom_model_[index] = {};
     }
     subsurface_horizontal_pipeline_ = nullptr;
     subsurface_vertical_pipeline_ = nullptr;
@@ -9862,8 +9588,8 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     depth_temporal_geometry_ = {};
     lod_depth_model_ = {};
     lod_depth_temporal_model_ = {};
-    lod_depth_tessellated_model_ = {};
-    lod_depth_temporal_tessellated_model_ = {};
+    lod_depth_spom_model_ = {};
+    lod_depth_temporal_spom_model_ = {};
     equal_direct_ = {};
     equal_spatial_ = {};
     equal_temporal_ = {};
@@ -9872,7 +9598,7 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     tonemap_pipeline_ = nullptr;
     authored_shadow_pipeline_ = {};
     model_shadow_pipeline_ = {};
-    tessellated_model_shadow_pipeline_ = {};
+    spom_model_shadow_pipeline_ = {};
     smaa_geometry_ = {};
     if (compute_pipeline_ != VK_NULL_HANDLE) {
         vkDestroyPipeline(context_->device(), compute_pipeline_, nullptr);
@@ -9913,7 +9639,7 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     aa_ocean_pipeline_ = {};
 #if NANE_EDITOR_ENABLED
     aa_editor_model_pipeline_ = {};
-    aa_tessellated_editor_model_pipeline_ = {};
+    aa_spom_editor_model_pipeline_ = {};
     transparent_wboit_ = {};
     wboit_composite_ = nullptr;
     transparent_direct_ = {};
@@ -9933,7 +9659,7 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     scene_shadow_pipeline_ = nullptr;
     scene_pipeline_ = nullptr;
 #if NANE_EDITOR_ENABLED
-    tessellated_editor_model_pipeline_ = nullptr;
+    spom_editor_model_pipeline_ = nullptr;
     editor_model_pipeline_ = nullptr;
 #endif
     terrain_pipeline_ = nullptr;
@@ -10741,20 +10467,20 @@ void VulkanRenderer::record_commands(
             GraphicsPipeline* const cube_pipeline,
             GraphicsPipeline* const scene_pipeline,
             GraphicsPipeline* const editor_model_pipeline,
-            GraphicsPipeline* const tessellated_editor_model_pipeline,
+            GraphicsPipeline* const spom_editor_model_pipeline,
             GraphicsPipeline* const terrain_pipeline,
             GraphicsPipeline* const sky_pipeline,
             const WaterPipelines* water_pipelines,
             const bool depth_only = false,
             const TransparentModelPipelines* const transparent_pipelines = nullptr,
             GraphicsPipeline* const depth_write_editor_model_pipeline = nullptr,
-            GraphicsPipeline* const depth_write_tessellated_editor_model_pipeline = nullptr) {
+            GraphicsPipeline* const depth_write_spom_editor_model_pipeline = nullptr) {
 #if !NANE_EDITOR_ENABLED
             static_cast<void>(editor_model_pipeline);
-            static_cast<void>(tessellated_editor_model_pipeline);
+            static_cast<void>(spom_editor_model_pipeline);
             static_cast<void>(transparent_pipelines);
             static_cast<void>(depth_write_editor_model_pipeline);
-            static_cast<void>(depth_write_tessellated_editor_model_pipeline);
+            static_cast<void>(depth_write_spom_editor_model_pipeline);
 #endif
             const bool instancing = mode_ == RunMode::instancing;
             bool draw_sky = !depth_only && !instancing;
@@ -10769,9 +10495,9 @@ void VulkanRenderer::record_commands(
                 const auto coverage = foliage_draw_coverage(draw.coverage, visibility_settings_.foliage_alpha.mode);
                 return strand_hair || (is_msaa(anti_aliasing_.method) && (coverage & material_coverage_alpha_mask_bit));
             };
-            const auto select_model_pipeline = [&](bool tessellated, bool skip_prepass, const EditorModelDraw& draw) {
-                auto* base = tessellated ? tessellated_editor_model_pipeline : editor_model_pipeline;
-                auto* write = tessellated ? depth_write_tessellated_editor_model_pipeline : depth_write_editor_model_pipeline;
+            const auto select_model_pipeline = [&](bool spom, bool skip_prepass, const EditorModelDraw& draw) {
+                auto* base = spom ? spom_editor_model_pipeline : editor_model_pipeline;
+                auto* write = spom ? depth_write_spom_editor_model_pipeline : depth_write_editor_model_pipeline;
                 return model_geometry_pipeline(!depth_only && skip_prepass && write ? write : base, draw);
             };
 #endif
@@ -10797,14 +10523,14 @@ void VulkanRenderer::record_commands(
                                 !cluster_lod_enabled_ && pipeline->mesh) pipeline = pipeline->mesh;
                             add(pipeline);
                         };
-                        const bool tessellated = model_tessellation_enabled_ && draw.tessellation.enabled();
+                        const bool spom = draw.tessellation.enabled();
                         if (draw.coverage & material_coverage_transparent_mask) {
                             if (transparent_pipelines)
-                                add_model(tessellated ? transparent_pipelines->tessellated_models : transparent_pipelines->models);
+                                add_model(spom ? transparent_pipelines->spom_models : transparent_pipelines->models);
                         } else {
                             const auto& material = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index].material;
                             const bool skip = skip_model_prepass(draw, material.model == MaterialModel::strand_hair);
-                            if (!depth_only || !skip) add_model(select_model_pipeline(tessellated, skip, draw));
+                            if (!depth_only || !skip) add_model(select_model_pipeline(spom, skip, draw));
                         }
                     }
                 }
@@ -10841,16 +10567,16 @@ void VulkanRenderer::record_commands(
                 GraphicsPipeline* pipeline = nullptr;
                 VkDescriptorSet material_set = VK_NULL_HANDLE;
                 std::size_t asset_bind_key = std::numeric_limits<std::size_t>::max();
-                std::size_t tessellation_asset = std::numeric_limits<std::size_t>::max();
-                std::uint32_t tessellation_submesh = std::numeric_limits<std::uint32_t>::max();
+                std::size_t spom_asset = std::numeric_limits<std::size_t>::max();
+                std::uint32_t spom_submesh = std::numeric_limits<std::uint32_t>::max();
             };
             const auto record_model_draw =
-                [this, command_buffer, &frame, extent, vertex_offset, resolve_vegetation_aa](
+                [this, command_buffer, &frame, vertex_offset, resolve_vegetation_aa](
                     const EditorModelDraw& draw,
                     const std::size_t draw_index,
                     GraphicsPipeline* const desired_pipeline,
                     const VkCullModeFlags cull_mode,
-                    const bool tessellated_draw,
+                    const bool spom_draw,
                     const bool interleave_masked_lods,
                     const std::size_t lod_band,
                     ModelDrawState& state) {
@@ -10858,7 +10584,7 @@ void VulkanRenderer::record_commands(
                         editor_model_assets_[draw.asset_index];
                     const auto& submesh = asset.submeshes[draw.submesh_index];
                     if (interleave_masked_lods) {
-                        if (tessellated_draw || (draw.uses_skinned_pool && !asset.skinned_lods)) {
+                        if (spom_draw || (draw.uses_skinned_pool && !asset.skinned_lods)) {
                             if (lod_band > 0U) return;
                         } else if (submesh.lod_count[lod_band] == 0U) {
                             return;
@@ -10896,34 +10622,12 @@ void VulkanRenderer::record_commands(
                         draw_meshlets(command_buffer, frame.visibility, draw, draw_index, interleave_masked_lods, lod_band);
                         return;
                     }
-                    if (tessellated_draw &&
-                        (draw.asset_index != state.tessellation_asset ||
-                         draw.submesh_index != state.tessellation_submesh)) {
-                        const MaterialTessellation& settings = draw.tessellation;
-                        const std::array tessellation_push{
-                            settings.displacement_scale,
-                            settings.displacement_center,
-                            static_cast<float>(extent.height) /
-                                (2.0F * std::max(settings.target_edge_pixels, 1.0F)),
-                            settings.maximum_factor,
-                            settings.up_facing_only != 0U ? 1.0F : 0.0F,
-                            settings.normal_threshold,
-                            settings.uv_edge_fade,
-                            static_cast<float>(extent.width) /
-                                static_cast<float>(std::max(extent.height, 1U)),
-                            draw.tessellation_uv_bounds.x,
-                            draw.tessellation_uv_bounds.y,
-                            draw.tessellation_uv_bounds.z,
-                            draw.tessellation_uv_bounds.w,
-                        };
-                        vkCmdPushConstants(
-                            command_buffer, pipeline_layout_,
-                            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
-                                VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
-                            80U, sizeof(tessellation_push),
-                            tessellation_push.data());
-                        state.tessellation_asset = draw.asset_index;
-                        state.tessellation_submesh = draw.submesh_index;
+                    if (spom_draw &&
+                        (draw.asset_index != state.spom_asset ||
+                         draw.submesh_index != state.spom_submesh)) {
+                        push_spom(command_buffer, draw);
+                        state.spom_asset = draw.asset_index;
+                        state.spom_submesh = draw.submesh_index;
                     }
                     const std::size_t draw_bind_key =
                         (static_cast<std::size_t>(draw.asset_index) << 1U) |
@@ -10963,12 +10667,12 @@ void VulkanRenderer::record_commands(
                             sizeof(VkDrawIndexedIndirectCommand);
                         if (interleave_masked_lods) {
                             const std::size_t active_lod =
-                                (tessellated_draw || (draw.uses_skinned_pool && !asset.skinned_lods)) ? 0U : lod_band;
+                                (spom_draw || (draw.uses_skinned_pool && !asset.skinned_lods)) ? 0U : lod_band;
                             vkCmdDrawIndexedIndirect(
                                 command_buffer, frame.visibility.indirect.handle(),
                                 group_base + active_lod * sizeof(VkDrawIndexedIndirectCommand),
                                 1U, sizeof(VkDrawIndexedIndirectCommand));
-                        } else if (tessellated_draw || (draw.uses_skinned_pool && !asset.skinned_lods)) {
+                        } else if (spom_draw || (draw.uses_skinned_pool && !asset.skinned_lods)) {
                             vkCmdDrawIndexedIndirect(
                                 command_buffer, frame.visibility.indirect.handle(),
                                 group_base, 1U, sizeof(VkDrawIndexedIndirectCommand));
@@ -11131,10 +10835,9 @@ void VulkanRenderer::record_commands(
                                     (profile && is_strand_hair != hair_pass)) {
                                     continue;
                                 }
-                                const bool tessellated_draw =
-                                    model_tessellation_enabled_ &&
+                                const bool spom_draw =
                                     draw.tessellation.enabled();
-                                auto* desired_pipeline = select_model_pipeline(tessellated_draw, skip_depth_prepass_for_draw, draw);
+                                auto* desired_pipeline = select_model_pipeline(spom_draw, skip_depth_prepass_for_draw, draw);
                                 const VkCullModeFlags cull_mode =
                                     (draw.coverage & material_coverage_two_sided_bit) != 0U
                                         ? VK_CULL_MODE_NONE
@@ -11144,7 +10847,7 @@ void VulkanRenderer::record_commands(
                                     draw_index,
                                     desired_pipeline,
                                     cull_mode,
-                                    tessellated_draw,
+                                    spom_draw,
                                     interleave_masked_lods,
                                     lod_band,
                                     opaque_draw_state);
@@ -11218,8 +10921,8 @@ void VulkanRenderer::record_commands(
                 ModelDrawState line_state{};
                 for (std::size_t i = 0; i < draws.size(); ++i) {
                     const auto& draw = draws[i];
-                    const bool displaced = model_tessellation_enabled_ && draw.tessellation.enabled();
-                    auto* base = displaced ? depth_write_tessellated_editor_model_pipeline : depth_write_editor_model_pipeline;
+                    const bool displaced = draw.tessellation.enabled();
+                    auto* base = displaced ? depth_write_spom_editor_model_pipeline : depth_write_editor_model_pipeline;
                     if (!base || !base->wireframe) continue;
                     const auto& part = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
                     const auto pipeline = part.material.model == MaterialModel::gpu_grass
@@ -11358,12 +11061,11 @@ void VulkanRenderer::record_commands(
                             editor_model_assets_[draw.asset_index]
                                 .submeshes[draw.submesh_index]
                                 .material.model == MaterialModel::strand_hair;
-                        const bool tessellated_draw =
-                            model_tessellation_enabled_ &&
+                        const bool spom_draw =
                             draw.tessellation.enabled() &&
-                            transparent_pipelines->tessellated_models != nullptr;
-                        GraphicsPipeline* const desired_pipeline = tessellated_draw
-                            ? transparent_pipelines->tessellated_models
+                            transparent_pipelines->spom_models != nullptr;
+                        GraphicsPipeline* const desired_pipeline = spom_draw
+                            ? transparent_pipelines->spom_models
                             : transparent_pipelines->models;
                         if (is_strand_hair) {
                             record_model_draw(
@@ -11371,7 +11073,7 @@ void VulkanRenderer::record_commands(
                                 entry.draw_index,
                                 desired_pipeline,
                                 VK_CULL_MODE_NONE,
-                                tessellated_draw,
+                                spom_draw,
                                 false,
                                 0U,
                                 transparent_state);
@@ -11381,7 +11083,7 @@ void VulkanRenderer::record_commands(
                                 entry.draw_index,
                                 desired_pipeline,
                                 VK_CULL_MODE_FRONT_BIT,
-                                tessellated_draw,
+                                spom_draw,
                                 false,
                                 0U,
                                 transparent_state);
@@ -11390,7 +11092,7 @@ void VulkanRenderer::record_commands(
                                 entry.draw_index,
                                 desired_pipeline,
                                 VK_CULL_MODE_BACK_BIT,
-                                tessellated_draw,
+                                spom_draw,
                                 false,
                                 0U,
                                 transparent_state);
@@ -11400,7 +11102,7 @@ void VulkanRenderer::record_commands(
                                 entry.draw_index,
                                 desired_pipeline,
                                 VK_CULL_MODE_BACK_BIT,
-                                tessellated_draw,
+                                spom_draw,
                                 false,
                                 0U,
                                 transparent_state);
@@ -11450,16 +11152,16 @@ void VulkanRenderer::record_commands(
                             : temporal ? lod_depth_temporal_model_
                                        : lod_depth_model_)
             : pipelines.models;
-        const auto tessellated_model_depth =
+        const auto spom_model_depth =
             lod_fade_actual() != LodFadePattern::off
             ? (multisampled
-                   ? lod_depth_msaa_tessellated_model_[sample_index]
+                   ? lod_depth_msaa_spom_model_[sample_index]
                    : temporal
-                   ? lod_depth_temporal_tessellated_model_
-                   : lod_depth_tessellated_model_)
-            : pipelines.tessellated_models;
+                   ? lod_depth_temporal_spom_model_
+                   : lod_depth_spom_model_)
+            : pipelines.spom_models;
         draw_geometry(extent, pipelines.cubes, pipelines.scene, model_depth,
-                      tessellated_model_depth, pipelines.terrain,
+                      spom_model_depth, pipelines.terrain,
                       VK_NULL_HANDLE, VK_NULL_HANDLE, true);
         vkCmdEndRendering(command_buffer);
         // STORE/LOAD crosses dynamic rendering instances: make depth writes
@@ -11871,8 +11573,8 @@ void VulkanRenderer::record_commands(
                 : prepassed_pipeline(scene_pipeline_, equal_direct_.scene),
             authored_scene_enabled_
                 ? prepassed_pipeline(
-                      tessellated_editor_model_pipeline_,
-                      equal_direct_.tessellated_models, true)
+                      spom_editor_model_pipeline_,
+                      equal_direct_.spom_models, true)
                 : prepassed_pipeline(scene_pipeline_, equal_direct_.scene),
 #else
             prepassed_pipeline(scene_pipeline_, equal_direct_.scene),
@@ -11882,7 +11584,7 @@ void VulkanRenderer::record_commands(
             prepassed_pipeline(terrain_pipeline_, equal_direct_.terrain),
             sky_pipeline_, &ocean_pipeline_, false, &transparent_direct_,
             authored_scene_enabled_ ? editor_model_pipeline_ : scene_pipeline_,
-            authored_scene_enabled_ ? tessellated_editor_model_pipeline_ : scene_pipeline_);
+            authored_scene_enabled_ ? spom_editor_model_pipeline_ : scene_pipeline_);
 #else
             prepassed_pipeline(terrain_pipeline_, equal_direct_.terrain),
             sky_pipeline_, &ocean_pipeline_, false, nullptr);
@@ -12139,8 +11841,8 @@ void VulkanRenderer::record_commands(
                     : prepassed_pipeline(pipelines.scene, equal.scene),
                 authored_scene_enabled_
                     ? prepassed_pipeline(
-                          pipelines.tessellated_models,
-                          equal.tessellated_models, true)
+                          pipelines.spom_models,
+                          equal.spom_models, true)
                     : prepassed_pipeline(pipelines.scene, equal.scene),
 #else
                 prepassed_pipeline(pipelines.scene, equal.scene),
@@ -12151,7 +11853,7 @@ void VulkanRenderer::record_commands(
                 pipelines.sky, &pipelines.ocean, false,
                 &(temporal ? transparent_subsurface_temporal_ : transparent_subsurface_spatial_),
                 (authored_scene_enabled_ ? pipelines.models : pipelines.scene),
-                (authored_scene_enabled_ ? pipelines.tessellated_models : pipelines.scene));
+                (authored_scene_enabled_ ? pipelines.spom_models : pipelines.scene));
 #else
                 prepassed_pipeline(pipelines.terrain, equal.terrain),
                 pipelines.sky, &pipelines.ocean, false, nullptr);
@@ -12173,9 +11875,9 @@ void VulkanRenderer::record_commands(
                 authored_scene_enabled_
                     ? prepassed_pipeline(
                           (temporal
-                               ? aa_tessellated_editor_model_pipeline_
-                               : pipelines.tessellated_models),
-                          equal.tessellated_models, true)
+                               ? aa_spom_editor_model_pipeline_
+                               : pipelines.spom_models),
+                          equal.spom_models, true)
                     : prepassed_pipeline(
                           (temporal ? aa_scene_pipeline_ : pipelines.scene),
                           equal.scene),
@@ -12195,7 +11897,7 @@ void VulkanRenderer::record_commands(
                     ? (temporal ? aa_editor_model_pipeline_ : pipelines.models)
                     : (temporal ? aa_scene_pipeline_ : pipelines.scene),
                 authored_scene_enabled_
-                    ? (temporal ? aa_tessellated_editor_model_pipeline_ : pipelines.tessellated_models)
+                    ? (temporal ? aa_spom_editor_model_pipeline_ : pipelines.spom_models)
                     : (temporal ? aa_scene_pipeline_ : pipelines.scene));
 #else
                 &(temporal ? aa_ocean_pipeline_ : pipelines.ocean),

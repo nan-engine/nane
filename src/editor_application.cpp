@@ -383,6 +383,17 @@ using Json = nlohmann::json;
             {"roughness", snapshot.material.roughness},
             {"ambient_occlusion", snapshot.material.ambient_occlusion},
         }},
+        {"spom", Json{
+            {"enabled", tessellation.enabled_flag != 0U},
+            {"active", tessellation.enabled()},
+            {"displacement_scale", tessellation.displacement_scale},
+            {"displacement_center", tessellation.displacement_center},
+            {"max_steps", tessellation.max_steps},
+            {"up_facing_only", tessellation.up_facing_only != 0U},
+            {"normal_threshold", tessellation.normal_threshold},
+            {"uv_edge_fade", tessellation.uv_edge_fade},
+        }},
+
         {"tessellation", Json{
             {"enabled", tessellation.enabled_flag != 0U},
             {"active", tessellation.enabled()},
@@ -2014,7 +2025,7 @@ void EditorApplication::execute_mcp_command(
             return;
         }
         succeed(
-            "material tessellation saved",
+            "material SPOM saved",
             Json{{"material", material_snapshot_json(snapshot)}});
         return;
     }

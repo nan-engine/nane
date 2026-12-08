@@ -123,7 +123,7 @@ void VulkanRenderer::draw_meshlets(VkCommandBuffer command, const GpuVisibilityF
         push.first_lod = static_cast<unsigned>(first);
         // The shadow matrix and mesh constants reuse offset 16 in the shared graphics layout.
         vkCmdPushConstants(command, pipeline_layout_, VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_VERTEX_BIT |
-            VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT | VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, 16U, sizeof(push), &push);
+            VK_SHADER_STAGE_FRAGMENT_BIT, 16U, sizeof(push), &push);
         const auto slot = (draw_index + 2U) * model_lod_count + first;
         vkCmdDrawMeshTasksIndirectEXT(command, frame.indirect.handle(), tail + slot * sizeof(VkDrawMeshTasksIndirectCommandEXT),
                                       count, sizeof(VkDrawMeshTasksIndirectCommandEXT));
@@ -961,9 +961,9 @@ void VulkanRenderer::build_gpu_visibility_scene(std::uint32_t plane_count, std::
     group(editor_ground_count_, editor_cube_count_, 0, false, {.counts = {cube_count}});
     for (const auto &draw : editor_model_draws_) {
         const auto &mesh = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
-        const bool tessellated = model_tessellation_enabled_ && draw.tessellation.enabled();
+        const bool spom = draw.tessellation.enabled();
         const bool skinned = draw.uses_skinned_pool && !editor_model_assets_[draw.asset_index].skinned_lods;
-        group(draw.first_instance, draw.instance_count, draw.vertex_offset, tessellated || skinned,
+        group(draw.first_instance, draw.instance_count, draw.vertex_offset, spom || skinned,
               model_visibility_group(mesh.lod_count, mesh.lod_first, mesh.lod_error, skinned), mesh.lod_sphere, mesh.impostor_sphere);
     }
     mesh_commands_.clear();
@@ -1034,7 +1034,7 @@ void VulkanRenderer::sync_gpu_visibility_skinned_draws() noexcept {
     for (std::size_t d = 0U; d < editor_model_draws_.size(); ++d) {
         const auto &draw = editor_model_draws_[d];
         const auto &mesh = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
-        const bool tessellated = model_tessellation_enabled_ && draw.tessellation.enabled();
+        const bool spom = draw.tessellation.enabled();
         const bool skinned = draw.uses_skinned_pool && !editor_model_assets_[draw.asset_index].skinned_lods;
         VisibilityGroup &grp = visibility_groups_[2U + d];
         grp = model_visibility_group(mesh.lod_count, mesh.lod_first, mesh.lod_error, skinned);
@@ -1042,7 +1042,7 @@ void VulkanRenderer::sync_gpu_visibility_skinned_draws() noexcept {
         grp.impostor_sphere = mesh.impostor_sphere;
         grp.range = {draw.first_instance, draw.instance_count,
                      static_cast<std::uint32_t>(draw.vertex_offset),
-                     (tessellated || skinned) ? 1U : 0U};
+                     (spom || skinned) ? 1U : 0U};
         const std::size_t cmd_base = (2U + d) * model_lod_count;
         for (std::size_t lod = 0; lod < model_lod_count; ++lod) {
             visibility_commands_[cmd_base + static_cast<std::size_t>(lod)] = {

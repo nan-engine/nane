@@ -1,4 +1,5 @@
 #include "mcp_server.hpp"
+#include "material_spom_json.hpp"
 #include "model_lod_limits.hpp"
 #include "weather_json.hpp"
 #include "water_json.hpp"
@@ -148,6 +149,7 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "editor.assets.import",
     "editor.material.get",
     "editor.material.set_tessellation",
+    "editor.material.set_spom",
 #ifdef NANE_EDITOR_WHITEBOX
     "editor.white_box.place",
 #endif
@@ -1244,7 +1246,7 @@ void append_weather_tools(Json& tools) {
         false, false, false));
     tools.push_back(tool_definition(
         "editor.material.get", "Get material",
-        "Read one sandboxed material asset, including its PBR references and tessellation settings.",
+        "Read one sandboxed material asset, including its PBR references and SPOM settings.",
         object_schema(
             Json{{"path", Json{{"type", "string"}, {"minLength", 1},
                                  {"maxLength", max_scene_asset_path_bytes}}}},
@@ -1252,7 +1254,7 @@ void append_weather_tools(Json& tools) {
         true, false, true));
     tools.push_back(tool_definition(
         "editor.material.set_tessellation", "Set material tessellation",
-        "Atomically configure adaptive height-map displacement for one material asset.",
+        "Configure SPOM using the legacy tessellation material fields.",
         object_schema(
             Json{
                 {"path", Json{{"type", "string"}, {"minLength", 1},
@@ -1276,6 +1278,27 @@ void append_weather_tools(Json& tools) {
                          "displacement_center", "target_edge_pixels",
                          "maximum_factor", "up_facing_only", "normal_threshold",
                          "uv_edge_fade"})),
+        false, false, true));
+    tools.push_back(tool_definition(
+        "editor.material.set_spom", "Set material SPOM",
+        "Set silhouette parallax occlusion mapping for one material. Omitted settings use SPOM defaults.",
+        object_schema(
+            Json{
+                {"path", Json{{"type", "string"}, {"minLength", 1},
+                                {"maxLength", max_scene_asset_path_bytes}}},
+                {"enabled", Json{{"type", "boolean"}}},
+                {"displacement_scale", Json{{"type", "number"}, {"minimum", 0.0},
+                                               {"maximum", 10'000.0}}},
+                {"displacement_center", Json{{"type", "number"}, {"minimum", 0.0},
+                                                {"maximum", 1.0}}},
+                {"max_steps", Json{{"type", "integer"}, {"minimum", 4}, {"maximum", 64}}},
+                {"up_facing_only", Json{{"type", "boolean"}}},
+                {"normal_threshold", Json{{"type", "number"}, {"minimum", -1.0},
+                                             {"maximum", 1.0}}},
+                {"uv_edge_fade", Json{{"type", "number"}, {"minimum", 0.0},
+                                         {"maximum", 0.5}}},
+            },
+            Json::array({"path", "enabled"})),
         false, false, true));
 #ifdef NANE_EDITOR_WHITEBOX
     tools.push_back(tool_definition(
@@ -4826,51 +4849,22 @@ void append_weather_tools(Json& tools) {
         command.type = McpCommandType::editor_get_material;
         return true;
     }
-    if (name == "editor.material.set_tessellation") {
-        if (arguments.size() != 9U ||
-            !only_keys(arguments, {
-                "path", "enabled", "displacement_scale",
-                "displacement_center", "target_edge_pixels",
-                "maximum_factor", "up_facing_only", "normal_threshold",
-                "uv_edge_fade"})) {
-            error = "all tessellation fields are required and unknown fields are rejected";
-            return false;
-        }
+    if (name == "editor.material.set_spom" || name == "editor.material.set_tessellation") {
+        const bool legacy = name == "editor.material.set_tessellation";
+        const bool valid_keys = legacy
+            ? arguments.size() == 9U && only_keys(arguments, {"path", "enabled", "displacement_scale",
+                "displacement_center", "target_edge_pixels", "maximum_factor", "up_facing_only", "normal_threshold", "uv_edge_fade"})
+            : only_keys(arguments, {"path", "enabled", "displacement_scale", "displacement_center",
+                "max_steps", "up_facing_only", "normal_threshold", "uv_edge_fade"});
         const auto path = get_string(arguments, "path");
-        const auto enabled = get_bool(arguments, "enabled");
-        const auto displacement_scale = get_finite_float(
-            arguments, "displacement_scale", 0.0F, 10'000.0F);
-        const auto displacement_center = get_finite_float(
-            arguments, "displacement_center", 0.0F, 1.0F);
-        const auto target_edge_pixels = get_finite_float(
-            arguments, "target_edge_pixels", 1.0F, 1024.0F);
-        const auto maximum_factor = get_finite_float(
-            arguments, "maximum_factor", 1.0F, 64.0F);
-        const auto up_facing_only = get_bool(arguments, "up_facing_only");
-        const auto normal_threshold = get_finite_float(
-            arguments, "normal_threshold", -1.0F, 1.0F);
-        const auto uv_edge_fade = get_finite_float(
-            arguments, "uv_edge_fade", 0.0F, 0.5F);
-        if (!path || path->empty() || !enabled || !displacement_scale ||
-            !displacement_center || !target_edge_pixels || !maximum_factor ||
-            !up_facing_only || !normal_threshold || !uv_edge_fade ||
+        const auto settings = read_material_spom(Json{{legacy ? "tessellation" : "spom", arguments}});
+        if (!valid_keys || !path || path->empty() || !arguments.contains("enabled") || !settings ||
             !copy_command_text(*path, command.text, error, "path")) {
-            if (error.empty()) {
-                error = "material path and finite tessellation values are required";
-            }
+            if (error.empty()) error = "Invalid material path or SPOM settings.";
             return false;
         }
         command.type = McpCommandType::editor_set_material_tessellation;
-        command.tessellation = MaterialTessellation{
-            .displacement_scale = *displacement_scale,
-            .displacement_center = *displacement_center,
-            .target_edge_pixels = *target_edge_pixels,
-            .maximum_factor = *maximum_factor,
-            .normal_threshold = *normal_threshold,
-            .uv_edge_fade = *uv_edge_fade,
-            .enabled_flag = *enabled ? 1U : 0U,
-            .up_facing_only = *up_facing_only ? 1U : 0U,
-        };
+        command.tessellation = *settings;
         return true;
     }
 #ifdef NANE_EDITOR_WHITEBOX

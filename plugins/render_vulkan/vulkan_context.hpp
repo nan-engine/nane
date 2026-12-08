@@ -76,8 +76,8 @@ public:
     [[nodiscard]] bool multi_draw_indirect() const noexcept {
         return multi_draw_indirect_;
     }
-    [[nodiscard]] bool tessellation_shader_enabled() const noexcept {
-        return tessellation_shader_enabled_;
+    [[nodiscard]] bool tessellation_shader_supported() const noexcept {
+        return tessellation_shader_supported_;
     }
     [[nodiscard]] bool independent_blend_enabled() const noexcept {
         return independent_blend_enabled_;
@@ -99,7 +99,7 @@ private:
   bool multi_draw_indirect_ = false;
   bool indirect_count_ = false;
   bool fill_mode_non_solid_ = false;
-  bool tessellation_shader_enabled_ = false;
+  bool tessellation_shader_supported_ = false;
   bool independent_blend_enabled_ = false;
   bool sampler_anisotropy_enabled_ = false;
   bool texture_compression_bc_enabled_ = false;

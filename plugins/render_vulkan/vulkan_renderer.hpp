@@ -474,11 +474,11 @@ public:
     [[nodiscard]] std::size_t upload_high_water() const noexcept {
         return asset_upload_.high_water();
     }
-    [[nodiscard]] bool tessellation_supported() const noexcept {
-        return model_tessellation_enabled_;
+    [[nodiscard]] bool spom_supported() const noexcept {
+        return authored_scene_enabled_;
     }
-    [[nodiscard]] std::uint32_t tessellated_material_count() const noexcept {
-        return tessellated_material_count_;
+    [[nodiscard]] std::uint32_t spom_material_count() const noexcept {
+        return spom_material_count_;
     }
     [[nodiscard]] bool update_editor_scene(
         const SceneRenderView& view,
@@ -659,7 +659,7 @@ private:
         PbrMaterial material{};
         VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
         MaterialTessellation tessellation{};
-        glm::vec4 tessellation_uv_bounds{0, 0, 1, 1};
+        glm::vec4 spom_uv_bounds{0, 0, 1, 1};
         std::uint32_t first_index = 0U;
         std::uint32_t index_count = 0U;
         // Rest-pose center and radius for distance LOD, independent of animated culling bounds.
@@ -717,7 +717,7 @@ private:
         std::uint32_t coverage = 0U;
         VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
         MaterialTessellation tessellation{};
-        glm::vec4 tessellation_uv_bounds{0, 0, 1, 1};
+        glm::vec4 spom_uv_bounds{0, 0, 1, 1};
         std::uint32_t asset_index = 0U;
         std::uint32_t first_index = 0U;
         std::uint32_t index_count = 0U;
@@ -730,6 +730,7 @@ private:
         OpaqueSurface opaque_surface = OpaqueSurface::generic;
         std::uint8_t lod = 0;
     };
+    void push_spom(VkCommandBuffer command, const EditorModelDraw& draw) const;
     [[nodiscard]] GraphicsPipeline* model_geometry_pipeline(
         GraphicsPipeline* ordinary, const EditorModelDraw& draw) const;
     void define_wireframe_pipeline(const VkGraphicsPipelineCreateInfo& source, GraphicsPipeline& ordinary,
@@ -1090,15 +1091,15 @@ private:
     GraphicsPipeline* terrain_shadow_pipeline_ = nullptr;
     GraphicsPipeline* authored_shadow_pipeline_{};
     GraphicsPipeline* model_shadow_pipeline_{};
-    GraphicsPipeline* tessellated_model_shadow_pipeline_{};
+    GraphicsPipeline* spom_model_shadow_pipeline_{};
     VkImageLayout shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     GraphicsPipeline* aa_pipeline_{};
     GraphicsPipeline* aa_scene_pipeline_{};
 #if NANE_EDITOR_ENABLED
     GraphicsPipeline* editor_model_pipeline_ = nullptr;
-    GraphicsPipeline* tessellated_editor_model_pipeline_ = nullptr;
+    GraphicsPipeline* spom_editor_model_pipeline_ = nullptr;
     GraphicsPipeline* aa_editor_model_pipeline_{};
-    GraphicsPipeline* aa_tessellated_editor_model_pipeline_{};
+    GraphicsPipeline* aa_spom_editor_model_pipeline_{};
 #endif
     GraphicsPipeline* aa_terrain_pipeline_{};
     GraphicsPipeline* aa_sky_pipeline_{};
@@ -1114,7 +1115,7 @@ private:
         GraphicsPipeline* cubes{};
         GraphicsPipeline* scene{};
         GraphicsPipeline* models{};
-        GraphicsPipeline* tessellated_models{};
+        GraphicsPipeline* spom_models{};
         GraphicsPipeline* terrain{};
         GraphicsPipeline* sky{};
         WaterPipelines ocean{};
@@ -1123,20 +1124,20 @@ private:
     SpatialPipelines depth_geometry_{}, depth_temporal_geometry_{};
     GraphicsPipeline* lod_depth_model_{};
     GraphicsPipeline* lod_depth_temporal_model_{};
-    GraphicsPipeline* lod_depth_tessellated_model_{};
-    GraphicsPipeline* lod_depth_temporal_tessellated_model_{};
+    GraphicsPipeline* lod_depth_spom_model_{};
+    GraphicsPipeline* lod_depth_temporal_spom_model_{};
     SpatialPipelines equal_direct_{}, equal_spatial_{}, equal_temporal_{};
     std::array<SpatialPipelines, 2> msaa_geometry_{};
     std::array<SpatialPipelines, 2> depth_msaa_geometry_{};
     std::array<SpatialPipelines, 2> equal_msaa_{};
     std::array<GraphicsPipeline*, 2> lod_depth_msaa_model_{};
     std::array<GraphicsPipeline*, 2>
-        lod_depth_msaa_tessellated_model_{};
+        lod_depth_msaa_spom_model_{};
     SpatialPipelines subsurface_spatial_{}, subsurface_temporal_{};
     SpatialPipelines equal_subsurface_spatial_{}, equal_subsurface_temporal_{};
     struct TransparentModelPipelines {
         GraphicsPipeline* models{};
-        GraphicsPipeline* tessellated_models{};
+        GraphicsPipeline* spom_models{};
     };
 #if NANE_EDITOR_ENABLED
     struct TransparentDrawOrderEntry {
@@ -1449,8 +1450,7 @@ private:
     bool texture_budget_pressure_ = false;
     std::uint64_t texture_evictions_ = 0, reduced_textures_ = 0;
     std::uint32_t editor_material_descriptor_count_ = 0U;
-    std::uint32_t tessellated_material_count_ = 0U;
-    bool model_tessellation_enabled_ = false;
+    std::uint32_t spom_material_count_ = 0U;
     std::uint32_t editor_ground_count_ = 0U;
     std::uint32_t editor_cube_count_ = 0U;
     std::uint32_t authored_scene_object_count_ = 0U;

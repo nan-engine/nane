@@ -66,7 +66,7 @@ function Compile-Shader {
     }
     if ($Source -in @('editor_model.frag','editor_model_aa.frag','editor_model_transparent.frag',
                       'editor_model_aa_transparent.frag','editor_model_wboit.frag') -and
-        $ExtraArguments -notcontains '-DNANE_MESH_FRAGMENT=1') {
+        $ExtraArguments -notcontains '-DNANE_MESH_FRAGMENT=1' -and $ExtraArguments -notcontains '-DNANE_SPOM=1') {
         Compile-Shader -Source $Source -Output ("mesh_" + $Output) -ExtraArguments ($ExtraArguments + '-DNANE_MESH_FRAGMENT=1')
     }
 }
@@ -91,6 +91,18 @@ foreach ($shader in $regularShaders) {
         $extraArguments = @('-Os')
     }
     Compile-Shader -Source $shader.Name -Output ($shader.Name + '.spv') -ExtraArguments $extraArguments
+}
+Compile-Shader -Source 'spom.vert' -Output 'spom_aa.vert.spv' -ExtraArguments @('-DNANE_SSS_TEMPORAL=1')
+Compile-Shader -Source 'spom.vert' -Output 'spom_depth.vert.spv' -ExtraArguments @('-DNANE_SPOM_DEPTH=1')
+Compile-Shader -Source 'spom.vert' -Output 'spom_shadow.vert.spv' -ExtraArguments @('-DNANE_SPOM_DEPTH=1','-DNANE_SPOM_SHADOW=1')
+Compile-Shader -Source 'spom_depth.frag' -Output 'spom_shadow.frag.spv' -ExtraArguments @('-DNANE_SPOM_SHADOW=1')
+foreach ($source in @('editor_model.frag','editor_model_aa.frag','editor_model_transparent.frag',
+                       'editor_model_aa_transparent.frag','editor_model_wboit.frag')) {
+    Compile-Shader -Source $source -Output ("spom_" + $source + ".spv") -ExtraArguments @('-DNANE_SPOM=1')
+    if ($source -ne 'editor_model_wboit.frag') {
+        $stem = [System.IO.Path]::GetFileNameWithoutExtension($source)
+        Compile-Shader -Source $source -Output ("spom_" + $stem + "_sss.frag.spv") -ExtraArguments @('-DNANE_SPOM=1','-DNANE_SSS_OUTPUT=1')
+    }
 }
 Compile-Shader -Source 'editor_model.vert' -Output 'editor_model.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1')
 Compile-Shader -Source 'editor_model_aa.vert' -Output 'editor_model_aa.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1')

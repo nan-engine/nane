@@ -72,7 +72,9 @@ void VulkanRenderer::build_cluster_scene() {
     for (std::size_t i = 0; i < editor_model_draws_.size(); ++i) {
         const auto& draw = editor_model_draws_[i];
         const auto& part = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
-        if (part.clusters.empty()) {
+        // An editor can enable SPOM after an ordinary mesh has resident clusters.
+        // Their bounds cover the base mesh, while the relief shell needs the expanded bounds.
+        if (part.clusters.empty() || draw.tessellation.enabled()) {
             cluster_only_scene_ = false;
             continue;
         }

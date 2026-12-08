@@ -4,7 +4,7 @@ Mesh LOD is the default. To switch a running editor, open **Renderer → Geometr
 
 **CLOD polygon reduction with distance** sets the maximum projected error from 0.1 to 8 pixels. Increasing it lets the renderer draw coarser clusters sooner. Mesh LOD uses its own thresholds. The game exposes the same slider under **Settings → Graphics**. To compare modes from the command line, use `--geometry-lod mesh` or `--geometry-lod cluster --cluster-error 5`.
 
-CLOD builds a per-material hierarchy for eligible static opaque and alpha-masked meshes. GPU selection uses projected error and visibility for the camera and selects shadow geometry for each cascade. Skinned, tessellated and transparent geometry retain their existing rendering paths. For cutout foliage, coarse representatives sample the source alpha texture and preserve source UV footprints to retain crown coverage. Empty parts of a leaf card still reveal the background.
+CLOD builds a per-material hierarchy for eligible static opaque and alpha-masked meshes. GPU selection uses projected error and visibility for the camera and selects shadow geometry for each cascade. Skinned geometry, SPOM materials and transparent geometry retain their existing rendering paths. For cutout foliage, coarse representatives sample the source alpha texture and preserve source UV footprints to retain crown coverage. Empty parts of a leaf card still reveal the background.
 
 ## Spherical tree impostors
 
@@ -18,7 +18,7 @@ Enable **Renderer → Spherical tree impostors**, use **Settings → Graphics �
 
 Select `--mesh-shaders vegetation`, `terrain` or `on` (both) in the game or editor. Use `--mesh-shaders off` for the indexed baseline. A project can save the same string in its `mesh_shaders` manifest field. Other projects start with indexed geometry. In a project with mesh shaders enabled, the **Mesh shaders** checkbox in **Renderer** switches drawing paths immediately for the current session.
 
-The Vulkan path groups the authored triangles of each material and LOD into meshlets of up to 64 vertices and 96 triangles. The mesh stage also rejects rigid meshlets outside the camera frustum using a conservative sphere. Camera visibility, LOD fades, impostors and shading use the same scene data in both paths. Terrain here means imported landscape tiles with a detail material, including Forest Steppe. The color pass uses mesh shaders on supported devices with GPU visibility and Mesh LOD. Shadow, depth-only, wireframe, skinned and tessellated draws retain their indexed pipelines. The benchmark JSON records the selected device path in `mesh_shaders`, the number of mesh draw calls in `mesh_shader_draws`, and the landscape subset in `mesh_shader_terrain_draws`.
+The Vulkan path groups the authored triangles of each material and LOD into meshlets of up to 64 vertices and 96 triangles. The mesh stage also rejects rigid meshlets outside the camera frustum using a conservative sphere. Camera visibility, LOD fades, impostors and shading use the same scene data in both paths. Terrain here means imported landscape tiles with a detail material, including Forest Steppe. The color pass uses mesh shaders on supported devices with GPU visibility and Mesh LOD. Shadow, depth-only, wireframe, skinned and SPOM draws retain their indexed pipelines. The benchmark JSON records the selected device path in `mesh_shaders`, the number of mesh draw calls in `mesh_shader_draws`, and the landscape subset in `mesh_shader_terrain_draws`.
 
 ## Inspecting triangles
 
