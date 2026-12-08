@@ -1,4 +1,6 @@
 #pragma once
+
+#include "snow_surface.hpp"
 #include "scene_draw_capacity.hpp"
 
 #include "graphics_pipeline.hpp"
@@ -340,6 +342,7 @@ public:
     void set_ocean_surface(const OceanSettings& ocean) noexcept;
     [[nodiscard]] WaterSoundMix water_sound(glm::vec3 listener) const noexcept;
     const WeatherSystem& weather() const noexcept { return weather_; }
+    bool snow_active() const noexcept { return fog_supported_ && mode_ != RunMode::instancing && weather_.snowfall() > 0; }
     bool rain_active() const noexcept { return fog_supported_ && mode_ != RunMode::instancing && weather_.rainfall() > 0; }
     bool rain_sheltered() const noexcept { return rain_sheltered_; }
     void update_baked_probe_volume(const SceneDocument& scene);
@@ -488,6 +491,13 @@ public:
     [[nodiscard]] bool emit_particle_burst(const ParticleLayer& layer, const glm::mat4& world) noexcept {
         return authored_scene_enabled_ && fog_supported_ && mode_ == RunMode::scene && particle_bursts_.emit(layer, world);
     }
+    std::optional<float> snow_height(glm::vec2 xz) const noexcept { return snow_surface_.height(xz); }
+    bool press_snow(glm::vec3 sole, glm::vec2 forward, float pressure) noexcept {
+        const bool changed = snow_surface_.press(sole, forward, pressure);
+        shadow_dirty_ |= changed;
+        return changed;
+    }
+    void clear_snow_tracks() noexcept { snow_surface_.reset(); shadow_dirty_ |= snow_surface_.enabled(); }
     void clear_particle_bursts() noexcept { particle_bursts_.clear(); }
     void set_visibility_settings(VisibilitySettings settings) noexcept;
     [[nodiscard]] const VisibilitySettings &visibility_settings() const noexcept {
@@ -952,6 +962,7 @@ private:
     void record_cloud_cache(VkCommandBuffer command, FrameContext& frame);
     GraphicsPipeline* cloud_pipeline_{};
     GraphicsPipeline* rain_pipeline_{};
+    GraphicsPipeline* snow_pipeline_{};
     bool rain_sheltered_ = false;
     float shelter_refresh_ = 0;
     glm::vec3 shelter_origin_{};
@@ -1194,6 +1205,8 @@ private:
     GpuBuffer pbr_sample_index_buffer_{};
     RenderFixture fixture_ = RenderFixture::none;
     std::uint32_t pbr_sample_instance_count_ = 10;
+    SnowSurface snow_surface_{};
+    GpuBuffer snow_indices_{};
     GpuBuffer terrain_vertex_buffer_{};
     GpuBuffer terrain_index_buffer_{};
     std::array<std::uint32_t, 3> terrain_lod_first_{}, terrain_lod_count_{};

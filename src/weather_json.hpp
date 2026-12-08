@@ -63,11 +63,24 @@ inline nlohmann::json rain_json(const RainSettings& settings) {
     return rain;
 }
 
+struct SnowField {
+    const char* key;
+    float SnowSettings::*member;
+    float minimum, maximum;
+};
+inline constexpr std::array snow_fields{
+    SnowField{"intensity", &SnowSettings::intensity, 0, 1},
+    SnowField{"blizzard", &SnowSettings::blizzard, 0, 1}
+};
+inline nlohmann::json snow_json(const SnowSettings& snow) {
+    return {{"enabled", snow.enabled}, {"intensity", snow.intensity}, {"blizzard", snow.blizzard}};
+}
+
 inline nlohmann::json weather_json(const WeatherSettings& settings) {
     nlohmann::json clouds{{"enabled", settings.clouds.enabled}};
     for (const auto& f : cloud_fields) clouds[f.key] = settings.clouds.*f.member;
     return {{"clouds", std::move(clouds)}, {"transition_seconds", settings.transition_seconds}, {"sea_state", settings.sea_state},
-            {"storm", storm_json(settings.storm)}, {"rain", rain_json(settings.rain)}};
+            {"storm", storm_json(settings.storm)}, {"rain", rain_json(settings.rain)}, {"snow", snow_json(settings.snow)}};
 }
 
 template<class Settings, class Fields>
@@ -102,6 +115,8 @@ inline bool read_weather(const nlohmann::json& source, WeatherSettings& target) 
             if (!read_weather_fields(value, next.clouds, cloud_fields)) return false;
         } else if (key == "storm" && value.is_object()) {
             if (!read_weather_fields(value, next.storm, storm_fields)) return false;
+        } else if (key == "snow" && value.is_object()) {
+            if (!read_weather_fields(value, next.snow, snow_fields)) return false;
         } else if (key == "rain" && value.is_object()) {
             if (!read_weather_fields(value, next.rain, rain_fields)) return false;
         } else return false;

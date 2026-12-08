@@ -48,6 +48,10 @@ vec3 prototypeGrid(vec3 base, vec3 position, vec3 normal)
     return mix(paper, base * vec3(0.35, 0.49, 0.54), major);
 }
 
+#ifdef NANE_SNOW_SURFACE
+#include "snow_surface_fragment.glsl"
+#endif
+
 void main()
 {
     vec3 clampedBaseColor = clamp(inBaseColor.rgb, vec3(0.0), vec3(1.0));
@@ -72,16 +76,27 @@ void main()
             const float alphaAA = clamp(alpha * alpha + 0.35 * normVar, 0.0, 1.0);
             surfaceMaterialParameters.y = clamp(sqrt(sqrt(alphaAA)), pbrMinimumRoughness, 1.0);
         }
+#ifdef NANE_SNOW_SURFACE
+        float crystals;
+        vec3 snowNormal = snowShadingNormal(normal, clampedBaseColor, crystals);
+#endif
         lightingComponents = evaluateLitSurfaceComponents(
             clampedBaseColor,
             surfaceMaterialParameters,
+#ifdef NANE_SNOW_SURFACE
+            snowNormal,
+#else
             normal,
+#endif
             normal,
             inWorldPosition,
             inDielectricF0,
             inMaterialModel,
             inSubsurfaceProfile,
             inSubsurfaceStrength);
+#ifdef NANE_SNOW_SURFACE
+        lightingComponents.specular += crystals * lightingComponents.diffuse;
+#endif
         shadedColor = lightingComponents.diffuse + lightingComponents.specular;
     }
 

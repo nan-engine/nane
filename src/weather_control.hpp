@@ -58,8 +58,8 @@ bool apply_weather_command(const nlohmann::json& request, SceneDocument& scene,
         patch["storm"].contains("enabled") && patch["storm"]["enabled"] == true)
         next.sea_state = 1.0F;
     if (!read_weather(patch, next)) { error = "Invalid weather parameters"; return false; }
-    if ((next.clouds.enabled || next.rain.enabled) && !renderer.fog_supported()) {
-        error = "Clouds and rain require sampled depth and HDR blending";
+    if ((next.clouds.enabled || next.rain.enabled || next.snow.enabled) && !renderer.fog_supported()) {
+        error = "Clouds and precipitation require sampled depth and HDR blending";
         return false;
     }
     if (change_clock) clock.dynamic = true;
@@ -96,6 +96,9 @@ inline nlohmann::json weather_state(const SceneDocument& scene, const Renderer& 
     result["water_time"] = renderer.weather().water_clock();
     result["current_storm"] = storm_json(renderer.current_storm());
     result["current_rain"] = rain_json(renderer.weather().rain());
+    result["current_snow"] = snow_json(renderer.weather().snow());
+    result["snow_active"] = renderer.snow_active();
+    result["snow_offset"] = renderer.weather().snow_offset();
     result["rain_active"] = renderer.rain_active();
     result["surface_wetness"] = renderer.weather().wetness();
     result["storm_running"] = renderer.thunderstorm().running();

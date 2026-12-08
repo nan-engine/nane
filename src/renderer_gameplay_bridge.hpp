@@ -143,6 +143,12 @@ namespace nane {
         .clear_particle_bursts = +[](void* ctx) noexcept {
             static_cast<Renderer*>(ctx)->clear_particle_bursts();
         },
+        .snow_height = +[](const void* ctx, glm::vec2 xz) noexcept {
+            return static_cast<const Renderer*>(ctx)->snow_height(xz);
+        },
+        .press_snow = +[](void* ctx, glm::vec3 sole, glm::vec2 forward, float pressure) noexcept {
+            return static_cast<Renderer*>(ctx)->press_snow(sole, forward, pressure);
+        },
     };
 #else
     (void)renderer;

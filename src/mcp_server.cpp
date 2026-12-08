@@ -414,6 +414,9 @@ void append_weather_tools(Json& tools) {
     for (const auto& f : storm_fields)
         storm[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
     Json fields{{"enabled", {{"type","boolean"}}}};
+    Json snow{{"enabled", {{"type","boolean"}}}};
+    for (const auto& f : snow_fields)
+        snow[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
     Json rain{{"enabled", {{"type","boolean"}}}};
     for (const auto& f : rain_fields)
         rain[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
@@ -427,10 +430,10 @@ void append_weather_tools(Json& tools) {
     for (const auto& f : ocean_fields)
         ocean[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
     tools.push_back(tool_definition("weather.set", "Change weather",
-        "Change clouds, rain, ocean, sea state (0 calm, 1 storm) or the daylight clock. Transition duration is in seconds, altitude in metres, "
+        "Change clouds, rain, snowfall, blizzard strength, ocean, sea state (0 calm, 1 storm) or the daylight clock. Transition duration is in seconds, altitude in metres, "
         "wind speed in m/s and heading in degrees from +X toward +Z. Omitted fields keep their values.",
         object_schema(Json{{"clouds", object_schema(std::move(fields))}, {"storm", object_schema(std::move(storm))},
-            {"rain", object_schema(std::move(rain))},
+            {"rain", object_schema(std::move(rain))}, {"snow", object_schema(std::move(snow))},
             {"ocean", object_schema(std::move(ocean))},
             {"sea_state", {{"type","number"},{"minimum",0},{"maximum",1}}},
             {"transition_seconds", {{"type","number"},{"minimum",0},{"maximum",86400}}},

@@ -616,7 +616,7 @@ void VulkanRenderer::update_baked_probe_volume(const SceneDocument& scene) {
 void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 camera) {
     auto& u = lighting_uniforms_;
     rain_sheltered_ = false;
-    if ((!scene.weather.rain.enabled && weather_.rainfall() == 0 && weather_.wetness() == 0) ||
+    if ((!scene.weather.rain.enabled && !scene.weather.snow.enabled && weather_.snowfall() == 0 && weather_.rainfall() == 0 && weather_.wetness() == 0) ||
         scene.colliders().owners().empty()) {
         u.rain_motion.w = 0;
         shelter_refresh_ = 0;
@@ -700,6 +700,10 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     u.rain_motion = {static_cast<float>(weather_.rain_x()), static_cast<float>(weather_.rain_fall()),
                      static_cast<float>(weather_.rain_z()), u.rain_motion.w};
     u.rain_velocity = {std::cos(heading)*drift, -weather_.rain().fall_speed, std::sin(heading)*drift, 0};
+    const auto& snow_offset = weather_.snow_offset();
+    u.snow_motion = glm::vec4(static_cast<float>(snow_offset[0]), static_cast<float>(snow_offset[1]),
+                             static_cast<float>(snow_offset[2]), static_cast<float>(weather_.snow_phase()));
+    u.snowfall = {weather_.snowfall(), weather_.snow().blizzard, std::cos(heading), std::sin(heading)};
     const float wet = storm.rain_buildup;
     const float base = clouds.base_height - 0.24F * clouds.thickness * wet;
     const float thickness = clouds.thickness * (1.0F + 0.85F * wet);
@@ -800,7 +804,7 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     if (!lighting_settings_.dynamic) {
         voxel_light_due_ = false;
         voxel_job_finishes_ = false;
-        const bool weather_lighting = u.cloud_wind_shadow.w > 0 || u.rain.x > 0 || u.rain.y > 0;
+        const bool weather_lighting = u.cloud_wind_shadow.w > 0 || u.rain.x > 0 || u.rain.y > 0 || snow_active();
         if (weather_lighting) {
             u.sun_direction_intensity = glm::vec4(glm::normalize(glm::vec3(
                 sun_direction_x, sun_direction_y, sun_direction_z)), 1.0F);

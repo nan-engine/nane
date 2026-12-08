@@ -3,6 +3,7 @@
 #include "ocean_settings.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <numbers>
 
@@ -47,12 +48,20 @@ struct RainSettings {
     friend bool operator==(const RainSettings&, const RainSettings&) = default;
 };
 
+struct SnowSettings {
+    bool enabled = false;
+    float intensity = 0.3F;
+    float blizzard = 0.0F; // wind-driven blowing snow and loss of visibility
+    friend bool operator==(const SnowSettings&, const SnowSettings&) = default;
+};
+
 struct WeatherSettings {
     CloudSettings clouds{};
     float transition_seconds = 0.0F;
     StormSettings storm{};
     RainSettings rain{};
     float sea_state = default_sea_state;
+    SnowSettings snow{};
     friend bool operator==(const WeatherSettings&, const WeatherSettings&) = default;
 };
 
@@ -61,7 +70,8 @@ inline bool valid_weather(const WeatherSettings& weather) noexcept {
     const auto within = [](float x, float lo, float hi) { return x >= lo && x <= hi; };
     const auto& s = weather.storm;
     const auto& r = weather.rain;
-    return within(weather.sea_state, 0, 1) && within(r.intensity, 0, 1) && within(r.fall_speed, 1, 20) &&
+    return within(weather.snow.intensity, 0, 1) && within(weather.snow.blizzard, 0, 1) &&
+        within(weather.sea_state, 0, 1) && within(r.intensity, 0, 1) && within(r.fall_speed, 1, 20) &&
         within(r.splashes, 0, 1) && within(r.volume, 0, 1) &&
         within(s.rain_buildup, 0, 1) && within(s.interval_seconds, 2, 120) &&
         within(s.flash_strength, 0, 1) && within(s.thunder_volume, 0, 1) &&
@@ -80,6 +90,10 @@ public:
     [[nodiscard]] const CloudSettings& clouds() const noexcept { return current_; }
     [[nodiscard]] const StormSettings& storm() const noexcept { return storm_; }
     [[nodiscard]] const RainSettings& rain() const noexcept { return rain_; }
+    [[nodiscard]] const SnowSettings& snow() const noexcept { return snow_; }
+    [[nodiscard]] float snowfall() const noexcept { return snow_.enabled ? snow_.intensity : 0.0F; }
+    [[nodiscard]] const std::array<double, 3>& snow_offset() const noexcept { return snow_offset_; }
+    [[nodiscard]] double snow_phase() const noexcept { return snow_phase_; }
     [[nodiscard]] float rainfall() const noexcept { return !paused_ && rain_.enabled ? rain_.intensity : 0; }
     [[nodiscard]] float wetness() const noexcept { return paused_ ? 0.0F : wetness_; }
     [[nodiscard]] double rain_x() const noexcept { return rain_x_; }
@@ -104,6 +118,9 @@ public:
         current_ = start_ = settings.clouds;
         storm_ = start_storm_ = settings.storm;
         rain_ = start_rain_ = settings.rain;
+        snow_ = start_snow_ = settings.snow;
+        snow_offset_ = {};
+        snow_phase_ = 0;
         wetness_ = rain_.enabled ? rain_.intensity : 0.0F;
         rain_x_ = rain_z_ = rain_fall_ = rain_clock_ = 0;
         remaining_ = travel_x_ = travel_z_ = offset_x_ = offset_z_ = 0;
@@ -115,11 +132,12 @@ public:
         start_sea_state_ = sea_state_;
         start_storm_ = storm_;
         start_rain_ = rain_;
+        start_snow_ = snow_;
         storm_.enabled = settings.storm.enabled;
         target_ = settings;
         // An edit to a paused preview is visible immediately at the frozen wind offset.
         remaining_ = paused_ ? 0.0 : settings.transition_seconds;
-        if (remaining_ == 0) { sea_state_ = settings.sea_state; current_ = settings.clouds; storm_ = settings.storm; rain_ = settings.rain; }
+        if (remaining_ == 0) { sea_state_ = settings.sea_state; current_ = settings.clouds; storm_ = settings.storm; rain_ = settings.rain; snow_ = settings.snow; }
     }
 
     void advance(double dt) noexcept {
@@ -135,7 +153,12 @@ public:
             const auto& s = target_.storm;
             storm_ = s;
             rain_ = target_.rain;
+            snow_ = target_.snow;
             if (remaining_ > 0) {
+                snow_.enabled = start_snow_.enabled || target_.snow.enabled;
+                snow_.intensity = std::lerp(start_snow_.enabled ? start_snow_.intensity : 0.0F,
+                    target_.snow.enabled ? target_.snow.intensity : 0.0F, u);
+                snow_.blizzard = std::lerp(start_snow_.blizzard, target_.snow.blizzard, u);
                 rain_.enabled = start_rain_.enabled || target_.rain.enabled;
                 rain_.intensity = std::lerp(start_rain_.enabled ? start_rain_.intensity : 0.0F,
                     target_.rain.enabled ? target_.rain.intensity : 0.0F, u);
@@ -168,6 +191,15 @@ public:
             }
         }
         const double angle = current_.wind_direction * (std::numbers::pi / 180.0);
+        if (snowfall() > 0.0F) {
+            // Match the shader volume periods. Integrating wind keeps flakes continuous through preset changes.
+            const double gust = snow_.blizzard;
+            const double speed = std::min(3.0, current_.wind_speed * 0.1) + gust * (8.0 + 2.0 * std::sin(snow_phase_));
+            snow_offset_[0] = std::remainder(snow_offset_[0] + dt * speed * std::cos(angle), 32.0);
+            snow_offset_[1] = std::remainder(snow_offset_[1] - dt * (1.1 + gust * 1.4), 16.0);
+            snow_offset_[2] = std::remainder(snow_offset_[2] + dt * speed * std::sin(angle), 32.0);
+            snow_phase_ = std::fmod(snow_phase_ + dt * 0.85, 2.0 * std::numbers::pi);
+        }
         const float strength = rainfall();
         if (strength > 0 || wetness_ > 0) {
             const double tau = strength > wetness_ ? 5.0 : 28.0;
@@ -196,6 +228,9 @@ private:
     WeatherSettings target_{};
     StormSettings storm_{}, start_storm_{};
     RainSettings rain_{}, start_rain_{};
+    SnowSettings snow_{}, start_snow_{};
+    std::array<double, 3> snow_offset_{};
+    double snow_phase_ = 0;
     float sea_state_ = default_sea_state, start_sea_state_ = default_sea_state;
     double water_clock_ = 0;
     float wetness_ = 0;

@@ -1488,6 +1488,7 @@ SceneRenderView SceneDocument::build_render_view(
         .revision = content_revision_,
         .has_ground = has_ground,
         .terrain_visible = terrain_visible,
+        .snow_surface = snow_surface,
         .sky_visible = sky_visible,
         .sun_visible = sun_visible,
         .diagnostic_hud = diagnostic_hud,

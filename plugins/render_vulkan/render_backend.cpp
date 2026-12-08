@@ -396,6 +396,8 @@ const WeatherSystem& Renderer::weather() const noexcept {
     return state_->renderer.weather();
 }
 
+bool Renderer::snow_active() const noexcept { return state_->renderer.snow_active(); }
+
 bool Renderer::rain_active() const noexcept {
     return state_->renderer.rain_active();
 }
@@ -638,6 +640,14 @@ bool Renderer::set_runtime_transform(SceneNodeId id, TransformRows transform) no
 bool Renderer::emit_particle_burst(const ParticleLayer& layer, const glm::mat4& world) noexcept {
     return state_->renderer.emit_particle_burst(layer, world);
 }
+
+std::optional<float> Renderer::snow_height(glm::vec2 xz) const noexcept { return state_->renderer.snow_height(xz); }
+
+bool Renderer::press_snow(glm::vec3 sole, glm::vec2 forward, float pressure) noexcept {
+    return state_->renderer.press_snow(sole, forward, pressure);
+}
+
+void Renderer::clear_snow_tracks() noexcept { state_->renderer.clear_snow_tracks(); }
 
 void Renderer::clear_particle_bursts() noexcept {
     state_->renderer.clear_particle_bursts();

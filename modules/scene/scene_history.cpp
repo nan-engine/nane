@@ -26,6 +26,7 @@ SceneHistoryDelta::SceneHistoryDelta(const SceneDocument& before, const SceneDoc
     remember(&Doc::exposure);
     remember(&Doc::subsurface);
     remember(&Doc::fog);
+    if (before.snow_surface != after.snow_surface) remember(&Doc::snow_surface);
     if (before.weather != after.weather) remember(&Doc::weather);
     remember(&Doc::content_revision_);
     remember(&Doc::structure_revision_);

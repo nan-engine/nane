@@ -11118,6 +11118,8 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
     ImGui::SetNextWindowSize(ImVec2(410, 720), ImGuiCond_FirstUseEver);
     if (ImGui::Begin("Weather", &weather_panel_open_)) {
         auto lighting = renderer.lighting_settings();
+        auto field = scene.snow_surface;
+        bool field_changed = false;
         auto weather = scene.weather;
         auto& c = weather.clouds;
         bool clock_changed = false;
@@ -11180,6 +11182,7 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
             weather.storm.enabled = false;
             weather.storm.rain_buildup = 0;
             weather.rain.enabled = false;
+            weather.snow.enabled = false;
             renderer.thunderstorm().set_override(std::nullopt);
             changed = true;
         }
@@ -11265,15 +11268,29 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
         changed |= ImGui::DragFloat("Drop speed", &rain.fall_speed, .1F, 1, 20, "%.1f m/s", clamp);
         changed |= ImGui::SliderFloat("Surface splashes", &rain.splashes, 0, 1, "%.2f", clamp);
         changed |= ImGui::SliderFloat("Rain volume", &rain.volume, 0, 1, "%.2f", clamp);
+        ImGui::SeparatorText("Snow");
+        auto& snow = weather.snow;
+        changed |= ImGui::Checkbox("Snowfall enabled", &snow.enabled);
+        if (ImGui::Button("Flurries")) { snow = {true, 0.3F, 0.0F}; changed = true; }
+        ImGui::SameLine();
+        if (ImGui::Button("Blizzard")) { snow = {true, 1.0F, 1.0F}; changed = true; }
+        changed |= ImGui::SliderFloat("Snowfall intensity", &snow.intensity, 0, 1, "%.2f", clamp);
+        changed |= ImGui::SliderFloat("Blowing snow", &snow.blizzard, 0, 1, "%.2f", clamp);
         ImGui::EndDisabled();
         ImGui::Separator();
+        if (ImGui::CollapsingHeader("Deformable snow surface")) {
+            field_changed |= ImGui::Checkbox("Snow on ground", &field.enabled);
+            field_changed |= ImGui::DragFloat3("Bed center", field.center.data(), 0.05F, -100000, 100000, "%.2f m", clamp);
+            field_changed |= ImGui::DragFloat2("Field size (XZ)", field.size.data(), 0.1F, 2, 32, "%.2f m", clamp);
+            field_changed |= ImGui::DragFloat("Powder depth", &field.depth, 0.005F, 0.02F, 1, "%.3f m", clamp);
+        }
         changed |= ImGui::DragFloat("Transition", &weather.transition_seconds, 0.1F, 0, 86400, "%.1f s", clamp);
         if (!renderer.fog_supported()) ImGui::TextWrapped("Clouds require sampled scene depth and HDR blending.");
         if (clock_changed && !lighting.dynamic) {
             lighting.dynamic = true;
             clock_changed = true;
         }
-        if ((changed || ocean_changed || clock_changed) && (!clock_changed || renderer.set_lighting_settings(lighting))) {
+        if ((changed || field_changed || ocean_changed || clock_changed) && (!clock_changed || renderer.set_lighting_settings(lighting))) {
             if (play_state_ == EditorPlayState::edit && !weather_editing_) checkpoint_scene(scene);
             if (ocean_changed) {
                 auto& node = ocean_node->get();
@@ -11283,7 +11300,8 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
             }
             if (clock_changed) scene.lighting = lighting;
             if (changed) scene.weather = weather;
-            if (ocean_changed || play_state_ == EditorPlayState::edit) scene.mark_content_changed();
+            if (field_changed) scene.snow_surface = field;
+            if (ocean_changed || field_changed || play_state_ == EditorPlayState::edit) scene.mark_content_changed();
             weather_editing_ = true;
         }
     }

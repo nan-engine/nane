@@ -77,6 +77,9 @@ struct GameplayRendererBridge {
     void (*notify_camera_cut)(void* context) noexcept = nullptr;
     bool (*emit_particle_burst)(void* context, const ParticleLayer&, const glm::mat4& world) noexcept = nullptr;
     void (*clear_particle_bursts)(void* context) noexcept = nullptr;
+    // Samples the displaced snow top in world coordinates. Contact is the sole centre; forward is world XZ.
+    std::optional<float> (*snow_height)(const void*, glm::vec2) noexcept = nullptr;
+    bool (*press_snow)(void*, glm::vec3, glm::vec2, float) noexcept = nullptr;
     GameVideoControls video{};
 };
 

@@ -1,4 +1,7 @@
 #version 450
+#ifdef NANE_SNOW_SURFACE
+#extension GL_GOOGLE_include_directive : require
+#endif
 
 layout(set = 0, binding = 0, std140) uniform FrameUniforms
 {
@@ -79,14 +82,22 @@ layout(location = 15) flat out float outSubsurfaceStrength;
 
 // Identical clip depth across the depth-only and EQUAL color pipelines.
 invariant gl_Position;
+#ifdef NANE_SNOW_SURFACE
+#include "snow_surface_vertex.glsl"
+#endif
 
 void main()
 {
+#ifndef NANE_SNOW_SURFACE
     const float normalY = sqrt(max(
         1.0 - dot(inNormalXZ, inNormalXZ),
         0.0));
+#endif
     const vec4 world = vec4(inPosition, 1.0);
 
+#ifdef NANE_SNOW_SURFACE
+    snowMaterial();
+#else
     const vec3 normal =
         vec3(inNormalXZ.x, normalY, inNormalXZ.y);
     const float colorVariation =
@@ -102,14 +113,17 @@ void main()
     outMaterialModel = 0u;
     outSubsurfaceProfile = 0u;
     outSubsurfaceStrength = 0.0;
+#endif
     outShadowPosition = frame.lightViewProjection * world;
     outCurrentClip = frame.unjitteredViewProjection * world;
     outPreviousClip = frame.previousUnjitteredViewProjection * world;
     outWorldPosition = inPosition;
+#ifndef NANE_SNOW_SURFACE
     outMaterialParameters = vec4(
         0.0,
         terrainRoughness(inPosition.y, normalY),
         1.0,
         0.0);
+#endif
     gl_Position = frame.viewProjection * world;
 }

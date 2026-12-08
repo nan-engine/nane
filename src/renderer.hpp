@@ -205,6 +205,7 @@ public:
     void set_ocean_surface(const OceanSettings& ocean) noexcept;
     [[nodiscard]] WaterSoundMix water_sound(glm::vec3 listener) const noexcept;
     const WeatherSystem& weather() const noexcept;
+    bool snow_active() const noexcept;
     bool rain_active() const noexcept;
     bool rain_sheltered() const noexcept;
     void update_baked_probe_volume(const SceneDocument& scene);
@@ -274,6 +275,9 @@ public:
     [[nodiscard]] bool set_runtime_transform(SceneNodeId id, TransformRows transform) noexcept;
     [[nodiscard]] bool emit_particle_burst(const ParticleLayer& layer, const glm::mat4& world) noexcept;
     void clear_particle_bursts() noexcept;
+    [[nodiscard]] std::optional<float> snow_height(glm::vec2 xz) const noexcept;
+    bool press_snow(glm::vec3 sole, glm::vec2 forward, float pressure) noexcept;
+    void clear_snow_tracks() noexcept;
     void set_visibility_settings(VisibilitySettings settings) noexcept;
     [[nodiscard]] const VisibilitySettings &visibility_settings() const noexcept;
     [[nodiscard]] bool gpu_visibility_active() const noexcept;

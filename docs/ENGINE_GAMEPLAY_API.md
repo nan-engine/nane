@@ -68,6 +68,14 @@ Headers: [`src/animated_character.hpp`](../src/animated_character.hpp), [`src/sk
 
 ---
 
+### Snow contact
+
+Enable **Snow on ground** in the Weather panel to author a horizontal snow bed. The scene stores its world-space center, XZ size in metres and powder depth in `snow_surface`. For a walking character, place the bed at the height of the supporting collider. The field holds 513 × 385 height samples. Camera depth and directional shadows use the displaced mesh.
+
+Game modules receive two callbacks through `GameplayUpdateContext::renderer_bridge`. On a planted foot, query `snow_height(context, world_xz)`, then pass the sole center, its forward direction in world XZ and pressure in (0, 1] to `press_snow`. A second height query gives the compressed surface for foot placement. Outside the field the height query returns an empty optional. A new Play session starts with fresh powder.
+
+`weather.set` accepts `{"snow":{"enabled":true,"intensity":1,"blizzard":1}}`. Intensity controls flake density and refill rate. Blizzard strength adds crosswind and reduces visibility. Wind bearing follows the weather heading, including with the cloud layer disabled. Edit preview can freeze the flakes in place.
+
 ## 5. Physics & Action Input Contexts
 
 Headers: [`src/physics_world.hpp`](../src/physics_world.hpp), [`src/input_actions.hpp`](../src/input_actions.hpp)

@@ -177,11 +177,7 @@ struct alignas(16) PbrInstanceData {
     PbrMaterial material{};
 };
 
-struct TerrainVertex {
-    float position[3];
-    std::int16_t normal_x;
-    std::int16_t normal_z;
-};
+
 
 static_assert(offsetof(FrameUniforms, ocean_phase) == 480);
 static_assert(offsetof(FrameUniforms, foliage_alpha_distance_squared) == 492);
@@ -472,6 +468,21 @@ inline constexpr float landscape_near_edge_z = 18.0F;
 static_assert(terrain_vertex_count == 49'601U);
 static_assert(terrain_triangle_count == 98'304U);
 static_assert(terrain_index_count == 98'879U);
+
+template<std::uint32_t columns, std::uint32_t rows>
+std::vector<std::uint32_t> heightfield_strip_indices() {
+    static_assert(columns > 1 && rows > 1 && std::uint64_t(columns) * rows < UINT32_MAX);
+    std::vector<std::uint32_t> indices;
+    indices.reserve((2ULL * columns + 1) * (rows - 1) - 1);
+    for (std::uint32_t row = 0; row + 1 < rows; ++row) {
+        for (std::uint32_t col = 0; col < columns; ++col) {
+            indices.push_back((row + 1) * columns + col);
+            indices.push_back(row * columns + col);
+        }
+        if (row + 2 < rows) indices.push_back(UINT32_MAX);
+    }
+    return indices;
+}
 
 float landscape_height(const float x, const float z) noexcept {
     return procedural_landscape_height(x, z);
@@ -1006,6 +1017,7 @@ void VulkanRenderer::shutdown() noexcept {
     editor_cube_count_ = 0U;
     authored_scene_object_count_ = 0U;
     authored_scene_triangle_count_ = 0U;
+    snow_surface_ = {};
     editor_terrain_visible_ = false;
     editor_sky_visible_ = false;
     scene_effects_.clear();
@@ -1172,6 +1184,8 @@ void VulkanRenderer::destroy_frame_contexts() noexcept {
             vkDestroyCommandPool(context_->device(), frame.command_pool, nullptr);
         }
         frame.workload_buffer.destroy();
+        frame.snow_vertices.destroy();
+        frame.snow_revision = 0;
         frame.uniform_buffer.destroy();
 #if NANE_EDITOR_ENABLED
         frame.game_ui_vertex_buffer.destroy();
@@ -3704,6 +3718,23 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         static_cast<std::uint32_t>(ground_count);
     editor_cube_count_ =
         static_cast<std::uint32_t>(view.cubes.size());
+    snow_surface_.configure(view.snow_surface);
+    if (snow_surface_.enabled()) {
+        if (!snow_indices_) {
+            const auto indices = heightfield_strip_indices<SnowSurface::columns, SnowSurface::rows>();
+            GpuBuffer buffer;
+            buffer.create(*context_, indices.size()*sizeof(std::uint32_t),
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "Snow surface strips");
+            upload_to_device_buffer(buffer, std::as_bytes(std::span{indices}));
+            snow_indices_ = std::move(buffer);
+        }
+        for (auto& frame : frames_) {
+            if (!frame.snow_vertices) frame.snow_vertices.create(*context_, SnowSurface::count * sizeof(TerrainVertex),
+                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_HOST,
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT, "Deformed snow surface");
+        }
+    }
     editor_terrain_visible_ = view.terrain_visible;
     editor_sky_visible_ = view.sky_visible;
     editor_sun_visible_ = view.sun_visible;
@@ -3743,14 +3774,14 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     authored_scene_object_count_ =
         static_cast<std::uint32_t>(
             ground_count + view.cubes.size() + view.models.size()) +
-        static_cast<std::uint32_t>(view.terrain_visible) +
+        static_cast<std::uint32_t>(view.terrain_visible) + static_cast<std::uint32_t>(snow_surface_.enabled()) +
         static_cast<std::uint32_t>(view.ocean_visible) + inland_water_count_;
     authored_scene_triangle_count_ =
         static_cast<std::uint64_t>(ground_count) *
             plane_triangle_count +
         static_cast<std::uint64_t>(view.cubes.size()) *
             cube_triangle_count +
-        (view.terrain_visible ? terrain_triangle_count : 0U) +
+        (view.terrain_visible ? terrain_triangle_count : 0U) + (snow_surface_.enabled() ? SnowSurface::triangles : 0U) +
         (view.sky_visible ? sky_triangle_count : 0U) +
         (view.ocean_visible ? 1U : 0U) + inland_water_count_ * (inland_grid_vertices / 3);
     for (const EditorModelDraw& draw : editor_model_draws_) {
@@ -4491,26 +4522,8 @@ void VulkanRenderer::create_scene_resources() {
         gi_terrain_first_ = append_gi_triangles(triangles);
         gi_terrain_count_ = static_cast<std::uint32_t>(triangles.size());
     }
-    std::vector<std::uint32_t> terrain_indices(terrain_index_count);
-    std::size_t terrain_index = 0;
-    constexpr std::uint32_t primitive_restart =
-        std::numeric_limits<std::uint32_t>::max();
-    for (std::uint32_t row = 0; row < terrain_cell_count_z; ++row) {
-        for (std::uint32_t column = 0;
-             column < terrain_vertex_count_x;
-             ++column) {
-            terrain_indices[terrain_index++] =
-                (row + 1U) * terrain_vertex_count_x + column;
-            terrain_indices[terrain_index++] =
-                row * terrain_vertex_count_x + column;
-        }
-        if (row + 1U < terrain_cell_count_z) {
-            terrain_indices[terrain_index++] = primitive_restart;
-        }
-    }
-    if (terrain_index != terrain_indices.size()) {
-        fatal("Terrain index generation count mismatch.");
-    }
+    auto terrain_indices = heightfield_strip_indices<terrain_vertex_count_x, terrain_vertex_count_z>();
+    constexpr auto primitive_restart = UINT32_MAX;
     terrain_lod_count_[0] = terrain_index_count;
     const auto heights = std::minmax_element(terrain_heights.begin(), terrain_heights.end());
     terrain_bounds_ = {{0, (*heights.first + *heights.second) * 0.5F,
@@ -5380,6 +5393,7 @@ void VulkanRenderer::destroy_scene_resources() noexcept {
     shadow_map_linear_ = false;
     max_shadow_resolution_ = 0;
     sky_texture_.destroy();
+    snow_indices_.destroy();
     terrain_index_buffer_.destroy();
     terrain_vertex_buffer_.destroy();
     pbr_sample_index_buffer_.destroy();
@@ -6124,6 +6138,13 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
             fixture_ != RenderFixture::material_spheres &&
             fixture_ != RenderFixture::subsurface_profiles &&
             (!authored_scene_enabled_ || editor_terrain_visible_);
+        if (snow_surface_.enabled() && frame.snow_revision != 0) {
+            terrain_shadow_pipeline_->bind(command_buffer);
+            const VkBuffer vertices = frame.snow_vertices.handle();
+            vkCmdBindVertexBuffers(command_buffer, 0, 1, &vertices, &vertex_offset);
+            vkCmdBindIndexBuffer(command_buffer, snow_indices_.handle(), 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(command_buffer, SnowSurface::indices, 1, 0, 0, 0);
+        }
         if (render_shadow_terrain) {
             terrain_shadow_pipeline_->bind(command_buffer);
             const VkBuffer vertex_buffer = terrain_vertex_buffer_.handle();
@@ -7778,12 +7799,12 @@ void VulkanRenderer::create_pipeline() {
     std::array<VkShaderModule, 2> depth_coverage_modules{};
 #if NANE_EDITOR_ENABLED
     if (authored_scene_enabled_) {
+        builtin_vertices = {cached_shader("editor_scene.vert.spv"), cached_shader("editor_scene_aa.vert.spv"),
+                            cached_shader("terrain.vert.spv"), cached_shader("terrain_aa.vert.spv")};
         if (wireframe_supported()) {
             edge_fragment = cached_shader("triangle_edges.frag.spv");
             plain_edges = cached_shader("triangle_edges_plain.frag.spv");
             builtin_edge_vertices = {cached_shader("triangle_edges.vert.spv"), cached_shader("triangle_edges_terrain.vert.spv")};
-            builtin_vertices = {cached_shader("editor_scene.vert.spv"), cached_shader("editor_scene_aa.vert.spv"),
-                                cached_shader("terrain.vert.spv"), cached_shader("terrain_aa.vert.spv")};
             spom_vertices = {cached_shader("spom.vert.spv"), cached_shader("spom_aa.vert.spv")};
         }
         grass_capable_modules = {cached_shader("editor_model.vert.spv"),
@@ -7867,6 +7888,21 @@ void VulkanRenderer::create_pipeline() {
             const VkGraphicsPipelineCreateInfo& source, std::string_view name) {
             auto* ordinary = define_pipeline(source, name);
 #if NANE_EDITOR_ENABLED
+            if (source.stageCount == 2 && (source.pStages[0].module == builtin_vertices[2] ||
+                                          source.pStages[0].module == builtin_vertices[3])) {
+                const auto fragment = std::ranges::find_if(shader_cache, [&](const auto& entry) {
+                    return entry.second.get() == source.pStages[1].module;
+                });
+                if (fragment == shader_cache.end()) fatal("Unregistered terrain fragment shader.");
+                const auto snow_fragment = "snow_" + fragment->first.filename().string();
+                std::array snow_stages{source.pStages[0], source.pStages[1]};
+                snow_stages[0].module = cached_shader(source.pStages[0].module == builtin_vertices[2]
+                    ? "snow_terrain.vert.spv" : "snow_terrain_aa.vert.spv");
+                snow_stages[1].module = cached_shader(snow_fragment);
+                auto snow_info = source;
+                snow_info.pStages = snow_stages.data();
+                ordinary->snow = define_pipeline(snow_info, "Deformable snow surface");
+            }
             if (edge_fragment && source.stageCount >= 2 && source.pColorBlendState &&
                 source.pColorBlendState->attachmentCount && source.pDepthStencilState &&
                 !source.pColorBlendState->pAttachments[0].blendEnable) {
@@ -9245,6 +9281,8 @@ void VulkanRenderer::create_pipeline() {
 #endif
         cloud_pipeline_ = create_fullscreen_pipeline("clouds.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 fog_blend_attachment, VK_FORMAT_UNDEFINED, "Volumetric clouds");
+        snow_pipeline_ = create_fullscreen_pipeline("snowfall.frag.spv", aa_color_format, post_process_pipeline_layout_,
+                fog_blend_attachment, VK_FORMAT_UNDEFINED, "Wind-driven snow", cached_shader("snowfall.vert.spv"));
         rain_pipeline_ = create_fullscreen_pipeline("rain.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 fog_blend_attachment, VK_FORMAT_UNDEFINED, "Wind-driven rain", cached_shader("rain.vert.spv"));
         fog_pipeline_ = create_fullscreen_pipeline(
@@ -9570,6 +9608,7 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     lens_pipeline_ = nullptr;
     cloud_pipeline_ = nullptr;
     rain_pipeline_ = nullptr;
+    snow_pipeline_ = nullptr;
     fog_pipeline_ = nullptr;
     for (std::size_t index = 0U; index < msaa_geometry_.size(); ++index) {
         msaa_geometry_[index] = {};
@@ -9760,6 +9799,17 @@ bool VulkanRenderer::draw_frame(
         const auto capacity = static_cast<std::uint32_t>(instance_buffer_.size() / sizeof(InstanceData));
         if (instancing_count_ > capacity)
             prepare_instance_buffer(std::max(instancing_count_, std::min(max_instance_capacity_, capacity * 2U)));
+    }
+    if (snow_surface_.enabled()) {
+        if (!lighting_paused_ && !weather_.paused()) {
+            const auto revision = snow_surface_.revision();
+            snow_surface_.refill(fsr_frame_time_ms_ * 0.000001F * weather_.snowfall() * (1.0F + 6.0F * weather_.snow().blizzard));
+            shadow_dirty_ |= snow_surface_.revision() != revision;
+        }
+        std::size_t first = 0;
+        const auto dirty = snow_surface_.changed_vertices(frame.snow_revision, first);
+        if (!dirty.empty()) frame.snow_vertices.write(std::as_bytes(dirty), first * sizeof(TerrainVertex));
+        frame.snow_revision = snow_surface_.revision();
     }
     complete_screenshot(frame);
     read_gpu_timestamps(frame, timings);
@@ -10488,7 +10538,7 @@ void VulkanRenderer::record_commands(
                                 fixture_ != RenderFixture::subsurface_profiles;
 #if NANE_EDITOR_ENABLED
             draw_sky &= !authored_scene_enabled_ || editor_sky_visible_;
-            draw_terrain &= !authored_scene_enabled_ || editor_terrain_visible_;
+            draw_terrain &= !authored_scene_enabled_ || editor_terrain_visible_ || snow_surface_.enabled();
             const auto& model_draws = gpu_visibility_active_ ? editor_model_draws_ : visible_model_draws_;
             const bool include_models = !depth_only || active_depth_prepass == DepthPrepass::full;
             const auto skip_model_prepass = [&](const EditorModelDraw& draw, bool strand_hair) {
@@ -10754,6 +10804,15 @@ void VulkanRenderer::record_commands(
             };
 #endif
             const auto emit_terrain = [&](GraphicsPipeline* pipeline) {
+                if (snow_surface_.enabled()) {
+                    // Depth-only and wireframe use their ordinary position-only pipelines.
+                    (pipeline->snow ? pipeline->snow : pipeline)->bind(command_buffer);
+                    const VkBuffer vertices = frame.snow_vertices.handle();
+                    vkCmdBindVertexBuffers(command_buffer, 0, 1, &vertices, &vertex_offset);
+                    vkCmdBindIndexBuffer(command_buffer, snow_indices_.handle(), 0, VK_INDEX_TYPE_UINT32);
+                    vkCmdDrawIndexed(command_buffer, SnowSurface::indices, 1, 0, 0, 0);
+                    if (!editor_terrain_visible_) return;
+                }
                 pipeline->bind(command_buffer);
                 const VkBuffer terrain_vertex_buffer =
                     terrain_vertex_buffer_.handle();
@@ -10915,7 +10974,7 @@ void VulkanRenderer::record_commands(
                     bind_builtin_meshes();
                     draw_builtin_instances();
                 }
-                if (editor_terrain_visible_ && terrain_pipeline->wireframe)
+                if ((editor_terrain_visible_ || snow_surface_.enabled()) && terrain_pipeline->wireframe)
                     emit_terrain(terrain_pipeline->wireframe);
                 const auto& draws = gpu_visibility_active_ ? editor_model_draws_ : visible_model_draws_;
                 ModelDrawState line_state{};
@@ -11220,7 +11279,7 @@ void VulkanRenderer::record_commands(
         !is_temporal_smaa(anti_aliasing_) && motion_blur_mode_actual() == MotionBlurMode::off &&
         subsurface_mode_actual() != SubsurfaceMode::full_resolution;
 #endif
-    const bool sample_scene_depth = clouds_active() || rain_active() || fog_active() || lens_active || scene_effects_active || weighted_transparency;
+    const bool sample_scene_depth = clouds_active() || rain_active() || snow_active() || fog_active() || lens_active || scene_effects_active || weighted_transparency;
     const bool motion_blur_active =
         motion_blur_mode_actual() != MotionBlurMode::off;
     const bool motion_blur_before_smaa =
@@ -11986,6 +12045,10 @@ void VulkanRenderer::record_commands(
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, fog_pipeline_,
                 std::as_bytes(std::span{&push, 1U}), false);
         }
+        if (snow_active()) {
+            const auto flakes = static_cast<std::uint32_t>(12'000.0F * weather_.snowfall());
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_, snow_pipeline_, {}, false, 6, flakes + 1);
+        }
         if (rain_active()) {
             const auto drops = static_cast<std::uint32_t>(18'000.0F * weather_.rainfall());
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, rain_pipeline_, {}, false, 6, drops + 1);
@@ -12712,7 +12775,7 @@ std::uint64_t VulkanRenderer::triangle_count() const noexcept {
             editor_terrain_visible_
                 ? static_cast<std::uint64_t>(terrain_triangle_count) / (1ULL << (2U * terrain_lod_))
                 : 0U;
-        return visibility_statistics_.triangles + terrain_triangles +
+        return visibility_statistics_.triangles + terrain_triangles + (snow_surface_.enabled() ? SnowSurface::triangles : 0U) +
                (editor_sky_visible_ ? 1U : 0U) +
                (editor_ocean_visible_ ? 1U : 0U) + inland_water_count_ * (inland_grid_vertices / 3);
     }

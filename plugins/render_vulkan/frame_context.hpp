@@ -20,6 +20,8 @@ struct FrameContext {
     VkFence fence = VK_NULL_HANDLE;
     VkSemaphore image_available = VK_NULL_HANDLE;
     GpuBuffer uniform_buffer{};
+    GpuBuffer snow_vertices{};
+    std::uint64_t snow_revision = 0;
     GpuBuffer lighting_uniform_buffer{}, voxel_job_buffer{}, voxel_dirty_buffer{};
     GpuBuffer local_light_buffer{};
     GpuBuffer local_light_cluster_buffer{};

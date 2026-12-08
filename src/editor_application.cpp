@@ -1332,6 +1332,7 @@ void EditorApplication::bind_game_ui_callbacks() noexcept {
 
 void EditorApplication::reset_scene_weather() {
     renderer_.set_weather_paused(!ui_.weather_playback_enabled());
+    renderer_.clear_snow_tracks();
     renderer_.reset_weather(scene_.weather);
 }
 

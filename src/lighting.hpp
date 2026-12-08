@@ -95,11 +95,14 @@ struct alignas(16) LightingUniforms {
     glm::vec4 gi_focus{}; // Continuous world-space center of the receiver falloff.
     glm::vec4 sky_occluder_info{}; // x: selected boxes; y: 16-bit mask of group ends.
     std::array<TransformRows, max_sky_occluders> sky_occluder_rows{}; // World to [-1,1]; Z is thinnest.
+    glm::vec4 snow_motion{}; // wrapping world offset XYZ, periodic flutter phase
+    glm::vec4 snowfall{}; // intensity, blizzard strength, horizontal wind direction X/Z
 };
+static_assert(offsetof(LightingUniforms, snow_motion) == 1872);
 static_assert(offsetof(LightingUniforms, gi_focus) == 1072);
 static_assert(offsetof(LightingUniforms, sky_occluder_info) == 1088);
 static_assert(offsetof(LightingUniforms, sky_occluder_rows) == 1104);
-static_assert(sizeof(LightingUniforms) == 1872);
+static_assert(sizeof(LightingUniforms) == 1904);
 static_assert(sizeof(GiTriangle) == 48);
 struct LightingStatistics {
     std::uint64_t shadow_passes = 0, shadow_tiles = 0;

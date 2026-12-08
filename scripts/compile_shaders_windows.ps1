@@ -92,6 +92,13 @@ foreach ($shader in $regularShaders) {
     }
     Compile-Shader -Source $shader.Name -Output ($shader.Name + '.spv') -ExtraArguments $extraArguments
 }
+foreach ($source in @('terrain.vert', 'terrain_aa.vert', 'scene.frag', 'scene_aa.frag')) {
+    Compile-Shader -Source $source -Output ("snow_" + $source + ".spv") -ExtraArguments @('-DNANE_SNOW_SURFACE=1')
+    if ($source.EndsWith('.frag')) {
+        $stem = [System.IO.Path]::GetFileNameWithoutExtension($source)
+        Compile-Shader -Source $source -Output ("snow_" + $stem + "_sss.frag.spv") -ExtraArguments @('-DNANE_SNOW_SURFACE=1', '-DNANE_SSS_OUTPUT=1')
+    }
+}
 Compile-Shader -Source 'spom.vert' -Output 'spom_aa.vert.spv' -ExtraArguments @('-DNANE_SSS_TEMPORAL=1')
 Compile-Shader -Source 'spom.vert' -Output 'spom_depth.vert.spv' -ExtraArguments @('-DNANE_SPOM_DEPTH=1')
 Compile-Shader -Source 'spom.vert' -Output 'spom_shadow.vert.spv' -ExtraArguments @('-DNANE_SPOM_DEPTH=1','-DNANE_SPOM_SHADOW=1')

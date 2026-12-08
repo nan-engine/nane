@@ -238,6 +238,7 @@ void Application::initialize(const CliOptions& options) {
     }
     static_cast<void>(renderer_.set_tone_mapper(
         resolve_scene_tone_mapper(options, scene_.tone_mapper)));
+    renderer_.clear_snow_tracks();
     renderer_.reset_weather(scene_.weather);
     if (!renderer_.set_fog_settings(resolve_scene_fog(options, scene_.fog))) {
         fatal("Invalid fog settings or unsupported sampled depth/HDR blending");
@@ -765,6 +766,7 @@ void Application::restart_gameplay_session() {
     loaded_module_asset_root_.clear();
 
     scene_ = initial_gameplay_scene_snapshot_;
+    renderer_.clear_snow_tracks();
     renderer_.reset_weather(scene_.weather);
     scene_.mark_content_changed();
     SceneRenderView view = scene_.build_render_view(

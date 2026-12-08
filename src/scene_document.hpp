@@ -2,6 +2,7 @@
 
 #include "fog.hpp"
 #include "weather.hpp"
+#include "snow_settings.hpp"
 #include "exposure.hpp"
 #include "lighting_settings.hpp"
 #include "lod_transition.hpp"
@@ -248,6 +249,7 @@ struct SceneRenderView {
     std::uint64_t revision = 0U;
     bool has_ground = false;
     bool terrain_visible = false;
+    SnowSurfaceSettings snow_surface{};
     bool sky_visible = false;
     bool sun_visible = false;
     bool diagnostic_hud = true;
@@ -297,6 +299,7 @@ public:
     std::optional<SubsurfaceMode> subsurface{};
     std::optional<FogSettings> fog{};
     WeatherSettings weather{};
+    SnowSurfaceSettings snow_surface{};
     std::shared_ptr<const OceanBathymetry> ocean_bathymetry{};
     [[nodiscard]] std::optional<SceneCameraPose> startup_camera_pose() const noexcept;
 

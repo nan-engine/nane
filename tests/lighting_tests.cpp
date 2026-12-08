@@ -1,4 +1,6 @@
 #include "lighting.hpp"
+#include "snow_surface.hpp"
+#include "weather_json.hpp"
 #include "ocean_spectrum.hpp"
 #include "thunderstorm.hpp"
 #include "camera_projection.hpp"
@@ -513,6 +515,46 @@ int main() {
         expect(rain.rainfall() == 0 && rain.wetness() > 0, "surfaces remain wet after drops stop");
         rain.advance(400);
         expect(rain.wetness() == 0, "dry surfaces eventually leave the weather shader path");
+    }
+    {
+        WeatherSettings settings;
+        expect(read_weather({{"snow", {{"enabled",true}, {"blizzard",1}, {"intensity",1}}}}, settings),
+               "snow is independently authorable");
+        WeatherSettings copy;
+        expect(read_weather(weather_json(settings), copy) && copy == settings, "snow settings round trip");
+        expect(!read_weather({{"snow", {{"enabled",false}, {"blizzard",2}}}}, copy) && copy == settings,
+               "invalid snow patch is atomic");
+        WeatherSystem weather;
+        settings.transition_seconds = 2;
+        weather.set(settings);
+        weather.advance(1);
+        expect(std::abs(weather.snowfall()-0.5F) < 1e-5F && weather.rainfall() == 0, "independent snow transition");
+        const auto offset = weather.snow_offset();
+        weather.set_paused(true);
+        weather.advance(1);
+        expect(weather.snow_offset() == offset && weather.snowfall() > 0, "paused snow stays visible and stationary");
+    }
+    {
+        SnowSurface snow;
+        expect(!snow.height({0,0}), "legacy scene has no deformable surface");
+        snow.configure({.enabled = true});
+        const float rest = *snow.height({0,0});
+        const auto revision = snow.revision();
+        expect(!snow.press({0,rest+1,0}, {0,1}, 1), "airborne contact leaves no print");
+        expect(snow.press({0,rest,0}, {0,1}, 1), "grounded sole compacts loose snow");
+        const float floor = *snow.height({0,0});
+        expect(floor < rest-0.10F && !snow.press({0,floor,0},{0,1},1), "imprint saturates at the packed bed");
+        expect(*snow.height({0,0.12F}) < *snow.height({0.12F,0}), "boot orientation shapes the depression");
+        std::size_t first = 0;
+        const auto changed = snow.changed_vertices(revision, first);
+        expect(first > 0 && !changed.empty() && changed.size() < SnowSurface::count/4, "foot uploads only dirty rows");
+        expect(!snow.height({100,0}) && !snow.press({0,0,0},{0,0},1), "outside surface and invalid heading rejected");
+        snow.refill(0.025F);
+        expect(*snow.height({0,0}) > floor && *snow.height({0,0}) < rest, "falling powder gradually fills the footprint");
+        snow.refill(1);
+        expect(*snow.height({0,0}) == rest, "refill restores height");
+        snow.configure({});
+        expect(!snow.height({0,0}), "disabling the field releases contacts");
     }
     std::puts("Lighting invariants passed");
 }

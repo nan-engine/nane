@@ -867,6 +867,14 @@ bool save_scene_file(
                 if (records[index].id == scene.startup_camera) metadata["startup_camera"] = index;
         }
     }
+    if (!scene.snow_surface.valid()) {
+        error = "Invalid snow surface dimensions or depth.";
+        return false;
+    }
+    if (scene.snow_surface != SnowSurfaceSettings{}) {
+        const auto& s = scene.snow_surface;
+        metadata["snow_surface"] = {{"enabled", s.enabled}, {"center", s.center}, {"size", s.size}, {"depth", s.depth}};
+    }
     if (!valid_weather(scene.weather)) {
         error = "Invalid scene weather settings.";
         return false;
@@ -1866,6 +1874,18 @@ bool load_scene_file(
                 floor->samples_cm[index++] = sample.get<std::int16_t>();
             }
             loaded.ocean_bathymetry = std::move(floor);
+        }
+        if (const auto it = root.find("snow_surface"); it != root.end()) {
+            auto& s = loaded.snow_surface;
+            if (!it->is_object() || !it->contains("center") || !read_float_array(it->at("center"), s.center) ||
+                !it->contains("size") || !read_float_array(it->at("size"), s.size) ||
+                (it->contains("enabled") && !it->at("enabled").is_boolean()) ||
+                !read_setting(*it, "depth", s.depth, 0.02F, 1.0F)) {
+                error = "Snow surface requires a center (XYZ) and size (XZ).";
+                return false;
+            }
+            s.enabled = it->value("enabled", true);
+            if (!s.valid()) { error = "Invalid snow surface dimensions or depth."; return false; }
         }
         if (root.contains("weather") && !read_weather(root["weather"], loaded.weather)) {
             error = "Invalid scene weather settings.";
