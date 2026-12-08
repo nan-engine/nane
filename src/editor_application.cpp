@@ -816,6 +816,7 @@ void EditorApplication::initialize(const CliOptions& options) {
     VisibilitySettings visibility{options.frustum_culling, options.occlusion_culling, options.lod,
                                   options.dynamic_shadows};
     project_cluster_error_pixels_ = asset_root->cluster_error_pixels;
+    renderer_.set_vegetation_aa(scene_.vegetation_aa);
     visibility.spherical_impostors = options.spherical_impostors.value_or(scene_.spherical_impostors);
     visibility.cluster_error_pixels = options.cluster_error_pixels.value_or(scene_.lod_error_pixels.value_or(project_cluster_error_pixels_));
     visibility.coarse_front_to_back = options.coarse_front_to_back;
@@ -987,6 +988,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
                 ? std::optional<double>(options_.camera_z) : std::nullopt);
         }
         if (ui_.consume_scene_replaced()) {
+            renderer_.set_vegetation_aa(scene_.vegetation_aa);
             auto visibility = renderer_.visibility_settings();
             visibility.spherical_impostors = options_.spherical_impostors.value_or(scene_.spherical_impostors);
             visibility.cluster_error_pixels = options_.cluster_error_pixels.value_or(scene_.lod_error_pixels.value_or(project_cluster_error_pixels_));
@@ -1661,6 +1663,7 @@ namespace {
 [[nodiscard]] bool is_scene_mutating_mcp_command(
     const McpCommandType type) noexcept {
     switch (type) {
+    case McpCommandType::render_set_vegetation_aa:
     case McpCommandType::editor_set_collider:
     case McpCommandType::editor_remove_collider:
     case McpCommandType::editor_set_rigid_body:
@@ -1896,6 +1899,8 @@ void EditorApplication::execute_mcp_command(
                     {"requested_method", to_token(
                         renderer_.anti_aliasing_requested_method())},
                     {"method", to_token(renderer_.anti_aliasing().method)},
+                    {"vegetation_aa", renderer_.vegetation_aa_enabled()},
+                    {"vegetation_aa_active", renderer_.vegetation_aa_active()},
                     {"display_name", to_string(renderer_.anti_aliasing())},
                     {"quality", renderer_.anti_aliasing_quality_name()},
                     {"smaa_mode", to_string(renderer_.anti_aliasing().smaa_mode)},
@@ -4031,6 +4036,11 @@ void EditorApplication::execute_mcp_command(
         });
         return;
     }
+    case McpCommandType::render_set_vegetation_aa:
+        ui_.set_vegetation_aa(scene_, renderer_, command.enabled);
+        succeed("Vegetation AA applied", Json{{"enabled", renderer_.vegetation_aa_enabled()},
+                                               {"active", renderer_.vegetation_aa_active()}});
+        return;
     case McpCommandType::render_set_anti_aliasing: {
         const auto method = static_cast<AntiAliasingMethod>(command.value);
         if (!renderer_.set_anti_aliasing(method)) {

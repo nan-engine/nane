@@ -79,6 +79,7 @@ try {
         "render.set_subsurface",
         "render.set_motion_blur",
         "render.set_anti_aliasing",
+        "render.set_vegetation_aa",
         "editor.scene.list_nodes",
         "editor.scene.get_node",
         "editor.scene.find_by_uuid",

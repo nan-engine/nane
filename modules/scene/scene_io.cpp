@@ -891,6 +891,7 @@ bool save_scene_file(
         metadata["lighting"] = lighting_json(*scene.lighting);
     }
     if (scene.spherical_impostors) metadata["spherical_impostors"] = true;
+    if (scene.vegetation_aa) metadata["vegetation_aa"] = true;
     if (scene.lod_error_pixels) {
         if (!valid_lod_error_pixels(*scene.lod_error_pixels)) {
             error = "Scene LOD error must be between 0.1 and 8 pixels.";
@@ -1836,6 +1837,13 @@ bool load_scene_file(
                 return false;
             }
             loaded.lighting = settings;
+        }
+        if (const auto v = root.find("vegetation_aa"); v != root.end()) {
+            if (!v->is_boolean()) {
+                error = "Scene vegetation_aa must be boolean.";
+                return false;
+            }
+            loaded.vegetation_aa = v->get<bool>();
         }
         if (const auto v = root.find("spherical_impostors"); v != root.end()) {
             if (!v->is_boolean()) { error = "Scene spherical_impostors must be boolean."; return false; }

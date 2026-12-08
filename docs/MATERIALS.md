@@ -41,4 +41,4 @@ Enable `stream_bank_probes` to use a sequence of upper-hemisphere bank reflectio
 
 ## Geometry and detail transitions
 
-Set `--lod-fade off|bayer4|bayer8` for authored model transitions. `--lod-fade-seconds` accepts 0.05–2 seconds, with a default of 0.25 s. The editor and `render.set_lod_fade` expose the same controls. Omitting `seconds` in MCP retains the duration. Set **Detail AA** on a model or node to `coverage` or `off`. A node without an override inherits the model setting. Detail coverage can smooth marked surfaces even when full-screen anti-aliasing is off.
+Set `--lod-fade off|bayer4|bayer8` for authored model transitions. `--lod-fade-seconds` accepts 0.05–2 seconds, with a default of 0.25 s. The editor and `render.set_lod_fade` expose the same controls. Omitting `seconds` in MCP retains the duration. Set **Detail AA** on a model or node to `coverage` or `off`. A node without an override inherits the model setting. Enable **Renderer → Output Pipeline → Vegetation AA** to smooth edges on marked surfaces when full-screen anti-aliasing and motion blur are off. This optional display filter defaults to off. The editor saves the checkbox with the scene.

@@ -12827,6 +12827,15 @@ void EditorUi::build_navigation_ai_panel(
     ImGui::End();
 }
 
+void EditorUi::set_vegetation_aa(SceneDocument& scene, Renderer& renderer, bool enabled) {
+    if (play_state_ == EditorPlayState::edit && scene.vegetation_aa != enabled) {
+        checkpoint_scene(scene);
+        scene.vegetation_aa = enabled;
+        scene.mark_content_changed();
+    }
+    renderer.set_vegetation_aa(enabled);
+}
+
 void EditorUi::build_performance(
     SceneDocument& scene,
     Renderer& renderer,
@@ -13294,6 +13303,10 @@ void EditorUi::build_performance(
                 performance.average.gpu_motion_blur_ms,
                 performance.average.gpu_depth_prepass_ms);
     ui_kit_.section_header(EditorIcon::renderer, "Output Pipeline");
+    bool vegetation_aa = renderer.vegetation_aa_enabled();
+    if (ImGui::Checkbox("Vegetation AA", &vegetation_aa))
+        set_vegetation_aa(scene, renderer, vegetation_aa);
+    ImGui::SetItemTooltip("Smooth edges on models marked Detail AA when full-screen AA and motion blur are off.");
     if (ui_kit_.begin_property_grid("RendererProperties")) {
         ui_kit_.property_row("Present");
         ui_kit_.badge(

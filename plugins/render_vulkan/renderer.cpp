@@ -971,6 +971,7 @@ void VulkanRenderer::shutdown() noexcept {
     skinned_bounds_draws_.clear();
     skinned_source_ranges_.clear();
     editor_model_draws_.clear();
+    has_local_aa_draws_ = false;
     transparent_model_draw_indices_.clear();
     editor_model_sort_scratch_.clear();
     prev_committed_runtime_revision_ = 0U;
@@ -3404,6 +3405,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     skinned_bounds_draws_.clear();
     skinned_source_ranges_.clear();
     editor_model_draws_.clear();
+    has_local_aa_draws_ = false;
     transparent_model_draw_indices_.clear();
     gpu_grass_instances_ = 0;
     total_model_instances_ = 0U;
@@ -3483,7 +3485,6 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         }
     }
 
-    has_local_aa_draws_ = false;
     std::size_t group_begin = 0U;
     while (group_begin < editor_model_sort_scratch_.size()) {
         std::size_t group_end = group_begin + 1U;
@@ -3546,8 +3547,10 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         }
         for (const EditorModelSubmesh& submesh : std::span(asset.submeshes).first(parts)) {
             const bool local_aa = detail_aa == ObjectAntiAliasing::coverage ||
-                (detail_aa == ObjectAntiAliasing::asset && asset.detail_aa);
-            const auto draw_coverage = local_aa ? submesh.coverage | material_coverage_detail_aa_bit : submesh.coverage;
+                (detail_aa == ObjectAntiAliasing::asset &&
+                 (asset.detail_aa || (submesh.coverage & material_coverage_detail_aa_bit) != 0U));
+            const auto draw_coverage = local_aa ? submesh.coverage | material_coverage_detail_aa_bit
+                                                : submesh.coverage & ~material_coverage_detail_aa_bit;
             // Every instance in this draw receives this same material snapshot below.
             auto opaque_surface = OpaqueSurface::generic;
             if (submesh.material.model == MaterialModel::standard) {
@@ -3924,6 +3927,7 @@ void VulkanRenderer::reset_editor_asset_cache([[maybe_unused]] bool keep_texture
     skinned_bounds_draws_.clear();
     skinned_source_ranges_.clear();
     editor_model_draws_.clear();
+    has_local_aa_draws_ = false;
     transparent_model_draw_indices_.clear();
     visible_model_draws_.clear();
     editor_scene_instances_.clear();
@@ -10635,12 +10639,14 @@ void VulkanRenderer::record_commands(
     wboit_last_frame_ = false;
 #endif
     bool wboit_recorded = false;
+    const bool resolve_vegetation_aa = vegetation_aa_active();
     const auto draw_geometry =
         [this,
          command_buffer,
          &frame,
          &push_constants,
          &wboit_recorded,
+         resolve_vegetation_aa,
          &set_viewport,
          active_depth_prepass](
             const VkExtent2D extent,
@@ -10745,7 +10751,7 @@ void VulkanRenderer::record_commands(
                 std::uint32_t tessellation_submesh = std::numeric_limits<std::uint32_t>::max();
             };
             const auto record_model_draw =
-                [this, command_buffer, &frame, extent, vertex_offset](
+                [this, command_buffer, &frame, extent, vertex_offset, resolve_vegetation_aa](
                     const EditorModelDraw& draw,
                     const std::size_t draw_index,
                     GraphicsPipeline* const desired_pipeline,
@@ -10769,9 +10775,9 @@ void VulkanRenderer::record_commands(
                         desired_pipeline->bind(command_buffer);
                         state.pipeline = desired_pipeline;
                     }
-                    const auto coverage = (draw.coverage & material_coverage_detail_aa_bit) &&
-                        anti_aliasing_.method == AntiAliasingMethod::off && motion_blur_mode_actual() == MotionBlurMode::off
-                        ? draw.coverage | material_coverage_local_resolve_bit : draw.coverage;
+                    const auto coverage = resolve_vegetation_aa && (draw.coverage & material_coverage_detail_aa_bit)
+                        ? draw.coverage | material_coverage_local_resolve_bit
+                        : draw.coverage & ~material_coverage_local_resolve_bit;
                     vkCmdPushConstants(
                         command_buffer, pipeline_layout_,
                         VK_SHADER_STAGE_FRAGMENT_BIT, 12U,
@@ -11437,7 +11443,7 @@ void VulkanRenderer::record_commands(
         is_temporal_smaa(anti_aliasing_)
             ? 2U | (smaa_t2x_history_valid_ ? 1U : 0U) |
                   ((smaa_t2x_phase_ & 1U) != 0U ? 4U : 0U)
-            : (has_local_aa_draws_ && anti_aliasing_.method == AntiAliasingMethod::off && !motion_blur_active ? 8U : 0U),
+            : (resolve_vegetation_aa ? 8U : 0U),
         lighting_settings_.dynamic && mode_ != RunMode::instancing
             ? static_cast<std::uint32_t>(tone_mapper_) : 0U,
         static_cast<std::uint32_t>(exposure_mode_actual()),
@@ -11659,7 +11665,7 @@ void VulkanRenderer::record_commands(
 
     if (anti_aliasing_.method == AntiAliasingMethod::off &&
         (!lighting_settings_.dynamic || mode_ == RunMode::instancing) &&
-        !subsurface_active && !motion_blur_active && !sample_scene_depth && (!has_local_aa_draws_ || mode_ == RunMode::instancing)) {
+        !subsurface_active && !motion_blur_active && !sample_scene_depth && !resolve_vegetation_aa) {
 #if NANE_EDITOR_ENABLED
         hiz_valid_ = false;
 #endif
@@ -13034,6 +13040,11 @@ std::string_view VulkanRenderer::msaa_depth_format_name() const noexcept {
     case VK_FORMAT_D32_SFLOAT_S8_UINT: return "d32-sfloat-s8";
     default: return "unknown";
     }
+}
+
+bool VulkanRenderer::vegetation_aa_active() const noexcept {
+    return vegetation_aa_enabled_ && has_local_aa_draws_ && mode_ != RunMode::instancing &&
+           anti_aliasing_.method == AntiAliasingMethod::off && motion_blur_mode_actual() == MotionBlurMode::off;
 }
 
 bool VulkanRenderer::set_anti_aliasing(const AntiAliasingMethod method) noexcept {

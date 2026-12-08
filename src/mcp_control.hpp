@@ -38,6 +38,7 @@ enum class McpCommandType : std::uint8_t {
     render_set_subsurface,
     render_set_motion_blur,
     render_set_anti_aliasing,
+    render_set_vegetation_aa,
     render_set_depth_prepass,
     render_set_lod_fade,
     render_set_spherical_impostors,

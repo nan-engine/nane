@@ -2420,6 +2420,7 @@ int main() {
             local["nodes"][5]["kind"] = "stream";
             local["lod_error_pixels"] = 4.75;
             local["spherical_impostors"] = true;
+            local["vegetation_aa"] = true;
             local["nodes"][5].erase("ocean");
             local["nodes"][5]["water"] = {{"sound_volume",0.23}, {"bend",-0.8}, {"flow_speed",2.1}};
             { std::ofstream output(invalid_material_file); output << local; }
@@ -2429,6 +2430,7 @@ int main() {
                    nane::save_scene_file(stream_scene,invalid_material_file,error) &&
                    nane::load_scene_file(invalid_material_file,stream_scene,error), "stream scene round-trips");
             expect(stream_scene.spherical_impostors, "saved spherical impostors round-trip");
+            expect(stream_scene.vegetation_aa, "saved vegetation AA round-trips");
             expect(stream_scene.lod_error_pixels == 4.75F, "saved polygon reduction round-trips");
             stream_scene.build_node_records(water_records);
             expect(water_records.size() == 6 && water_records[5].value.ocean.sound_volume == 0.23F &&
@@ -2709,6 +2711,7 @@ int main() {
         expect(
             legacy_records.size() == 1U &&
                 legacy_scene.weather == nane::WeatherSettings{} &&
+                !legacy_scene.vegetation_aa &&
                 !legacy_scene.tone_mapper && !legacy_scene.fog &&
                 close_to(
                     legacy_records[0].value.material.base_color.b,

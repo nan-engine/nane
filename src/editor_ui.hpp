@@ -235,6 +235,7 @@ public:
     [[nodiscard]] bool scene_is_dirty(
         const SceneDocument& scene) const noexcept;
     void checkpoint_scene(const SceneDocument& scene);
+    void set_vegetation_aa(SceneDocument& scene, Renderer& renderer, bool enabled);
     void start_agent_host();
     void tick_agents(SceneDocument& scene);
     [[nodiscard]] bool agent_host_active() const noexcept { return agents_ != nullptr; }

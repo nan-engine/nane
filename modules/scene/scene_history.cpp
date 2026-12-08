@@ -20,6 +20,7 @@ SceneHistoryDelta::SceneHistoryDelta(const SceneDocument& before, const SceneDoc
     remember(&Doc::lod_fade);
     remember(&Doc::lod_error_pixels);
     remember(&Doc::spherical_impostors);
+    if (before.vegetation_aa != after.vegetation_aa) remember(&Doc::vegetation_aa);
     remember(&Doc::exposure);
     remember(&Doc::subsurface);
     remember(&Doc::fog);

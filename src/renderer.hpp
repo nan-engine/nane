@@ -184,6 +184,9 @@ public:
     void cycle_anti_aliasing();
     [[nodiscard]] bool set_anti_aliasing(AntiAliasingMethod method) noexcept;
     [[nodiscard]] bool set_smaa_mode(SmaaMode mode) noexcept;
+    void set_vegetation_aa(bool enabled) noexcept;
+    [[nodiscard]] bool vegetation_aa_enabled() const noexcept;
+    [[nodiscard]] bool vegetation_aa_active() const noexcept;
     [[nodiscard]] bool set_motion_blur_settings(
         MotionBlurSettings settings) noexcept;
     [[nodiscard]] bool set_fog_settings(const FogSettings& settings) noexcept;

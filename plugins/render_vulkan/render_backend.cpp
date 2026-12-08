@@ -319,6 +319,18 @@ void Renderer::cycle_anti_aliasing() {
     state_->renderer.cycle_anti_aliasing();
 }
 
+void Renderer::set_vegetation_aa(bool enabled) noexcept {
+    state_->renderer.set_vegetation_aa(enabled);
+}
+
+bool Renderer::vegetation_aa_enabled() const noexcept {
+    return state_->renderer.vegetation_aa_enabled();
+}
+
+bool Renderer::vegetation_aa_active() const noexcept {
+    return state_->renderer.vegetation_aa_active();
+}
+
 bool Renderer::set_anti_aliasing(AntiAliasingMethod method) noexcept {
     return state_->renderer.set_anti_aliasing(method);
 }

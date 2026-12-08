@@ -44,7 +44,7 @@ using namespace std::chrono_literals;
 
 constexpr std::string_view protocol_version{"2025-11-25"};
 constexpr std::size_t maximum_input_message_bytes = 1024U * 1024U;
-constexpr std::array<std::string_view, 34> runtime_tool_names{
+constexpr std::array<std::string_view, 35> runtime_tool_names{
     "weather.get", "weather.set", "weather.simulate",
     "debug.get_capabilities",
     "debug.get_state",
@@ -64,6 +64,7 @@ constexpr std::array<std::string_view, 34> runtime_tool_names{
     "render.set_subsurface",
     "render.set_motion_blur",
     "render.set_anti_aliasing",
+    "render.set_vegetation_aa",
     "render.set_depth_prepass",
     "render.set_lod_fade",
     "render.set_spherical_impostors",
@@ -87,6 +88,7 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "render.set_subsurface",
     "render.set_motion_blur",
     "render.set_anti_aliasing",
+    "render.set_vegetation_aa",
     "editor.get_state",
     "editor.renderer.set_geometry_lod",
     "editor.selection.set",
@@ -429,6 +431,13 @@ void append_weather_tools(Json& tools) {
             {"day_seconds", {{"type","number"},{"minimum",1},{"maximum",864000}}}}), false, false, true));
 }
 
+[[nodiscard]] Json vegetation_aa_tool() {
+    return tool_definition(
+        "render.set_vegetation_aa", "Set vegetation AA",
+        "Toggle the display filter for models marked Detail AA. In Edit mode this updates the scene setting.",
+        object_schema(Json{{"enabled", {{"type", "boolean"}}}}, Json::array({"enabled"})), false, false, true);
+}
+
 [[nodiscard]] Json make_runtime_tools() {
     const Json action_schema{
         {"type", "string"},
@@ -437,6 +446,7 @@ void append_weather_tools(Json& tools) {
     const Json enabled_schema{{"type", "boolean"}};
     Json tools = Json::array();
     append_weather_tools(tools);
+    tools.push_back(vegetation_aa_tool());
 
     tools.push_back(tool_definition(
         "debug.get_capabilities",
@@ -802,6 +812,7 @@ void append_weather_tools(Json& tools) {
     };
     Json tools = Json::array();
     append_weather_tools(tools);
+    tools.push_back(vegetation_aa_tool());
     tools.push_back(tool_definition("editor.weather.preview", "Preview scene weather",
         "Toggle cloud motion, rain and storms in Edit mode. Paused clouds stay visible and resume from the same wind position.",
         object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
@@ -5005,6 +5016,16 @@ void append_weather_tools(Json& tools) {
     command = {};
     command.token = token;
 
+    if (name == "render.set_vegetation_aa") {
+        const auto enabled = get_bool(arguments, "enabled");
+        if (!enabled || arguments.size() != 1U) {
+            error = "render.set_vegetation_aa requires a boolean enabled";
+            return false;
+        }
+        command.type = McpCommandType::render_set_vegetation_aa;
+        command.enabled = *enabled;
+        return true;
+    }
     if (profile == McpServerProfile::editor && name == "editor.weather.preview") {
         if (arguments.size() != 1 || !arguments.contains("enabled") || !arguments["enabled"].is_boolean()) {
             error = "editor.weather.preview requires a boolean enabled"; return false;

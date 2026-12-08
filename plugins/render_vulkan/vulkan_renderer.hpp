@@ -311,6 +311,9 @@ public:
     void cycle_anti_aliasing();
     [[nodiscard]] bool set_anti_aliasing(AntiAliasingMethod method) noexcept;
     [[nodiscard]] bool set_smaa_mode(SmaaMode mode) noexcept;
+    void set_vegetation_aa(bool enabled) noexcept { vegetation_aa_enabled_ = enabled; }
+    [[nodiscard]] bool vegetation_aa_enabled() const noexcept { return vegetation_aa_enabled_; }
+    [[nodiscard]] bool vegetation_aa_active() const noexcept;
     [[nodiscard]] bool set_motion_blur_settings(
         MotionBlurSettings settings) noexcept;
     [[nodiscard]] bool set_fog_settings(const FogSettings& settings) noexcept;
@@ -955,6 +958,7 @@ private:
     bool profile_hair_ = false;
     DepthPrepass depth_prepass_ = DepthPrepass::off;
     bool depth_prepass_override_ = false;
+    bool vegetation_aa_enabled_ = false;
     bool has_local_aa_draws_ = false;
     LodFadePattern lod_fade_pattern_ = LodFadePattern::off;
     float lod_fade_seconds_ = 0.25F;

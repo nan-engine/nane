@@ -286,6 +286,7 @@ public:
     std::optional<LodFadePattern> lod_fade{};
     std::optional<float> lod_error_pixels{}; // Serialized as cluster_error_pixels; applies only to CLOD.
     bool spherical_impostors = false;
+    bool vegetation_aa = false;
     std::optional<ExposureSettings> exposure{};
     std::optional<SubsurfaceMode> subsurface{};
     std::optional<FogSettings> fog{};

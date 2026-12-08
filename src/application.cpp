@@ -289,6 +289,7 @@ void Application::initialize(const CliOptions& options) {
         }
     }
     load_canonical_scene();
+    renderer_.set_vegetation_aa(scene_.vegetation_aa);
     if (!gameplay_.active()) {
         camera_ = scene_startup_camera(scene_,
             options.camera_z_explicit || options.animate_camera
@@ -1753,6 +1754,8 @@ void Application::execute_mcp_command(const McpCommand& command) {
                            {"requested_method", std::string(to_token(
                                renderer_.anti_aliasing_requested_method()))},
                            {"method", std::string(to_token(anti_aliasing.method))},
+                           {"vegetation_aa", renderer_.vegetation_aa_enabled()},
+                           {"vegetation_aa_active", renderer_.vegetation_aa_active()},
                            {"display_name", std::string(to_string(anti_aliasing))},
                            {"quality", std::string(renderer_.anti_aliasing_quality_name())},
                            {"smaa_mode", std::string(to_string(anti_aliasing.smaa_mode))},
@@ -2074,6 +2077,11 @@ void Application::execute_mcp_command(const McpCommand& command) {
         });
         return;
     }
+    case McpCommandType::render_set_vegetation_aa:
+        renderer_.set_vegetation_aa(command.enabled);
+        succeed("Vegetation AA applied", Json{{"enabled", renderer_.vegetation_aa_enabled()},
+                                               {"active", renderer_.vegetation_aa_active()}});
+        return;
     case McpCommandType::render_set_anti_aliasing: {
         const auto method = static_cast<AntiAliasingMethod>(command.value);
         if (!renderer_.set_anti_aliasing(method)) {
