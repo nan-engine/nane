@@ -86,7 +86,7 @@ vec2 oceanShadingSlope(vec2 slope, vec2 position, float footprint)
 {
     vec4 shape = frame.spectrum[0].shape;
     float size = clamp(frame.oceanParameters.w * 0.37, 0.18, 1.35);
-    float detail = shape.w * (1.0 - smoothstep(0.24, 0.75, footprint / size));
+    float detail = (0.45 + 0.55*shape.w) * (1.0 - smoothstep(0.24, 0.75, footprint / size));
     if (detail <= 0.0 || shape.x == 0.0) return slope;
     vec2 wind = frame.spectrum[0].warp.zw, side = vec2(-wind.y, wind.x);
     vec2 p = vec2(dot(position, wind), dot(position, side)) / size;
@@ -96,5 +96,5 @@ vec2 oceanShadingSlope(vec2 slope, vec2 position, float footprint)
     vec2 g = transpose(a) * oceanRippleSlope(a*p - vec2(0.79, 0.17)*clock);
     g += 0.47 * transpose(b) * oceanRippleSlope(b*p - vec2(1.23,-0.33)*clock + vec2(17.1,-8.2));
     float steepness = frame.oceanParameters.z / (18.0 * frame.oceanParameters.w);
-    return slope + (wind*g.x + side*g.y) * (detail * min(0.072, 0.51 * steepness));
+    return slope + (wind*g.x + side*g.y) * (detail * min(0.19, 1.55 * steepness));
 }

@@ -10,7 +10,13 @@ vec3 reflectedSky(vec3 direction)
     vec2 uv = vec2(atan(direction.x, -direction.z) / (2.0 * pi)
                   + 0.5 + frame.sunColorSkyYaw.w,
                   acos(clamp(direction.y, -1.0, 1.0)) / pi);
+#ifdef NANE_OCEAN_BATHYMETRY
+    // A steeper wave field reflects a wider cone of the sky panorama.
+    float mip = 2.0 + 24.0 * min(0.20, frame.oceanParameters.z / (18.0 * frame.oceanParameters.w));
+    return textureLod(skyTexture, vec2(fract(uv.x), uv.y), mip).rgb;
+#else
     return textureLod(skyTexture, vec2(fract(uv.x), uv.y), 2.0).rgb;
+#endif
 }
 
 // Intermittent, advected patches interrupt the breaking crest. At a distance
@@ -46,7 +52,17 @@ vec4 shadeWater(vec3 position, vec3 ray, float distanceToWater, vec3 normal,
     vec3 view = -ray;
     float nDotV = max(dot(normal, view), 0.001);
     float fresnel = 0.0204 + 0.9796 * pow(1.0 - nDotV, 5.0);
+#ifdef NANE_OCEAN_BATHYMETRY
+    // An unresolved rough ocean still has tilted visible facets at grazing angles.
+    float slopeSpread = min(0.32, 2.65 * frame.oceanParameters.z / (18.0 * frame.oceanParameters.w));
+    float visibleCosine = sqrt(nDotV*nDotV + slopeSpread*slopeSpread*(1.0-nDotV*nDotV));
+    fresnel = 0.0204 + 0.9796 * pow(1.0 - visibleCosine, 5.0);
+#endif
     vec3 reflection = reflect(ray, normal);
+#ifdef NANE_OCEAN_BATHYMETRY
+    // Facets that reflect below the sea horizon see other wave faces.
+    float skyVisibility = smoothstep(-0.12, 0.085, reflection.y);
+#endif
     reflection.y = max(reflection.y, 0.015);
     reflection = normalize(reflection);
 
@@ -78,8 +94,14 @@ vec4 shadeWater(vec3 position, vec3 ray, float distanceToWater, vec3 normal,
         * (ambient * 0.7 + sun * (0.12 + 0.25 * nDotL));
     float opacity = 1.0 - transmission * (1.0 - fresnel);
     // Unpremultiply for SRC_ALPHA blending: reflections remain visible on clear water.
+#ifdef NANE_OCEAN_BATHYMETRY
+    vec3 reflected = mix(deepWater, mix(reflectedSky(reflection), ambient, 0.65*slopeSpread), skyVisibility);
+    vec3 radiance = deepWater * ((1.0 - fresnel) * (1.0 - transmission))
+        + reflected * fresnel + glint;
+#else
     vec3 radiance = deepWater * ((1.0 - fresnel) * (1.0 - transmission))
         + reflectedSky(reflection) * fresnel + glint;
+#endif
     vec3 whitewater = vec3(0.80, 0.88, 0.89) * (ambient * 0.78 + sun * (0.18 + 0.52*nDotL));
     float finalAlpha = mix(opacity, 1.0, foam);
     return vec4(mix(radiance, whitewater, foam) / max(finalAlpha, 0.0001), finalAlpha);

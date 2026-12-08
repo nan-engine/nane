@@ -237,8 +237,9 @@ struct ScenePunctualLight {
     SceneNodeId id{};
 };
 
-// Non-owning view into caller-provided instance storage. Consume it before
-// mutating either the SceneDocument or the output vectors used to build it.
+struct OceanBathymetry;
+
+// Consume the borrowed instance spans before mutating the document or output vectors.
 struct SceneRenderView {
     SceneGpuInstance ground{};
     std::span<const SceneGpuInstance> cubes{};
@@ -259,6 +260,7 @@ struct SceneRenderView {
     bool vegetation_overflow = false;
     SceneNodeId ground_id{};
     std::span<const SceneNodeId> cube_ids{};
+    std::shared_ptr<const OceanBathymetry> ocean_bathymetry{};
 };
 
 struct SceneCameraPose {
@@ -295,6 +297,7 @@ public:
     std::optional<SubsurfaceMode> subsurface{};
     std::optional<FogSettings> fog{};
     WeatherSettings weather{};
+    std::shared_ptr<const OceanBathymetry> ocean_bathymetry{};
     [[nodiscard]] std::optional<SceneCameraPose> startup_camera_pose() const noexcept;
 
     [[nodiscard]] SceneNodeId visible_ocean() const noexcept { return render_ocean_id_; }

@@ -34,5 +34,10 @@ layout(set = 0, binding = NANE_WATER_FRAME_BINDING, std140) uniform FrameUniform
 #else
     // Follows the reserved 64 local bodies. Both views keep the legacy prefix.
     layout(offset = 6640) OceanSpectrum spectrum[2];
+#ifdef NANE_OCEAN_BATHYMETRY
+    vec4 bedRect; // world origin XZ and size XZ
+    vec4 bedDatum;
+    uvec4 bedSamples[512]; // eight signed centimetre elevations per std140 slot
+#endif
 #endif
 } frame;

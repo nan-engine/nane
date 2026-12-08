@@ -1,4 +1,5 @@
 #include "asset_browser.hpp"
+#include "ocean_bathymetry.hpp"
 #include "crash_log.hpp"
 #include "editor_scene_tools.hpp"
 #include "vegetation_layer.hpp"
@@ -2232,6 +2233,13 @@ int main() {
         const auto scene_ocean = source_scene.create_node(
             "Ocean", nane::SceneNodeKind::ocean, scene_root);
         source_scene.node(scene_ocean)->get().transform.translation.y = -2.0F;
+        auto bed = std::make_shared<nane::OceanBathymetry>();
+        bed->origin_xz = {-90, -60};
+        bed->size_xz = {180, 120};
+        bed->datum_y = -2.F;
+        bed->samples_cm.front() = -32768;
+        bed->samples_cm.back() = 32767;
+        source_scene.ocean_bathymetry = bed;
         const nane::OceanSettings authored_ocean{
             .color = {0.02F, 0.3F, 0.4F},
             .wave_height = 2.5F,
@@ -2388,6 +2396,20 @@ int main() {
         nlohmann::json valid_material_scene;
         { std::ifstream input(scene_file); input >> valid_material_scene; }
         const auto invalid_material_file = temporary_root / "invalid-material.scene.json";
+        expect(loaded_scene.ocean_bathymetry && loaded_scene.ocean_bathymetry->samples_cm == bed->samples_cm &&
+                   loaded_scene.ocean_bathymetry->origin_xz == bed->origin_xz &&
+                   loaded_scene.ocean_bathymetry->size_xz == bed->size_xz &&
+                   loaded_scene.ocean_bathymetry->datum_y == bed->datum_y,
+               "coastal bathymetry retains its world bounds and signed elevations");
+        auto invalid_bed = valid_material_scene;
+        for (auto value : {nlohmann::json(32768), nlohmann::json(-32769), nlohmann::json(0.5),
+                           nlohmann::json(std::numeric_limits<std::uint64_t>::max())}) {
+            invalid_bed["ocean_bathymetry"]["samples_cm"][0] = value;
+            { std::ofstream output(invalid_material_file); output << invalid_bed; }
+            expect(!nane::load_scene_file(invalid_material_file, loaded_scene, error) &&
+                       loaded_scene.ocean_bathymetry->samples_cm.front() == -32768,
+                   "invalid bed sample leaves the previous scene intact");
+        }
         for (const auto& invalid : {
                  nlohmann::json{{"wave_height", -0.1}},
                  nlohmann::json{{"wave_height", 11.0}},

@@ -58,6 +58,7 @@ struct FrameContext {
     GpuBuffer scene_instance_buffer{};
     GpuBuffer scene_upload_buffer{};
     std::uint64_t scene_revision = 0U;
+    bool ocean_bathymetry_dirty = true;
     std::uint64_t scene_source_revision = 0U;
     std::uint32_t scene_ground_count = 0U;
     std::uint32_t scene_cube_count = 0U;

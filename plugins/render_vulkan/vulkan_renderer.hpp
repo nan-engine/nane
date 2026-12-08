@@ -1485,6 +1485,7 @@ private:
     }
     bool scene_diagnostic_hud_ = true;
     bool editor_ocean_visible_ = false;
+    std::shared_ptr<const OceanBathymetry> ocean_bathymetry_{};
     float editor_ocean_height_ = 0.0F;
     OceanSettings editor_ocean_{};
     std::array<SceneWaterBody, max_inland_waters> inland_waters_{};

@@ -1,4 +1,5 @@
 #include "water_json.hpp"
+#include "ocean_bathymetry.hpp"
 #include "vfx_json.hpp"
 #include "weather_json.hpp"
 #include "project_system.hpp"
@@ -871,6 +872,14 @@ bool save_scene_file(
         return false;
     }
     if (scene.weather != WeatherSettings{}) metadata["weather"] = weather_json(scene.weather);
+    if (const auto& floor = scene.ocean_bathymetry) {
+        if (!floor->valid()) {
+            error = "Invalid ocean bathymetry bounds.";
+            return false;
+        }
+        metadata["ocean_bathymetry"] = {{"origin_xz", floor->origin_xz}, {"size_xz", floor->size_xz},
+            {"datum_y", floor->datum_y}, {"samples_cm", floor->samples_cm}};
+    }
     if (scene.baked_probe_volume) {
         const auto& v = *scene.baked_probe_volume;
         if (!v.valid()) {
@@ -1834,6 +1843,29 @@ bool load_scene_file(
                 error = "Scene startup_camera must reference a camera with a finite world pose.";
                 return false;
             }
+        }
+        if (const auto it = root.find("ocean_bathymetry"); it != root.end()) {
+            auto floor = std::make_shared<OceanBathymetry>();
+            if (!it->is_object() || !it->contains("origin_xz") || !it->contains("size_xz") ||
+                !read_float_array(it->at("origin_xz"), floor->origin_xz) ||
+                !read_float_array(it->at("size_xz"), floor->size_xz) ||
+                !it->contains("datum_y") || !it->at("datum_y").is_number() ||
+                !it->contains("samples_cm") || !it->at("samples_cm").is_array() ||
+                it->at("samples_cm").size() != floor->samples_cm.size()) {
+                error = "Ocean bathymetry requires XZ bounds, a vertical datum and 64 x 64 bed elevations.";
+                return false;
+            }
+            floor->datum_y = it->at("datum_y").get<float>();
+            if (!floor->valid()) { error = "Invalid ocean bathymetry bounds."; return false; }
+            std::size_t index = 0;
+            for (const auto& sample : it->at("samples_cm")) {
+                if (!sample.is_number_integer() || sample.get<double>() < -32768.0 || sample.get<double>() > 32767.0) {
+                    error = "Ocean bed elevations must fit signed 16-bit centimetres.";
+                    return false;
+                }
+                floor->samples_cm[index++] = sample.get<std::int16_t>();
+            }
+            loaded.ocean_bathymetry = std::move(floor);
         }
         if (root.contains("weather") && !read_weather(root["weather"], loaded.weather)) {
             error = "Invalid scene weather settings.";

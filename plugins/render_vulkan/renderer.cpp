@@ -4,6 +4,7 @@
 #include "vulkan_renderer.hpp"
 #include "gpu_grass.hpp"
 #include "ocean_shader.hpp"
+#include "ocean_bathymetry.hpp"
 #include "camera_projection.hpp"
 #include "image_barrier.hpp"
 
@@ -188,7 +189,8 @@ static_assert(sizeof(FrameUniforms) == 496);
 // Shaders which only read the legacy prefix retain their existing offsets.
 constexpr auto ocean_spectrum_offset = sizeof(FrameUniforms) + sizeof(SceneWaterBody) * max_inland_waters;
 static_assert(ocean_spectrum_offset == 6640); // explicit std140 offset in water_frame.glsl
-constexpr auto frame_uniform_bytes = ocean_spectrum_offset + 2 * sizeof(OceanSpectrum);
+constexpr auto ocean_bathymetry_offset = ocean_spectrum_offset + 2 * sizeof(OceanSpectrum);
+constexpr auto frame_uniform_bytes = ocean_bathymetry_offset + sizeof(OceanBathymetry);
 static_assert(frame_uniform_bytes <= 16384); // Vulkan minimum maxUniformBufferRange
 constexpr unsigned inland_grid_vertices = 6 * 16 * 64;
 static_assert(offsetof(FrameUniforms, surface_seconds) == 464);
@@ -1003,6 +1005,7 @@ void VulkanRenderer::shutdown() noexcept {
     particle_seeds_.clear();
     cpu_particles_.clear();
     editor_ocean_visible_ = false;
+    ocean_bathymetry_.reset();
     editor_ocean_height_ = 0.0F;
     editor_ocean_ = {};
     inland_water_count_ = 0;
@@ -3718,6 +3721,10 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     }
     scene_diagnostic_hud_ = view.diagnostic_hud;
     editor_ocean_visible_ = view.ocean_visible;
+    if (ocean_bathymetry_ != view.ocean_bathymetry) {
+        ocean_bathymetry_ = view.ocean_bathymetry;
+        for (auto& frame : frames_) frame.ocean_bathymetry_dirty = true;
+    }
     editor_ocean_height_ = view.ocean_height;
     editor_ocean_ = view.ocean;
     inland_water_count_ = static_cast<std::uint32_t>(view.inland_waters.size());
@@ -7354,6 +7361,11 @@ void VulkanRenderer::update_frame_uniform(
     if (authored_scene_enabled_ && editor_ocean_visible_ && mode_ != RunMode::instancing) {
         ocean_spectra_[1] = ocean_spectra_[0];
         ocean_spectra_[0] = make_ocean_spectrum(sea, ocean_time_seconds_, ocean_phase_seconds_);
+        ocean_spectra_[0].groups.w = ocean_bathymetry_ ? 1.F : 0.F;
+        if (frame.ocean_bathymetry_dirty && ocean_bathymetry_) {
+            frame.uniform_buffer.write(std::as_bytes(std::span{ocean_bathymetry_.get(), 1}), ocean_bathymetry_offset);
+            frame.ocean_bathymetry_dirty = false;
+        }
         if (ocean_spectra_[1].bend.w == 0 || !temporal_history_valid_) ocean_spectra_[1] = ocean_spectra_[0];
         frame.uniform_buffer.write(std::as_bytes(std::span{ocean_spectra_}), ocean_spectrum_offset);
     }

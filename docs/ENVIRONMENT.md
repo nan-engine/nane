@@ -48,6 +48,8 @@ For a half-cloudy sky, raise the initial gradient, place its center at the camer
 
 An ocean node stores its surface settings. Scene weather stores the sea state. Adjust calm and storm appearance, waves, foam and sound in the water controls. Local lakes, rivers and streams can coexist with the ocean. Set `ocean.shore_reflections` (0–1) to blend in screen-space reflections of visible shores and objects.
 
+An optional scene-level `ocean_bathymetry` object supplies a static map of the bed for one coastal area. Set `origin_xz` to the minimum world X and Z in metres, `size_xz` to the two positive map spans, and `datum_y` to the world elevation used as zero. Store 64 × 64 signed integer elevations in `samples_cm`, measured in centimetres relative to that datum. The first and last samples lie on the edges of the rectangle. X varies fastest, followed by increasing Z. Bake these samples from the beach mesh in world coordinates. The water uses the local water column for transmission and crest foam and blends into the ocean node's offshore depth across the outer cell. Moving the sea level changes the water column over the same bed.
+
 The editor and game accept partial `weather.set` updates. To bring in a storm over eight seconds, send the following arguments.
 
 ```json

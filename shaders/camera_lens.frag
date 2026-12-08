@@ -43,13 +43,15 @@ vec3 shorelineReflection(vec2 pixel, vec3 color) {
     bool nearBreaker = eyeHeight > 0.0 && eyeHeight < bound && abs(incident.y) < 0.22 &&
         bound/wavelength > 0.035 && distanceToWater <= 1.8*wavelength;
     if (depth == 0.0 || (incident.y >= 0.0 && !nearBreaker) || abs(world.y-level) > bound+0.005) return color;
-    vec3 wave = oceanSurface(world.xz, footprint, smoothstep(0.0, 0.10, -incident.y), 0);
+    float horizonFade = smoothstep(0.0, 0.10, -incident.y);
+    vec3 wave = oceanSurface(world.xz, footprint, horizonFade, 0);
     if (nearBreaker && (incident.y >= 0.0 || abs(world.y-level-wave.x) > 0.004)) {
         footprint = rayPixel * distanceToWater;
+        horizonFade = 1.0;
         wave = oceanSurface(world.xz,footprint,1.0,0);
     }
     if (abs(world.y - level - wave.x) > 0.004) return color;
-    vec2 slope = oceanShadingSlope(wave.yz, world.xz, footprint);
+    vec2 slope = oceanShadingSlope(wave.yz / max(horizonFade,0.12), world.xz, footprint);
     vec3 normal = normalize(vec3(-slope.x, 1.0, -slope.y));
     vec3 reflected = reflect(incident, normal);
     if (reflected.y <= 0.01) return color;

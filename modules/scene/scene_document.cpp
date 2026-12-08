@@ -1500,6 +1500,7 @@ SceneRenderView SceneDocument::build_render_view(
         .vegetation_overflow = vegetation_overflow,
         .ground_id = ground_id,
         .cube_ids = render_cube_ids_,
+        .ocean_bathymetry = ocean_bathymetry,
     };
 }
 
