@@ -1,3 +1,8 @@
+if(WIN32)
+    target_sources(nane_engine PRIVATE project_plugins.cpp)
+    target_link_libraries(nane_engine PRIVATE bcrypt)
+endif()
+
 target_sources(nane_engine PRIVATE
     bounds_hierarchy.cpp
     cinematic_camera.cpp

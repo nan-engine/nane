@@ -1,3 +1,9 @@
+if(WIN32)
+    target_sources(nane_engine PRIVATE project_plugin_host.cpp)
+    set_source_files_properties(project_plugin_host.cpp TARGET_DIRECTORY nane_engine PROPERTIES
+        COMPILE_DEFINITIONS "NANE_PLUGIN_ENGINE_VERSION=\"${PROJECT_VERSION}\"")
+endif()
+
 target_sources(nane_engine PRIVATE
     cutscene_sequencer.cpp
     game_module_loader.cpp

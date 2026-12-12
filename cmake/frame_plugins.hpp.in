@@ -1,5 +1,8 @@
 #pragma once
 #include "frame_plugin.hpp"
+#ifdef _WIN32
+#include "project_plugin_host.hpp"
+#endif
 @includes@
 namespace nane {
 class FramePlugins final {
@@ -8,11 +11,23 @@ public:
     FramePlugins(const FramePlugins&) = delete;
     FramePlugins& operator=(const FramePlugins&) = delete;
 
+#ifdef _WIN32
+    void load_project(const std::filesystem::path& root, bool editor) {
+        project_.load(root, services_, editor);
+    }
+#endif
+
     void before_update([[maybe_unused]] float seconds) {
-@updates@    }
+@updates@#ifdef _WIN32
+        project_.update(seconds);
+#endif
+    }
 
     void after_render([[maybe_unused]] const PluginFrame& frame) {
-@callbacks@    }
+@callbacks@#ifdef _WIN32
+        project_.render(frame);
+#endif
+    }
 
 private:
     template<class T>
@@ -25,5 +40,8 @@ private:
     }
 
     FramePluginServices services_;
-@members@};
+@members@#ifdef _WIN32
+    ProjectPluginHost project_;
+#endif
+};
 } // namespace nane

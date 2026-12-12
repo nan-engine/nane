@@ -42,6 +42,7 @@ To deliver a game, select **Ship** in nane Launcher and choose a new output dire
 | Create and publish a character | [Character Studio](https://github.com/nan-engine/nane-character) |
 | Generate vegetation, paint foliage and cook LODs | [Vegetation Studio](https://github.com/nan-engine/nane-vegetation) |
 | Export from Blender and validate content | [Content pipeline](docs/CONTENT_PIPELINE_CONTRACT.md) |
+| Manage project plugins on Windows | [Project plugins](docs/PROJECT_PLUGINS.md) · [MCP](docs/MCP.md#project-plugins) |
 | Write a game module or configure engine services | [Gameplay SDK](docs/ENGINE_GAMEPLAY_API.md) · [Modules](docs/ENGINE_MODULES.md) |
 | Author materials, emissive surfaces, streams and LOD transitions | [Materials](docs/MATERIALS.md) · [Emission](docs/MATERIAL_EMISSION.md) · [Geometry LOD](docs/GEOMETRY_LOD.md) |
 | Inspect or control an editor or game from an agent | [MCP](docs/MCP.md) · [Agent contract](AGENTS.md) |

@@ -1805,6 +1805,10 @@ void EditorUi::initialize(
             find_runtime_asset_root(explicit_project_path)) {
         project_root_ = asset_root->project_root;
         project_name_ = asset_root->project_name;
+#ifdef _WIN32
+        if (asset_root->project_owned)
+            plugin_context = {project_root_, executable_directory().value_or(std::filesystem::path{})};
+#endif
         if (asset_browser_.initialize(
                 asset_root->path, asset_error_)) {
             asset_import_enabled_ =
@@ -1859,6 +1863,9 @@ void EditorUi::load_workspace(bool restore_placement, bool automation) {
 }
 
 void EditorUi::shutdown() noexcept {
+#ifdef _WIN32
+    plugin_panel.shutdown();
+#endif
     agents_.reset();
     if (renderer_ == nullptr) {
         return;
@@ -2563,6 +2570,9 @@ void EditorUi::build_workspace(
         reset_layout_requested_ = false;
     }
     build_main_menu(scene, renderer, camera);
+#ifdef _WIN32
+    plugin_panel.draw();
+#endif
     if (workspace_.panels.participants) {
         if (ImGui::Begin("Participants", &workspace_.panels.participants)) {
             if (agents_) {
@@ -2748,6 +2758,11 @@ void EditorUi::build_main_menu(
         }
         ImGui::Separator();
         if (!project_root_.empty()) {
+#ifdef _WIN32
+            if (ImGui::MenuItem("Project plugins...", nullptr, false,
+                    !plugin_context.root.empty() && !plugin_panel.busy()))
+                plugin_panel.open(plugin_context);
+#endif
             if (ImGui::MenuItem("Build / Update Game Executable")) {
                 BundleProjectRuntimeResult bundle_res{};
                 std::string bundle_err;

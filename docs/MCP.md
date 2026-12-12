@@ -17,6 +17,29 @@ Use `--project <game-directory>` to load a game. For editing, replace the execut
 
 On Linux, use `build/linux-release/bin/nane` and `nane_editor` without the `.exe` suffix. The shared editor listens on the Unix socket `$XDG_RUNTIME_DIR/nane-editor-agents-<pid>`. Run `scripts/editor_agents_mcp.py` with the same `XDG_RUNTIME_DIR`. The `--playtest` adapter is Windows-only.
 
+## Project plugins
+
+On Windows, start `nane_launcher.exe --plugins-mcp <project-directory>` for headless management or
+`nane_editor.exe --mcp-stdio --project <project-directory>` for the current editor project.
+Call `project.plugins` with one argument object per operation. The launcher uses the active engine.
+The editor also accepts `{"action":"open"}` to display the panel.
+
+| Arguments | Effect |
+| --- | --- |
+| `{"action":"list"}` | Return the engine, registry, locked packages and active dependency order for the next start |
+| `{"action":"versions","id":"hello"}` | List stable Git tags. A custom HTTPS `url` can replace the registry ID |
+| `{"action":"add","url":"https://github.com/nan-engine/nane-plugin-hello","version":"1.1.0"}` | Resolve a disabled package and its dependencies |
+| `{"action":"update","id":"hello"}` | Select latest stable or set `version` to a specific tag or `branch:main` |
+| `{"action":"pull","id":"hello"}` | Refresh the tracked ref |
+| `{"action":"restore"}` | Fetch missing sources at locked commits |
+| `{"action":"build","id":"hello","trust":true}` | Build the dependency graph. Use `rebuild` to clean first |
+| `{"action":"enable","id":"hello","trust":true}` | Enable the verified build and its dependencies for next launch |
+| `{"action":"disable","id":"hello"}` | Disable without uninstalling |
+| `{"action":"remove","id":"hello"}` | Remove a direct package and unreferenced dependencies |
+
+Review all source URLs and commits before setting `trust`. Native plugins and CMake execute with the
+user's permissions. See [Project plugins](PROJECT_PLUGINS.md) for version and lifecycle rules.
+
 ## Runtime
 
 | Task | Tools or arguments |

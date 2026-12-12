@@ -1,4 +1,7 @@
 #include "mcp_server.hpp"
+#if defined(_WIN32) && !defined(NANE_GAME_RUNTIME_ONLY)
+#include "plugin_manager.hpp"
+#endif
 #include "material_spom_json.hpp"
 #include "model_lod_limits.hpp"
 #include "weather_json.hpp"
@@ -85,6 +88,9 @@ constexpr std::array<std::string_view, 37> runtime_tool_names{
 };
 
 constexpr auto editor_tool_names = std::to_array<std::string_view>({
+#if defined(_WIN32) && !defined(NANE_GAME_RUNTIME_ONLY)
+    "project.plugins",
+#endif
     "editor.weather.preview",
     "debug.get_metrics", "debug.reset_metrics",
     "weather.get", "weather.set", "weather.simulate",
@@ -861,6 +867,11 @@ void append_performance_tools(Json& tools) {
     tools.push_back(tool_definition("render.set_mesh_shaders", "Toggle mesh shaders",
         "Switch a provisioned vegetation/terrain mesh path on or off for this session.",
         object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
+#if defined(_WIN32) && !defined(NANE_GAME_RUNTIME_ONLY)
+    auto plugin_tool = plugins::tool_schema();
+    plugin_tool["inputSchema"]["properties"]["action"]["enum"].push_back("open");
+    tools.push_back(std::move(plugin_tool));
+#endif
     tools.push_back(tool_definition("editor.weather.preview", "Preview scene weather",
         "Toggle cloud motion, rain and storms in Edit mode. Paused clouds stay visible and resume from the same wind position.",
         object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
@@ -5099,6 +5110,18 @@ void append_performance_tools(Json& tools) {
         command.enabled = *enabled;
         return true;
     }
+#if defined(_WIN32) && !defined(NANE_GAME_RUNTIME_ONLY)
+    if (profile == McpServerProfile::editor && name == "project.plugins") {
+        const auto payload = arguments.dump();
+        if (payload.size() >= command.secondary_text.size()) {
+            error = "Plugin request exceeds 1023 bytes";
+            return false;
+        }
+        std::copy(payload.begin(), payload.end(), command.secondary_text.begin());
+        command.type = McpCommandType::project_plugins;
+        return true;
+    }
+#endif
     if (profile == McpServerProfile::editor && name == "editor.weather.preview") {
         if (arguments.size() != 1 || !arguments.contains("enabled") || !arguments["enabled"].is_boolean()) {
             error = "editor.weather.preview requires a boolean enabled"; return false;

@@ -9,6 +9,9 @@
 #include "gameplay_session.hpp"
 #include "input_actions.hpp"
 #include "performance_metrics.hpp"
+#ifdef _WIN32
+#include "plugin_panel.hpp"
+#endif
 #include "prefab_io.hpp"
 #include "scene_document.hpp"
 #include "scene_history.hpp"
@@ -110,6 +113,10 @@ struct MaterialEditorSnapshot {
 class EditorUi final {
 public:
     EditorUi();
+#ifdef _WIN32
+    plugins::Panel plugin_panel;
+    plugins::Context plugin_context;
+#endif
     ~EditorUi() noexcept;
 
     EditorUi(const EditorUi&) = delete;

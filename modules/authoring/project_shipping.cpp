@@ -1,4 +1,7 @@
 #include "project_system.hpp"
+#ifdef _WIN32
+#include "project_plugins.hpp"
+#endif
 #include "job_system.hpp"
 
 #include "asset_pak.hpp"
@@ -1161,6 +1164,9 @@ bool ship_project(
         }
         BundleProjectRuntimeResult bundled;
         if (!bundle_project_runtime(staging_path, bundled, error, runtime)) return false;
+#ifdef _WIN32
+        plugins::ship(source, staging_path, release_bin);
+#endif
         // Bundle Runtime also supports development projects. Ship drops the SDK.
         std::filesystem::remove_all(staging_path / "engine/include");
         std::filesystem::remove_all(staging_path / "engine/lib");

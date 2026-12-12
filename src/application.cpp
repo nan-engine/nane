@@ -113,6 +113,10 @@ int Application::run(const int argc, char** argv) {
     set_crash_stage("main_loop");
     {
         FramePlugins plugins({scene_, gameplay_, input_actions_, &renderer_, &audio_engine_});
+#ifdef _WIN32
+        if (const auto root = find_runtime_asset_root(options_.project_path); root && root->project_owned)
+            plugins.load_project(root->project_root, false);
+#endif
         main_loop(plugins);
     }
     set_crash_stage("shutdown");
@@ -2301,6 +2305,9 @@ void Application::execute_mcp_command(const McpCommand& command) {
         return;
     case McpCommandType::editor_set_geometry_lod:
     case McpCommandType::editor_get_state:
+#ifdef _WIN32
+    case McpCommandType::project_plugins:
+#endif
     case McpCommandType::editor_weather_preview:
     case McpCommandType::editor_set_selection:
     case McpCommandType::editor_list_nodes:

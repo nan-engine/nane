@@ -18,6 +18,9 @@ With audio output disabled, hosts can still read audio assets. To build a simula
 
 ## Rendering and extensions
 
+For Git-based project packages and per-project activation in the Windows Launcher and editor,
+see [Project plugins](PROJECT_PLUGINS.md). Existing build-time frame extensions remain available.
+
 `NANE_RENDER_PROVIDER` accepts `vulkan`, `OFF`, or the path to a provider's CMake directory. A graphical provider supplies `nane::render` and `nane_runtime_assets`. A provider with editor integration also supplies `nane::render_gui`. The runtime manifest lists files and DLLs to include when bundling or shipping a game.
 
 Pass a semicolon-separated list of directories in `NANE_FRAME_PLUGINS` to register frame extensions. The host calls `before_update(float seconds)` before simulation and `after_render(const nane::PluginFrame&)` after a render attempt. Use `submitted` and `editor_preview` to interpret the latter. A headless host has no renderer or audio output. The [weather audio plugin](../plugins/weather_audio) demonstrates the interface.

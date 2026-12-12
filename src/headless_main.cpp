@@ -43,6 +43,9 @@ int simulate(const nane::RuntimeAssetRoot& root, std::uint32_t ticks) {
     constexpr float step = 1.0F / 60.0F;
     {
         nane::FramePlugins plugins({scene, session, input});
+#ifdef _WIN32
+        if (root.project_owned) plugins.load_project(root.project_root, false);
+#endif
         while (completed < ticks) {
             input.begin_frame(step);
             plugins.before_update(step);

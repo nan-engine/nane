@@ -745,6 +745,16 @@ int EditorApplication::run(const int argc, char** argv) {
     }
     {
         FramePlugins plugins({scene_, gameplay_, input_actions_, &renderer_, &audio_engine_});
+#ifdef _WIN32
+        try {
+            plugins.load_project(ui_.plugin_context.root, true);
+        } catch (const std::exception& error) {
+            // Keep the project editable so an incompatible plugin can be disabled.
+            ui_.plugin_panel.startup_error = error.what();
+            std::cerr << "Project plugins not loaded: " << error.what() << '\n';
+            ui_.plugin_panel.open(ui_.plugin_context);
+        }
+#endif
         main_loop(plugins);
     }
     shutdown();
@@ -947,6 +957,12 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             last_input = frame_begin;
         }
         ui_.tick_agents(scene_);
+#ifdef _WIN32
+        if (auto reply = ui_.plugin_panel.poll()) {
+            complete_mcp_result(reply->token, reply->error.empty(),
+                reply->error.empty() ? "Project plugins" : reply->error, reply->data.dump());
+        }
+#endif
         if (options_.mcp_stdio) {
             process_mcp_commands();
             complete_mcp_screenshot();
@@ -4040,6 +4056,14 @@ void EditorApplication::execute_mcp_command(
         });
         return;
     }
+#ifdef _WIN32
+    case McpCommandType::project_plugins:
+        try {
+            if (ui_.plugin_context.root.empty()) return fail("Open a project first");
+            ui_.plugin_panel.submit(ui_.plugin_context, Json::parse(command.secondary_text.data()), command.token);
+        } catch (const std::exception& e) { fail(e.what()); }
+        return;
+#endif
     case McpCommandType::editor_weather_preview:
         if (ui_.play_state() != EditorPlayState::edit) {
             fail("Weather preview requires Edit mode");

@@ -12,6 +12,9 @@
 #include "png_encoder.hpp"
 #include "prefab_io.hpp"
 #include "project_system.hpp"
+#ifdef _WIN32
+#include "project_plugins.hpp"
+#endif
 #include "runtime_assets.hpp"
 #include "scene_document.hpp"
 #include "scene_io.hpp"
@@ -85,6 +88,58 @@ void require_true(
 
 #define REQUIRE(cond) require_true((cond), #cond, __LINE__)
 #define REQUIRE_MSG(cond, msg) require_true((cond), #cond, __LINE__, (msg))
+
+#ifdef _WIN32
+void test_project_plugins() {
+    using namespace nane::plugins;
+    REQUIRE(compatible("1.10.1", ">=1.9.9 <2.0.0"));
+    REQUIRE(!compatible("1.10.1", "1.10.0"));
+    REQUIRE(!compatible("2.0.0", ">=1.0.0 <2.0.0"));
+    REQUIRE(!version("1.0.0-alpha") && !version("1.0") && !version("1.2.3.4"));
+    const auto rejected = [](auto operation) {
+        try { operation(); } catch (const std::exception&) { return true; }
+        return false;
+    };
+    REQUIRE(rejected([] { compatible("1.0.0", ">="); }));
+    REQUIRE(rejected([] { check_id("../invalid"); }));
+    REQUIRE(rejected([] { check_digest("not-a-commit", 40); }));
+    ScopedTempDir temp;
+    const auto& dir = temp.path();
+    const auto package = Json{{"engine","1.2.3"},{"version","1.0.0"},{"direct",false},
+                              {"enabled",false},{"dependencies",Json::array()}};
+    const auto dep = [](const char* id) { return Json{{"id",id},{"version","1.0.0"}}; };
+    Json packages{{"a",package},{"b",package},{"c",package},{"disabled",package}};
+    packages["a"]["enabled"] = true;
+    packages["a"]["direct"] = true;
+    packages["a"]["dependencies"] = {dep("b"),dep("c")};
+    packages["b"]["dependencies"] = Json::array({dep("c")});
+    const std::vector<std::string> expected{"c","b","a"};
+    REQUIRE(active(packages) == expected);
+    packages["c"]["dependencies"].push_back(dep("a"));
+    REQUIRE(rejected([&] { active(packages); }));
+    packages["c"]["dependencies"].clear();
+    packages["c"]["engine"] = ">=2.0.0";
+    REQUIRE(rejected([&] { check_engine(packages, expected, "1.2.3"); }));
+    packages["c"]["engine"] = ">=1.2.3";
+    check_engine(packages, expected, "1.2.3");
+    for (const auto& id : expected) {
+        const auto file = dir / id;
+        std::ofstream(file) << id;
+        packages[id]["binary"] = digest(file);
+        const auto dst = binary_path(dir, packages.at(id));
+        fs::create_directories(dst.parent_path());
+        fs::copy_file(file, dst);
+    }
+    write_json(dir / lock_name, Json{{"format",1},{"packages",packages}});
+    write_json(dir / host_name, Json{{"abi",1},{"version","1.2.3"}});
+    ship(dir, dir / "out", dir);
+    const auto shipped = read_lock(dir / "out");
+    REQUIRE(shipped.size() == 3 && !shipped.contains("disabled"));
+    REQUIRE(active(shipped) == expected);
+    std::ofstream(binary_path(dir, packages.at("c"))) << "corrupt";
+    REQUIRE(rejected([&] { ship(dir, dir / "bad", dir); }));
+}
+#endif
 
 void test_slug_and_scene_path_validation() {
     REQUIRE(nane::make_project_folder_slug("My Cool Game!") == "my_cool_game");
@@ -1222,6 +1277,9 @@ void test_game_module_loader_hardening() {
 } // namespace
 
 int main() {
+#ifdef _WIN32
+    test_project_plugins();
+#endif
     test_default_project_locations();
     test_slug_and_scene_path_validation();
     test_standard_template_creation_and_assets();
