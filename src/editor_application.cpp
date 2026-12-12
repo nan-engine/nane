@@ -702,8 +702,12 @@ EditorApplication::~EditorApplication() {
 int EditorApplication::run(const int argc, char** argv) {
     std::vector<char*> arguments;
     bool share_editor = false;
+    bool explicit_size = false;
     for (int i = 0; i < argc; ++i) {
-        if (i > 0 && std::string_view(argv[i]) == "--agent-host") share_editor = true;
+        const std::string_view arg(argv[i]);
+        if (arg == "--width" || arg == "--height" || arg.starts_with("--width=") || arg.starts_with("--height="))
+            explicit_size = true;
+        if (i > 0 && arg == "--agent-host") share_editor = true;
         else arguments.push_back(argv[i]);
     }
     const auto parsed = parse_cli_options(static_cast<int>(arguments.size()), arguments.data());
@@ -734,6 +738,7 @@ int EditorApplication::run(const int argc, char** argv) {
         }
     }
     initialize(options_);
+    ui_.load_workspace(!explicit_size, options_.mcp_stdio);
     if (share_editor) ui_.start_agent_host();
     if (options_.mcp_stdio) {
         mcp_server_.start();
@@ -1516,7 +1521,7 @@ void EditorApplication::process_event(
     if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F4 &&
         event.key.windowID == main_window_id_ && (event.key.mod & SDL_KMOD_ALT) == 0 &&
         (ImGui::GetCurrentContext() == nullptr || !ImGui::GetIO().WantTextInput)) {
-        static_cast<void>(renderer_.set_wireframe(!renderer_.wireframe()));
+        ui_.toggle_wireframe(renderer_);
         return;
     }
     if (event.type == SDL_EVENT_KEY_DOWN &&

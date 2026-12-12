@@ -2,6 +2,14 @@
 
 Open a project from Nain Launcher, or run `scripts\run_editor_windows.cmd --project <game-directory>`. The editor and game load the startup scene and its assets from the same project. Save with **Ctrl+S**, open a scene with **Ctrl+O**, and undo or redo with **Ctrl+Z** and **Ctrl+Y**.
 
+## Workspace
+
+The editor saves the workspace in the project's `imgui.ini` during use and on exit. **Window** reopens a closed panel. **Window → Reset editor layout** restores the default panel set and docking layout. It keeps the Material Editor open if it has unsaved changes.
+
+The workspace includes the main window's position, size and maximized state, open tabs, expanded tool sections, viewport overlays, wireframe, gizmo and snap options, the weather preview checkbox and Sequencer display settings. Play, fullscreen Scene View, sharing and unsaved edits do not resume. Scene data still requires **Save**.
+
+Older layouts record docking without visibility. On the first launch, previously docked Weather, Participants and White Box panels reopen. Later launches respect explicit closures. Passing `--width` or `--height` overrides window placement for that session. MCP stdio sessions use `imgui.ini` in their working directory so tests can run with isolated settings.
+
 ## Measuring project startup
 
 Set `NANE_PROFILE_STARTUP=1` before launching the editor or game to print elapsed milliseconds from process entry through the first successful presentation to stderr. The renderer reports device setup, scene resources and pipeline preparation. The first draw of a newly used material or render pass can require driver compilation.

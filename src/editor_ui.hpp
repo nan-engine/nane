@@ -4,6 +4,7 @@
 #include "audio_engine.hpp"
 #include "cooked_model_asset.hpp"
 #include "editor_ui_kit.hpp"
+#include "editor_workspace.hpp"
 #include "fly_camera.hpp"
 #include "gameplay_session.hpp"
 #include "input_actions.hpp"
@@ -90,17 +91,6 @@ enum class EditorPlayState : std::uint8_t {
     paused,
 };
 
-enum class EditorGizmoOperation : std::uint8_t {
-    translate,
-    rotate,
-    scale,
-};
-
-enum class EditorGizmoSpace : std::uint8_t {
-    world,
-    local,
-};
-
 struct SavedMaterialUpdate {
     std::string relative_path{};
     PbrMaterial material{};
@@ -133,6 +123,8 @@ public:
         std::string_view explicit_project_path = {},
         GameplaySession* gameplay_session = nullptr,
         AnimatorRuntimeSystem* edit_animator_preview = nullptr);
+    void load_workspace(bool restore_placement, bool automation);
+    void toggle_wireframe(Renderer& renderer);
     void shutdown() noexcept;
     void process_event(const SDL_Event& event);
     void synchronize_renderer(Renderer& renderer);
@@ -180,13 +172,13 @@ public:
         return selected_node_;
     }
     [[nodiscard]] EditorGizmoOperation gizmo_operation() const noexcept {
-        return gizmo_operation_;
+        return workspace_.operation;
     }
     [[nodiscard]] EditorGizmoSpace gizmo_space() const noexcept {
-        return gizmo_space_;
+        return workspace_.space;
     }
     [[nodiscard]] bool gizmo_snap_enabled() const noexcept {
-        return gizmo_snap_enabled_;
+        return workspace_.snap;
     }
     [[nodiscard]] bool select_node(
         SceneDocument& scene,
@@ -477,13 +469,10 @@ private:
     InputActionSystem* input_actions_ = nullptr;
     GameplaySession* gameplay_session_ = nullptr;
     AnimatorRuntimeSystem* edit_animator_preview_ = nullptr;
-    bool show_skeleton_wireframe_ = true;
-    bool show_spline_wireframe_ = true;
-    bool show_navigation_debug_ = true;
-    bool animation_gameplay_panel_open_ = true;
-    bool ui_localization_panel_open_ = true;
-    bool weather_panel_open_ = false;
-    bool agents_panel_open_ = false;
+    EditorWorkspace workspace_{};
+    EditorWorkspace previous_workspace_{};
+    std::string workspace_filename_{};
+    bool track_window_ = false;
     std::unique_ptr<EditorAgents> agents_;
     [[nodiscard]] bool selection_reserved(const SceneDocument& scene, bool subtree = false) const;
     bool weather_preview_ = false;
@@ -491,8 +480,6 @@ private:
     WhiteBoxTool white_box_{};
 #endif
     bool weather_editing_ = false;
-    bool sequencer_panel_open_ = true;
-    bool navigation_ai_panel_open_ = true;
     std::array<char, 64U> ui_test_speaker_buf_{"Narrator"};
     std::array<char, 256U> ui_test_text_buf_{"ui.dialogue.greeting"};
     std::array<char, 64U> ui_test_dialogue_id_buf_{};
@@ -557,7 +544,6 @@ private:
     float pending_mouse_delta_y_ = 0.0F;
     bool game_mouse_capture_requested_ = false;
     bool external_game_window_open_ = false;
-    bool show_viewport_stats_ = true;
     ImVec2 main_scene_min_{}, main_scene_max_{};
     ImGuiID scene_window_ = 0;
     ImGuiID game_window_ = 0;
@@ -571,14 +557,6 @@ private:
     bool delete_popup_requested_ = false;
     bool focus_selection_requested_ = false;
     FlyCameraInput camera_input_{};
-    EditorGizmoOperation gizmo_operation_ =
-        EditorGizmoOperation::translate;
-    EditorGizmoSpace gizmo_space_ = EditorGizmoSpace::world;
-    bool gizmo_snap_enabled_ = false;
-    float gizmo_translation_snap_ = 0.5F;
-    float gizmo_rotation_snap_ = 15.0F;
-    float gizmo_scale_snap_ = 0.1F;
-
     std::vector<SceneHierarchyRow> hierarchy_rows_{};
     std::uint64_t hierarchy_revision_ = 0U;
     std::array<char, 128> hierarchy_filter_{};

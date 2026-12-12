@@ -1,3 +1,14 @@
+if(TARGET nane_editor)
+    add_executable(nane_editor_workspace_tests tests/editor_workspace_tests.cpp src/editor_workspace.cpp)
+    target_include_directories(nane_editor_workspace_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(nane_editor_workspace_tests PRIVATE nane_imgui)
+    set_target_properties(nane_editor_workspace_tests PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
+    )
+    nane_apply_cxx_warning_flags(nane_editor_workspace_tests)
+    add_test(NAME nane_editor_workspace_tests COMMAND nane_editor_workspace_tests)
+endif()
+
 if(NANE_HAS_physics)
     add_executable(nane_gameplay_tests tests/gameplay_tests.cpp)
     if(TARGET nane_jolt)

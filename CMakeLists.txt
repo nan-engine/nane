@@ -381,7 +381,7 @@ if(NANE_RENDER_PROVIDER)
         add_custom_target(Shipping DEPENDS nane)
     endif()
     if(TARGET nane::studio)
-        add_executable(nane_editor src/editor_main.cpp src/editor_application.cpp src/editor_ui.cpp
+        add_executable(nane_editor src/editor_main.cpp src/editor_application.cpp src/editor_ui.cpp src/editor_workspace.cpp
             src/world_surface.cpp src/mcp_server.cpp src/editor_agents.cpp src/editor_agent_pipe.cpp resources/nane_editor.rc)
         nane_configure_host(nane_editor)
         target_link_libraries(nane_editor PRIVATE nane::studio nane_frame_plugins nane_asset_import)

@@ -148,7 +148,6 @@ struct MaterialEditorUiState {
     bool has_displacement_texture = false;
     std::string error{};
     std::string status{};
-    bool open = false;
     bool loaded = false;
     bool dirty = false;
     bool close_confirmation_requested = false;
@@ -215,7 +214,6 @@ struct AudioInputUiState {
     GamepadState last_gamepad_for_capture{};
     std::string status{};
     std::string error{};
-    bool open = true;
 };
 
 struct SequencerEditorUiState {
@@ -252,14 +250,10 @@ struct SequencerEditorUiState {
     bool dirty = false;
     bool preview_active = false;
     bool preview_playing = false;
-    bool lock_camera = true;
-    bool show_curve_editor = false;
     bool files_scanned = false;
     bool needs_preview_eval = false;
     bool dragging_playhead = false;
-    bool show_settings = false;
     float playhead_seconds = 0.0F;
-    float timeline_zoom = 1.0F;
     float timeline_scroll_seconds = 0.0F;
     std::optional<SceneDocument> baseline_scene{};
     std::optional<FlyCamera> baseline_camera{};
@@ -1740,14 +1734,6 @@ void EditorUi::initialize(
     input_actions_ = input_actions;
     gameplay_session_ = gameplay_session;
     edit_animator_preview_ = edit_animator_preview;
-    show_skeleton_wireframe_ = true;
-    show_spline_wireframe_ = true;
-    show_navigation_debug_ = true;
-    show_viewport_stats_ = true;
-    animation_gameplay_panel_open_ = true;
-    ui_localization_panel_open_ = true;
-    sequencer_panel_open_ = true;
-    navigation_ai_panel_open_ = true;
     ui_loc_status_.clear();
     save_slot_path_buf_.fill('\0');
     constexpr std::string_view default_save_slot =
@@ -1843,6 +1829,35 @@ void EditorUi::initialize(
     }
 }
 
+void EditorUi::toggle_wireframe(Renderer& renderer) {
+    if (renderer.set_wireframe(!renderer.wireframe()))
+        workspace_.wireframe = renderer.wireframe();
+}
+
+void EditorUi::load_workspace(bool restore_placement, bool automation) {
+    // Keep automated sessions in their working directory. Interactive launches
+    // from the launcher and --project must resolve the same project layout.
+    if (!automation && !project_root_.empty()) {
+        workspace_filename_ = path_to_utf8(project_root_ / "imgui.ini");
+        ImGui::GetIO().IniFilename = workspace_filename_.c_str();
+    }
+    workspace_ = {};
+    workspace_.register_settings();
+    ImGui::LoadIniSettingsFromDisk(ImGui::GetIO().IniFilename);
+    previous_workspace_ = workspace_;
+    track_window_ = restore_placement;
+    if (track_window_) {
+        workspace_.restore_window(main_window_);
+        workspace_.remember_window(main_window_);
+    }
+#ifdef NANE_EDITOR_WHITEBOX
+    white_box_.open = workspace_.panels.white_box;
+#endif
+    if (workspace_.wireframe && !renderer_->wireframe())
+        static_cast<void>(renderer_->set_wireframe(true));
+    set_weather_preview(workspace_.weather_preview, *renderer_);
+}
+
 void EditorUi::shutdown() noexcept {
     agents_.reset();
     if (renderer_ == nullptr) {
@@ -1921,8 +1936,12 @@ void EditorUi::shutdown() noexcept {
 
 void EditorUi::process_event(const SDL_Event& event) {
     if (renderer_ != nullptr) {
+        if (track_window_ && (event.type == SDL_EVENT_WINDOW_MOVED ||
+                event.type == SDL_EVENT_WINDOW_RESIZED || event.type == SDL_EVENT_WINDOW_MAXIMIZED ||
+                event.type == SDL_EVENT_WINDOW_RESTORED) && event.window.windowID == SDL_GetWindowID(main_window_))
+            workspace_.remember_window(main_window_);
         if (audio_input_ui_ != nullptr &&
-            audio_input_ui_->open &&
+            workspace_.panels.audio_input &&
             audio_input_ui_->capturing_action.has_value() &&
             input_actions_ != nullptr) {
             const InputAction action = *audio_input_ui_->capturing_action;
@@ -2010,7 +2029,7 @@ void EditorUi::process_event(const SDL_Event& event) {
         if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
             (event.key.mod & shortcut_modifiers) == 0) {
             if (event.key.key == SDLK_F9) {
-                show_viewport_stats_ = !show_viewport_stats_;
+                workspace_.viewport_stats = !workspace_.viewport_stats;
                 return;
             }
             if (event.key.key == SDLK_F11 && ImGui::GetTopMostPopupModal() == nullptr) {
@@ -2544,8 +2563,8 @@ void EditorUi::build_workspace(
         reset_layout_requested_ = false;
     }
     build_main_menu(scene, renderer, camera);
-    if (agents_panel_open_) {
-        if (ImGui::Begin("Participants", &agents_panel_open_)) {
+    if (workspace_.panels.participants) {
+        if (ImGui::Begin("Participants", &workspace_.panels.participants)) {
             if (agents_) {
                 agents_->panel(scene);
                 if (ImGui::Button("Stop sharing")) agents_.reset();
@@ -2583,6 +2602,13 @@ void EditorUi::build_workspace(
 }
 
 ImDrawData* EditorUi::end_frame() noexcept {
+#ifdef NANE_EDITOR_WHITEBOX
+    workspace_.panels.white_box = white_box_.open;
+#endif
+    if (previous_workspace_ != workspace_) {
+        ImGui::MarkIniSettingsDirty();
+        previous_workspace_ = workspace_;
+    }
     ImGui::Render();
     auto* data = ImGui::GetDrawData();
     gui_.set_main_scene_region(*data, main_scene_min_, main_scene_max_, has_visible_scene());
@@ -3027,62 +3053,26 @@ void EditorUi::build_main_menu(
         ImGui::EndMenu();
     }
     if (ImGui::BeginMenu("Window")) {
-        ImGui::MenuItem("Participants", nullptr, &agents_panel_open_);
-        ImGui::MenuItem("Weather", nullptr, &weather_panel_open_);
-        bool material_open =
-            material_editor_ != nullptr &&
-            material_editor_->open;
-        if (ImGui::MenuItem(
-                "Material Editor",
-                nullptr,
-                material_open)) {
-            if (material_editor_ != nullptr) {
-                if (!material_open) {
-                    material_editor_->open = true;
-                } else if (material_editor_->dirty) {
-                    material_editor_->open = true;
-                    material_editor_->
-                        close_confirmation_requested = true;
-                } else {
-                    material_editor_->open = false;
-                }
-            }
+        ImGui::MenuItem("Participants", nullptr, &workspace_.panels.participants);
+        ImGui::MenuItem("Weather", nullptr, &workspace_.panels.weather);
+        if (ImGui::MenuItem("Material Editor", nullptr, &workspace_.panels.material) &&
+            !workspace_.panels.material && material_editor_ && material_editor_->dirty) {
+            workspace_.panels.material = true;
+            material_editor_->close_confirmation_requested = true;
         }
-        const bool audio_input_open =
-            audio_input_ui_ != nullptr && audio_input_ui_->open;
-        if (ImGui::MenuItem(
-                "Audio & Input",
-                nullptr,
-                audio_input_open) &&
-            audio_input_ui_ != nullptr) {
-            audio_input_ui_->open = !audio_input_open;
-        }
-        if (ImGui::MenuItem(
-                "Animation & Gameplay",
-                nullptr,
-                animation_gameplay_panel_open_)) {
-            animation_gameplay_panel_open_ = !animation_gameplay_panel_open_;
-        }
-        if (ImGui::MenuItem(
-                "UI & Localization",
-                nullptr,
-                ui_localization_panel_open_)) {
-            ui_localization_panel_open_ = !ui_localization_panel_open_;
-        }
-        if (ImGui::MenuItem(
-                "Sequencer",
-                nullptr,
-                sequencer_panel_open_)) {
-            sequencer_panel_open_ = !sequencer_panel_open_;
-        }
-        if (ImGui::MenuItem(
-                "Navigation & AI",
-                nullptr,
-                navigation_ai_panel_open_)) {
-            navigation_ai_panel_open_ = !navigation_ai_panel_open_;
-        }
+        ImGui::MenuItem("Audio & Input", nullptr, &workspace_.panels.audio_input);
+        ImGui::MenuItem("Animation & Gameplay", nullptr, &workspace_.panels.animation_gameplay);
+        ImGui::MenuItem("UI & Localization", nullptr, &workspace_.panels.ui_localization);
+        ImGui::MenuItem("Sequencer", nullptr, &workspace_.panels.sequencer);
+        ImGui::MenuItem("Navigation & AI", nullptr, &workspace_.panels.navigation_ai);
         ImGui::Separator();
         if (ImGui::MenuItem("Reset editor layout")) {
+            workspace_.panels = {};
+            workspace_.panels.material = material_editor_ && material_editor_->dirty;
+#ifdef NANE_EDITOR_WHITEBOX
+            white_box_.open = false;
+            white_box_.cancel();
+#endif
             reset_layout_requested_ = true;
         }
         ImGui::EndMenu();
@@ -3785,7 +3775,7 @@ void EditorUi::build_inspector(
     if (const auto kind = water_kind(node.kind)) {
         ui_kit_.section_header(EditorIcon::ground, to_string(node.kind).data());
         changed |= edit_water_surface(node.ocean, *kind, renderer.weather().sea_state());
-        if (*kind == WaterKind::ocean && ImGui::Button("Open Weather")) weather_panel_open_ = true;
+        if (*kind == WaterKind::ocean && ImGui::Button("Open Weather")) workspace_.panels.weather = true;
     }
     if (node.kind == SceneNodeKind::point_light ||
         node.kind == SceneNodeKind::spot_light) {
@@ -7029,7 +7019,7 @@ void EditorUi::draw_scene_image(
         ImGui::SetWindowFocus();
         viewport_focused_ = true;
     }
-    if (show_viewport_stats_ && ImGui::IsItemVisible()) {
+    if (workspace_.viewport_stats && ImGui::IsItemVisible()) {
         const auto format_ms = [](double ms, char (&label)[32]) {
             if (ms >= 0.0) std::snprintf(label, sizeof(label), "%.3f ms", ms);
             else std::snprintf(label, sizeof(label), "n/a");
@@ -7088,13 +7078,13 @@ void EditorUi::build_viewport(
     }
     if (viewport_shortcuts && !placing_piece) {
         if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_W, false)) {
-            gizmo_operation_ = EditorGizmoOperation::translate;
+            workspace_.operation = EditorGizmoOperation::translate;
         }
         if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_E, false)) {
-            gizmo_operation_ = EditorGizmoOperation::rotate;
+            workspace_.operation = EditorGizmoOperation::rotate;
         }
         if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_R, false)) {
-            gizmo_operation_ = EditorGizmoOperation::scale;
+            workspace_.operation = EditorGizmoOperation::scale;
         }
         if (!io.KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_F, false)) {
             static_cast<void>(focus_selection(scene, renderer, camera));
@@ -7116,29 +7106,29 @@ void EditorUi::build_viewport(
     ImGui::BeginDisabled(!editable);
     if (ImGui::RadioButton(
             "W  Move",
-            gizmo_operation_ == EditorGizmoOperation::translate)) {
-        gizmo_operation_ = EditorGizmoOperation::translate;
+            workspace_.operation == EditorGizmoOperation::translate)) {
+        workspace_.operation = EditorGizmoOperation::translate;
     }
     ImGui::SameLine();
     if (ImGui::RadioButton(
             "E  Rotate",
-            gizmo_operation_ == EditorGizmoOperation::rotate)) {
-        gizmo_operation_ = EditorGizmoOperation::rotate;
+            workspace_.operation == EditorGizmoOperation::rotate)) {
+        workspace_.operation = EditorGizmoOperation::rotate;
     }
     ImGui::SameLine();
     if (ImGui::RadioButton(
             "R  Scale",
-            gizmo_operation_ == EditorGizmoOperation::scale)) {
-        gizmo_operation_ = EditorGizmoOperation::scale;
+            workspace_.operation == EditorGizmoOperation::scale)) {
+        workspace_.operation = EditorGizmoOperation::scale;
     }
     ImGui::SameLine(0.0F, 18.0F);
     ImGui::SetNextItemWidth(82.0F);
     const char* const spaces[] = {"World", "Local"};
-    int space_index = gizmo_space_ == EditorGizmoSpace::world ? 0 : 1;
+    int space_index = workspace_.space == EditorGizmoSpace::world ? 0 : 1;
     if (ImGui::Combo(
             "##GizmoSpace", &space_index, spaces,
             static_cast<int>(std::size(spaces)))) {
-        gizmo_space_ = space_index == 0
+        workspace_.space = space_index == 0
             ? EditorGizmoSpace::world
             : EditorGizmoSpace::local;
     }
@@ -7146,18 +7136,18 @@ void EditorUi::build_viewport(
         ImGui::SetTooltip("Transform orientation");
     }
     ImGui::SameLine();
-    static_cast<void>(ImGui::Checkbox("Snap", &gizmo_snap_enabled_));
+    static_cast<void>(ImGui::Checkbox("Snap", &workspace_.snap));
     ImGui::SameLine();
     ImGui::SetNextItemWidth(76.0F);
-    float* snap_value = &gizmo_translation_snap_;
+    float* snap_value = &workspace_.translation_snap;
     const char* snap_format = "%.2f";
     float snap_speed = 0.05F;
-    if (gizmo_operation_ == EditorGizmoOperation::rotate) {
-        snap_value = &gizmo_rotation_snap_;
+    if (workspace_.operation == EditorGizmoOperation::rotate) {
+        snap_value = &workspace_.rotation_snap;
         snap_format = "%.0f deg";
         snap_speed = 1.0F;
-    } else if (gizmo_operation_ == EditorGizmoOperation::scale) {
-        snap_value = &gizmo_scale_snap_;
+    } else if (workspace_.operation == EditorGizmoOperation::scale) {
+        snap_value = &workspace_.scale_snap;
         snap_format = "%.2f";
         snap_speed = 0.01F;
     }
@@ -7172,14 +7162,14 @@ void EditorUi::build_viewport(
     ImGui::SameLine(0.0F, 14.0F);
     bool wireframe = renderer.wireframe();
     ImGui::BeginDisabled(!renderer.wireframe_supported());
-    if (ImGui::Checkbox("Wireframe (F4)", &wireframe)) static_cast<void>(renderer.set_wireframe(wireframe));
+    if (ImGui::Checkbox("Wireframe (F4)", &wireframe)) toggle_wireframe(renderer);
     ImGui::EndDisabled();
     ImGui::SameLine(0.0F, 10.0F);
-    static_cast<void>(ImGui::Checkbox("Skeleton", &show_skeleton_wireframe_));
+    static_cast<void>(ImGui::Checkbox("Skeleton", &workspace_.skeleton));
     ImGui::SameLine(0.0F, 10.0F);
-    static_cast<void>(ImGui::Checkbox("Splines", &show_spline_wireframe_));
+    static_cast<void>(ImGui::Checkbox("Splines", &workspace_.splines));
     ImGui::SameLine(0.0F, 10.0F);
-    static_cast<void>(ImGui::Checkbox("Nav & AI", &show_navigation_debug_));
+    static_cast<void>(ImGui::Checkbox("Nav & AI", &workspace_.navigation));
 
     draw_scene_image(scene, renderer, performance, now, false);
     const bool viewport_clicked = ImGui::IsItemClicked(ImGuiMouseButton_Left);
@@ -7279,7 +7269,7 @@ void EditorUi::build_viewport(
         image_minimum,
         image_width,
         image_height);
-    if (show_skeleton_wireframe_) {
+    if (workspace_.skeleton) {
         const AnimatorRuntimeSystem* const runtime =
             play_state_ != EditorPlayState::edit
                 ? (gameplay_session_ != nullptr
@@ -7310,7 +7300,7 @@ void EditorUi::build_viewport(
                     sequencer_ui_->sequence.letterbox_aspect);
         }
     }
-    if (show_spline_wireframe_ && sequencer_ui_ != nullptr) {
+    if (workspace_.splines && sequencer_ui_ != nullptr) {
         draw_spline_and_camera_wireframe(
             ImGui::GetWindowDrawList(),
             scene,
@@ -7322,7 +7312,7 @@ void EditorUi::build_viewport(
             *sequencer_ui_);
     }
 
-    if (show_navigation_debug_) {
+    if (workspace_.navigation) {
         const bool is_edit_nav = play_state_ == EditorPlayState::edit;
         const NavMeshData* nav_ptr = nullptr;
         const NavigationRuntime* nav_rt = nullptr;
@@ -7440,24 +7430,24 @@ void EditorUi::build_viewport(
             ImGuizmo::Enable(true);
             ImGuizmo::PushID(static_cast<int>(selected_node_.index));
             std::array<float, 3U> translation_snap{
-                gizmo_translation_snap_,
-                gizmo_translation_snap_,
-                gizmo_translation_snap_,
+                workspace_.translation_snap,
+                workspace_.translation_snap,
+                workspace_.translation_snap,
             };
-            const bool snap_active = gizmo_snap_enabled_ || io.KeyCtrl;
+            const bool snap_active = workspace_.snap || io.KeyCtrl;
             const float* snap = nullptr;
             if (snap_active) {
-                snap = gizmo_operation_ == EditorGizmoOperation::translate
+                snap = workspace_.operation == EditorGizmoOperation::translate
                     ? translation_snap.data()
-                    : gizmo_operation_ == EditorGizmoOperation::rotate
-                    ? &gizmo_rotation_snap_
-                    : &gizmo_scale_snap_;
+                    : workspace_.operation == EditorGizmoOperation::rotate
+                    ? &workspace_.rotation_snap
+                    : &workspace_.scale_snap;
             }
             const bool manipulated = ImGuizmo::Manipulate(
                 glm::value_ptr(view),
                 glm::value_ptr(projection),
-                imguizmo_operation(gizmo_operation_),
-                imguizmo_space(gizmo_space_),
+                imguizmo_operation(workspace_.operation),
+                imguizmo_space(workspace_.space),
                 glm::value_ptr(*world),
                 nullptr,
                 snap);
@@ -8189,8 +8179,14 @@ bool EditorUi::draw_vegetation_layer(SceneNode& node) {
     return apply;
 }
 
+static bool workspace_section(const char* label, bool& expanded) {
+    ImGui::SetNextItemOpen(expanded, ImGuiCond_Always);
+    expanded = ImGui::CollapsingHeader(label);
+    return expanded;
+}
+
 void EditorUi::draw_surface_tools(SceneDocument& scene, Renderer& renderer, FlyCamera& camera) {
-    if (!ImGui::CollapsingHeader("Terrain brushes and spline meshes")) return;
+    if (!workspace_section("Terrain brushes and spline meshes", workspace_.terrain_tools)) return;
     if (ImGui::Button("New terrain")) { terrain_edit_target_ = {}; terrain_canvas_ = {}; }
     ImGui::SameLine();
     if (ImGui::Button("Edit selected terrain")) {
@@ -8266,7 +8262,7 @@ void EditorUi::draw_surface_tools(SceneDocument& scene, Renderer& renderer, FlyC
 }
 
 void EditorUi::draw_open_level_tool() {
-    if (!ImGui::CollapsingHeader("Open level generator") || !import_ui_)
+    if (!workspace_section("Open level generator", workspace_.level_generator) || !import_ui_)
         return;
     auto& ui = *import_ui_;
     auto& level = ui.level;
@@ -8359,7 +8355,7 @@ void EditorUi::build_landscape(
     ImGui::BeginDisabled(!editable);
 
     draw_open_level_tool();
-    if (ImGui::CollapsingHeader("Streaming sublevels")) {
+    if (workspace_section("Streaming sublevels", workspace_.streaming)) {
         for (std::size_t i = 0; i < scene.sublevels.size(); ++i) {
             const auto& level = scene.sublevels[i];
             ImGui::PushID(static_cast<int>(i));
@@ -9334,13 +9330,13 @@ void EditorUi::open_material_editor(
     }
     if (material_editor_->loaded &&
         material_editor_->relative_path == relative_path) {
-        material_editor_->open = true;
+        workspace_.panels.material = true;
         return;
     }
     if (material_editor_->loaded &&
         material_editor_->dirty &&
         material_editor_->relative_path != relative_path) {
-        material_editor_->open = true;
+        workspace_.panels.material = true;
         material_editor_->error =
             "Save or revert the current material before opening another.";
         return;
@@ -9355,7 +9351,7 @@ void EditorUi::open_material_editor(
         material_editor_->error =
             "Unable to open material: " + error;
     }
-    material_editor_->open = true;
+    workspace_.panels.material = true;
 }
 
 bool EditorUi::inspect_material(
@@ -9428,21 +9424,19 @@ bool EditorUi::set_material_tessellation(
     saved_material_update_ = make_saved_material_update(state);
     if (material_editor_ != nullptr && material_editor_->loaded &&
         material_editor_->relative_path == state.relative_path) {
-        const bool was_open = material_editor_->open;
         *material_editor_ = std::move(state);
-        material_editor_->open = was_open;
     }
     return true;
 }
 
 void EditorUi::build_material_editor() {
     if (material_editor_ == nullptr ||
-        !material_editor_->open) {
+        !workspace_.panels.material) {
         return;
     }
     ImGui::SetNextWindowSize(
         ImVec2(430.0F, 520.0F), ImGuiCond_FirstUseEver);
-    bool keep_open = material_editor_->open;
+    bool keep_open = workspace_.panels.material;
     if (ImGui::Begin("Material Editor", &keep_open)) {
         ui_kit_.panel_header(
             EditorIcon::material,
@@ -9797,10 +9791,10 @@ void EditorUi::build_material_editor() {
 
     if (!keep_open) {
         if (material_editor_->dirty) {
-            material_editor_->open = true;
+            workspace_.panels.material = true;
             material_editor_->close_confirmation_requested = true;
         } else {
-            material_editor_->open = false;
+            workspace_.panels.material = false;
         }
     }
     if (material_editor_->close_confirmation_requested) {
@@ -9821,7 +9815,7 @@ void EditorUi::build_material_editor() {
                     error)) {
                 saved_material_update_ =
                     make_saved_material_update(*material_editor_);
-                material_editor_->open = false;
+                workspace_.panels.material = false;
                 ImGui::CloseCurrentPopup();
             } else {
                 material_editor_->error =
@@ -9838,17 +9832,17 @@ void EditorUi::build_material_editor() {
                     relative,
                     *material_editor_,
                     error)) {
-                material_editor_->open = false;
+                workspace_.panels.material = false;
                 ImGui::CloseCurrentPopup();
             } else {
                 material_editor_->error =
                     "Discard failed: " + error;
-                material_editor_->open = true;
+                workspace_.panels.material = true;
             }
         }
         ImGui::SameLine();
         if (ImGui::Button("Cancel")) {
-            material_editor_->open = true;
+            workspace_.panels.material = true;
             ImGui::CloseCurrentPopup();
         }
         ImGui::EndPopup();
@@ -9856,12 +9850,12 @@ void EditorUi::build_material_editor() {
 }
 
 void EditorUi::build_audio_input_panel() {
-    if (audio_input_ui_ == nullptr || !audio_input_ui_->open) {
+    if (audio_input_ui_ == nullptr || !workspace_.panels.audio_input) {
         return;
     }
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 560.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Audio & Input", &audio_input_ui_->open)) {
+    if (!ImGui::Begin("Audio & Input", &workspace_.panels.audio_input)) {
         ImGui::End();
         return;
     }
@@ -10234,13 +10228,13 @@ void EditorUi::build_audio_input_panel() {
 void EditorUi::build_animation_gameplay_panel(
     SceneDocument& scene,
     Renderer& renderer) {
-    if (!animation_gameplay_panel_open_) {
+    if (!workspace_.panels.animation_gameplay) {
         return;
     }
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 560.0F), ImGuiCond_FirstUseEver);
     if (!ImGui::Begin(
-            "Animation & Gameplay", &animation_gameplay_panel_open_)) {
+            "Animation & Gameplay", &workspace_.panels.animation_gameplay)) {
         ImGui::End();
         return;
     }
@@ -10410,12 +10404,12 @@ void EditorUi::build_animation_gameplay_panel(
 void EditorUi::build_ui_localization_panel(
     SceneDocument& /*scene*/,
     Renderer& /*renderer*/) {
-    if (!ui_localization_panel_open_) {
+    if (!workspace_.panels.ui_localization) {
         return;
     }
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 520.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("UI & Localization", &ui_localization_panel_open_)) {
+    if (!ImGui::Begin("UI & Localization", &workspace_.panels.ui_localization)) {
         ImGui::End();
         return;
     }
@@ -10725,7 +10719,7 @@ bool EditorUi::sequencer_preview_active() const noexcept {
 bool EditorUi::sequencer_locks_edit_camera() const noexcept {
     return sequencer_ui_ != nullptr &&
         sequencer_ui_->preview_active &&
-        sequencer_ui_->lock_camera;
+        workspace_.lock_camera;
 }
 
 SequencerStatusSnapshot EditorUi::sequencer_status() const {
@@ -10740,7 +10734,7 @@ SequencerStatusSnapshot EditorUi::sequencer_status() const {
     snap.dirty = sequencer_ui_->dirty;
     snap.preview_active = sequencer_ui_->preview_active;
     snap.preview_playing = sequencer_ui_->preview_playing;
-    snap.lock_camera = sequencer_ui_->lock_camera;
+    snap.lock_camera = workspace_.lock_camera;
     snap.looping = sequencer_ui_->sequence.looping;
     snap.playhead_seconds = sequencer_ui_->playhead_seconds;
     snap.duration_seconds = sequencer_ui_->sequence.duration_seconds;
@@ -10901,7 +10895,7 @@ void EditorUi::update_sequencer_edit_preview(
     }
 
     if (sequencer_ui_->last_eval_frame.has_camera &&
-        sequencer_ui_->lock_camera) {
+        workspace_.lock_camera) {
         pose_to_fly_camera(sequencer_ui_->last_eval_frame.camera_pose, camera);
         renderer.set_vertical_fov_degrees(
             sequencer_ui_->last_eval_frame.camera_pose.vertical_fov_degrees);
@@ -10912,7 +10906,7 @@ void EditorUi::update_sequencer_edit_preview(
         if (sequencer_ui_->last_eval_frame.camera_cut_discontinuity) {
             renderer.notify_camera_cut();
         }
-    } else if (!sequencer_ui_->lock_camera) {
+    } else if (!workspace_.lock_camera) {
         renderer.set_vertical_fov_degrees(camera_vertical_fov);
         renderer.set_camera_exposure_offset_ev(0.0F);
         renderer.set_camera_focus_state(CameraFocusState{});
@@ -10926,7 +10920,7 @@ void EditorUi::open_cutscene_in_sequencer(
     if (sequencer_ui_ == nullptr) {
         return;
     }
-    sequencer_panel_open_ = true;
+    workspace_.panels.sequencer = true;
     std::string err;
     if (!mcp_sequencer_open(scene, relative_path, err)) {
         sequencer_ui_->error = std::move(err);
@@ -10956,7 +10950,7 @@ bool EditorUi::mcp_sequencer_new(
         return false;
     }
     stop_sequencer_preview(scene);
-    sequencer_panel_open_ = true;
+    workspace_.panels.sequencer = true;
     sequencer_ui_->reset_to_default(
         id, title, duration_seconds, frame_rate, looping);
     sequencer_ui_->dirty = true;
@@ -10981,7 +10975,7 @@ bool EditorUi::mcp_sequencer_open(
         return false;
     }
     stop_sequencer_preview(scene);
-    sequencer_panel_open_ = true;
+    workspace_.panels.sequencer = true;
     sequencer_ui_->sequence = std::move(loaded);
     sequencer_ui_->relative_path = std::string(relative_path);
     sequencer_ui_->has_sequence = true;
@@ -11080,8 +11074,8 @@ bool EditorUi::mcp_sequencer_set_playback(
     }
     sequencer_ui_->preview_playing = playing;
     if (lock_camera) {
-        const bool was_locked = sequencer_ui_->lock_camera;
-        sequencer_ui_->lock_camera = *lock_camera;
+        const bool was_locked = workspace_.lock_camera;
+        workspace_.lock_camera = *lock_camera;
         if (was_locked && !*lock_camera) {
             if (sequencer_ui_->baseline_camera) {
                 camera = *sequencer_ui_->baseline_camera;
@@ -11114,9 +11108,9 @@ void EditorUi::set_weather_preview(bool enabled, Renderer& renderer) {
 }
 
 void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, FlyCamera& camera) {
-    if (!weather_panel_open_) return;
+    if (!workspace_.panels.weather) return;
     ImGui::SetNextWindowSize(ImVec2(410, 720), ImGuiCond_FirstUseEver);
-    if (ImGui::Begin("Weather", &weather_panel_open_)) {
+    if (ImGui::Begin("Weather", &workspace_.panels.weather)) {
         auto lighting = renderer.lighting_settings();
         auto field = scene.snow_surface;
         bool field_changed = false;
@@ -11125,7 +11119,10 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
         bool clock_changed = false;
         bool preview = weather_preview_;
         ImGui::BeginDisabled(play_state_ != EditorPlayState::edit);
-        if (ImGui::Checkbox("Preview weather in Edit", &preview)) set_weather_preview(preview, renderer);
+        if (ImGui::Checkbox("Preview weather in Edit", &preview)) {
+            workspace_.weather_preview = preview;
+            set_weather_preview(preview, renderer);
+        }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Animate water and weather and audition their sounds.");
         ImGui::EndDisabled();
         bool changed = false;
@@ -11134,7 +11131,7 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
         bool ocean_changed = false;
         bool ocean_enabled = ocean_node && ocean_node->get().visible;
         float ocean_level = ocean_node ? ocean_node->get().transform.translation.y : -2.0F;
-        if (ImGui::CollapsingHeader("Ocean", ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (workspace_section("Ocean", workspace_.ocean)) {
             if (ocean_node) {
                 ImGui::TextUnformatted(ocean_node->get().name.c_str());
                 ocean_changed |= ImGui::Checkbox("Ocean visible", &ocean_enabled);
@@ -11278,7 +11275,7 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
         changed |= ImGui::SliderFloat("Blowing snow", &snow.blizzard, 0, 1, "%.2f", clamp);
         ImGui::EndDisabled();
         ImGui::Separator();
-        if (ImGui::CollapsingHeader("Deformable snow surface")) {
+        if (workspace_section("Deformable snow surface", workspace_.snow)) {
             field_changed |= ImGui::Checkbox("Snow on ground", &field.enabled);
             field_changed |= ImGui::DragFloat3("Bed center", field.center.data(), 0.05F, -100000, 100000, "%.2f m", clamp);
             field_changed |= ImGui::DragFloat2("Field size (XZ)", field.size.data(), 0.1F, 2, 32, "%.2f m", clamp);
@@ -11322,7 +11319,7 @@ void EditorUi::build_sequencer_panel(
             sequencer_ui_->pending_runtime_cutscene);
         sequencer_ui_->pending_runtime_cutscene.clear();
     }
-    if (!sequencer_panel_open_ || sequencer_ui_ == nullptr) {
+    if (!workspace_.panels.sequencer || sequencer_ui_ == nullptr) {
         return;
     }
     SequencerEditorUiState& st = *sequencer_ui_;
@@ -11333,7 +11330,7 @@ void EditorUi::build_sequencer_panel(
 
     ImGui::SetNextWindowSize(
         ImVec2(840.0F, 300.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Sequencer", &sequencer_panel_open_)) {
+    if (!ImGui::Begin("Sequencer", &workspace_.panels.sequencer)) {
         ImGui::End();
         return;
     }
@@ -11492,9 +11489,9 @@ void EditorUi::build_sequencer_panel(
         seq_edited = true;
     }
     ImGui::SameLine();
-    if (ImGui::Checkbox("Lock Cam##SeqLockCam", &st.lock_camera) &&
+    if (ImGui::Checkbox("Lock Cam##SeqLockCam", &workspace_.lock_camera) &&
         st.preview_active) {
-        if (!st.lock_camera) {
+        if (!workspace_.lock_camera) {
             if (st.baseline_camera) {
                 camera = *st.baseline_camera;
             }
@@ -11506,15 +11503,15 @@ void EditorUi::build_sequencer_panel(
         }
     }
     ImGui::SameLine();
-    static_cast<void>(ImGui::Checkbox("Curves##SeqCurves", &st.show_curve_editor));
+    static_cast<void>(ImGui::Checkbox("Curves##SeqCurves", &workspace_.curves));
     ImGui::SameLine();
-    static_cast<void>(ImGui::Checkbox("Settings##SeqSettings", &st.show_settings));
+    static_cast<void>(ImGui::Checkbox("Settings##SeqSettings", &workspace_.sequencer_settings));
     if (st.dirty) {
         ImGui::SameLine();
         ui_kit_.badge("UNSAVED", EditorTone::warning);
     }
 
-    if (st.show_settings) {
+    if (workspace_.sequencer_settings) {
         ImGui::Separator();
         ImGui::SetNextItemWidth(160.0F);
         if (ImGui::InputText("ID##SeqId", st.id_buffer.data(), st.id_buffer.size())) {
@@ -11655,7 +11652,7 @@ void EditorUi::build_sequencer_panel(
     ImGui::SetNextItemWidth(90.0F);
     static_cast<void>(ImGui::SliderFloat(
         "Zoom##SeqZoom",
-        &st.timeline_zoom,
+        &workspace_.timeline_zoom,
         0.25F,
         8.0F,
         "%.2fx",
@@ -11678,7 +11675,7 @@ void EditorUi::build_sequencer_panel(
             "##SeqTimelineArea", ImVec2(canvas_width, body_height), true)) {
         const float px_per_sec =
             std::max((canvas_width - 140.0F) / std::max(duration, 0.25F), 16.0F) *
-            st.timeline_zoom;
+            workspace_.timeline_zoom;
         const float label_col_w = 130.0F;
         const float ruler_h = 22.0F;
         const float row_h = 22.0F;
@@ -11728,9 +11725,9 @@ void EditorUi::build_sequencer_panel(
             ImVec2(timeline_x0, canvas_pos.y),
             ImVec2(timeline_x0 + timeline_w, canvas_pos.y + body_height),
             true);
-        const float step_sec = st.timeline_zoom >= 3.0F
+        const float step_sec = workspace_.timeline_zoom >= 3.0F
             ? 0.25F
-            : (st.timeline_zoom >= 1.5F ? 0.5F : 1.0F);
+            : (workspace_.timeline_zoom >= 1.5F ? 0.5F : 1.0F);
         for (float t = 0.0F; t <= duration + 1.0e-4F; t += step_sec) {
             const float tx = time_to_x(t);
             if (tx < timeline_x0 - 2.0F || tx > timeline_x0 + timeline_w + 2.0F) {
@@ -11749,7 +11746,7 @@ void EditorUi::build_sequencer_panel(
         }
         dl->PopClipRect();
 
-        if (!st.show_curve_editor) {
+        if (!workspace_.curves) {
             // Track rows
             std::size_t row_idx = 0U;
             const auto draw_bar_row = [&](const char* const row_label,
@@ -12329,7 +12326,7 @@ NavigationStatusSnapshot EditorUi::navigation_status(
 }
 
 void EditorUi::open_navmesh_in_panel(const std::string_view relative_path) {
-    navigation_ai_panel_open_ = true;
+    workspace_.panels.navigation_ai = true;
     std::string err;
     if (!mcp_navigation_load(relative_path, err) && navigation_ui_ != nullptr) {
         navigation_ui_->error = std::move(err);
@@ -12339,7 +12336,7 @@ void EditorUi::open_navmesh_in_panel(const std::string_view relative_path) {
 void EditorUi::open_behavior_tree_in_panel(
     SceneDocument& scene,
     const std::string_view relative_path) {
-    navigation_ai_panel_open_ = true;
+    workspace_.panels.navigation_ai = true;
     if (navigation_ui_ == nullptr) {
         return;
     }
@@ -12612,7 +12609,7 @@ void EditorUi::build_navigation_ai_panel(
     SceneDocument& scene,
     Renderer& renderer,
     FlyCamera& camera) {
-    if (!navigation_ai_panel_open_ || navigation_ui_ == nullptr) {
+    if (!workspace_.panels.navigation_ai || navigation_ui_ == nullptr) {
         return;
     }
     NavigationEditorUiState& st = *navigation_ui_;
@@ -12630,7 +12627,7 @@ void EditorUi::build_navigation_ai_panel(
 
     ImGui::SetNextWindowSize(
         ImVec2(420.0F, 520.0F), ImGuiCond_FirstUseEver);
-    if (!ImGui::Begin("Navigation & AI", &navigation_ai_panel_open_)) {
+    if (!ImGui::Begin("Navigation & AI", &workspace_.panels.navigation_ai)) {
         ImGui::End();
         return;
     }
@@ -12659,7 +12656,7 @@ void EditorUi::build_navigation_ai_panel(
         ImGui::PopStyleColor();
     }
 
-    if (ImGui::CollapsingHeader("NavMesh Bake & Persistence", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (workspace_section("NavMesh Bake & Persistence", workspace_.navmesh)) {
         ImGui::BeginDisabled(!editable);
         ImGui::DragFloat("Cell Size", &st.bake_settings.cell_size, 0.02F, 0.1F, 4.0F, "%.2f m");
         ImGui::DragFloat("Agent Radius", &st.bake_settings.agent_radius, 0.02F, 0.05F, 5.0F, "%.2f m");
@@ -12688,7 +12685,7 @@ void EditorUi::build_navigation_ai_panel(
             mcp_navigation_clear();
         }
         ImGui::SameLine();
-        static_cast<void>(ImGui::Checkbox("Viewport Overlay##NavPanelOverlay", &show_navigation_debug_));
+        static_cast<void>(ImGui::Checkbox("Viewport Overlay##NavPanelOverlay", &workspace_.navigation));
 
         ImGui::InputTextWithHint(
             "NavMesh Path",
@@ -12710,7 +12707,7 @@ void EditorUi::build_navigation_ai_panel(
         ImGui::EndDisabled();
     }
 
-    if (ImGui::CollapsingHeader("Pathfinder Test", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (workspace_section("Pathfinder Test", workspace_.pathfinder)) {
         ImGui::DragFloat3("Start", &st.test_start.x, 0.1F, -5000.0F, 5000.0F, "%.2f");
         if (ImGui::SmallButton("Cam -> Start")) {
             st.test_start = camera.position();
@@ -12738,7 +12735,7 @@ void EditorUi::build_navigation_ai_panel(
         }
     }
 
-    if (ImGui::CollapsingHeader("Behavior Tree & Perception")) {
+    if (workspace_section("Behavior Tree & Perception", workspace_.behavior)) {
         ImGui::InputTextWithHint(
             "BT Asset Path",
             "ai/default_tactical.nanebt.json",
@@ -13260,7 +13257,7 @@ void EditorUi::build_performance(
     if (lighting.dynamic)
         ImGui::TextDisabled("4 cascades, %u x %u each", lighting.shadow_resolution / 2,
                             lighting.shadow_resolution / 2);
-    if (ImGui::Button("Weather and time of day")) weather_panel_open_ = true;
+    if (ImGui::Button("Weather and time of day")) workspace_.panels.weather = true;
     lighting_changed |=
         ImGui::SliderFloat("Sky light intensity", &lighting.sky_intensity, 0, 8, "%.2f");
     if (lighting.dynamic) {
@@ -13500,7 +13497,7 @@ void EditorUi::process_file_commands(
                 if (!material_saved) {
                     material_editor_->error =
                         "Save failed: " + error;
-                    material_editor_->open = true;
+                    workspace_.panels.material = true;
                 } else {
                     saved_material_update_ =
                         make_saved_material_update(*material_editor_);
