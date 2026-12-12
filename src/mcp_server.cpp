@@ -407,7 +407,7 @@ private:
 
 void append_weather_tools(Json& tools) {
     tools.push_back(tool_definition("weather.get", "Read weather",
-        "Read target and current clouds, daylight clock and rendering state.", object_schema(), true, false, true));
+        "Read target and current weather including the moon, daylight clock and rendering state.", object_schema(), true, false, true));
     tools.push_back(tool_definition("weather.simulate", "Start or stop thunderstorm",
         "Override storm playback for this session without editing the scene.",
         object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
@@ -423,19 +423,25 @@ void append_weather_tools(Json& tools) {
         rain[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
     for (const auto& f : cloud_fields)
         fields[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
-    Json ocean{{"color", {{"type","array"},{"minItems",3},{"maxItems",3},
-        {"items",{{"type","number"},{"minimum",0},{"maximum",1}}}}}};
+    const Json color{{"type","array"},{"minItems",3},{"maxItems",3},
+        {"items",{{"type","number"},{"minimum",0},{"maximum",1}}}};
+    Json ocean{{"color", color}};
+    Json moon{{"enabled", {{"type","boolean"}}}, {"color", color}};
+    for (const auto& f : moon_fields)
+        moon[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
+    moon["phase"]["description"] = "Fixed lunar phase relative to the moving Sun. 0 or 1 new, 0.25 first quarter, 0.5 full, 0.75 last quarter. Position follows the daylight clock.";
     for (const auto& f : water_fields)
         ocean[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
     ocean["auto_wave_variation"] = {{"type","boolean"}};
     for (const auto& f : ocean_fields)
         ocean[f.key] = {{"type","number"}, {"minimum",f.minimum}, {"maximum",f.maximum}};
     tools.push_back(tool_definition("weather.set", "Change weather",
-        "Change clouds, rain, snowfall, blizzard strength, ocean, sea state (0 calm, 1 storm) or the daylight clock. Transition duration is in seconds, altitude in metres, "
+        "Change moon, clouds, rain, snowfall, blizzard strength, ocean, sea state (0 calm, 1 storm) or the daylight clock. Transition duration is in seconds, altitude in metres, "
         "wind speed in m/s and heading in degrees from +X toward +Z. Omitted fields keep their values.",
         object_schema(Json{{"clouds", object_schema(std::move(fields))}, {"storm", object_schema(std::move(storm))},
             {"rain", object_schema(std::move(rain))}, {"snow", object_schema(std::move(snow))},
-            {"ocean", object_schema(std::move(ocean))},
+            {"ocean", object_schema(std::move(ocean))}, {"moon", object_schema(std::move(moon))},
+            {"starlight", {{"type","boolean"},{"description","Light surfaces and fog with stars while keeping the star field visible."}}},
             {"sea_state", {{"type","number"},{"minimum",0},{"maximum",1}}},
             {"transition_seconds", {{"type","number"},{"minimum",0},{"maximum",86400}}},
             {"hour", {{"type","number"},{"minimum",0},{"exclusiveMaximum",24}}},

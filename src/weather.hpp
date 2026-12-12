@@ -55,6 +55,15 @@ struct SnowSettings {
     friend bool operator==(const SnowSettings&, const SnowSettings&) = default;
 };
 
+struct MoonSettings {
+    bool enabled = false;
+    float phase = 0.5F; // One turn from new through waxing, full and waning to new.
+    float diameter_degrees = 3.5F;
+    float intensity = 1.0F;
+    std::array<float, 3> color{0.82F, 0.90F, 1.0F};
+    friend bool operator==(const MoonSettings&, const MoonSettings&) = default;
+};
+
 struct WeatherSettings {
     CloudSettings clouds{};
     float transition_seconds = 0.0F;
@@ -62,6 +71,8 @@ struct WeatherSettings {
     RainSettings rain{};
     float sea_state = default_sea_state;
     SnowSettings snow{};
+    MoonSettings moon{};
+    bool starlight = true;
     friend bool operator==(const WeatherSettings&, const WeatherSettings&) = default;
 };
 
@@ -70,7 +81,11 @@ inline bool valid_weather(const WeatherSettings& weather) noexcept {
     const auto within = [](float x, float lo, float hi) { return x >= lo && x <= hi; };
     const auto& s = weather.storm;
     const auto& r = weather.rain;
-    return within(weather.snow.intensity, 0, 1) && within(weather.snow.blizzard, 0, 1) &&
+    const auto& m = weather.moon;
+    return within(m.phase, 0, 1) && within(m.diameter_degrees, 0.1F, 45) &&
+        within(m.intensity, 0, 16) &&
+        std::ranges::all_of(m.color, [&](float v) { return within(v, 0, 1); }) &&
+        within(weather.snow.intensity, 0, 1) && within(weather.snow.blizzard, 0, 1) &&
         within(weather.sea_state, 0, 1) && within(r.intensity, 0, 1) && within(r.fall_speed, 1, 20) &&
         within(r.splashes, 0, 1) && within(r.volume, 0, 1) &&
         within(s.rain_buildup, 0, 1) && within(s.interval_seconds, 2, 120) &&
@@ -91,6 +106,8 @@ public:
     [[nodiscard]] const StormSettings& storm() const noexcept { return storm_; }
     [[nodiscard]] const RainSettings& rain() const noexcept { return rain_; }
     [[nodiscard]] const SnowSettings& snow() const noexcept { return snow_; }
+    [[nodiscard]] const MoonSettings& moon() const noexcept { return moon_; }
+    [[nodiscard]] bool starlight() const noexcept { return target_.starlight; }
     [[nodiscard]] float snowfall() const noexcept { return snow_.enabled ? snow_.intensity : 0.0F; }
     [[nodiscard]] const std::array<double, 3>& snow_offset() const noexcept { return snow_offset_; }
     [[nodiscard]] double snow_phase() const noexcept { return snow_phase_; }
@@ -119,6 +136,7 @@ public:
         storm_ = start_storm_ = settings.storm;
         rain_ = start_rain_ = settings.rain;
         snow_ = start_snow_ = settings.snow;
+        moon_ = start_moon_ = settings.moon;
         snow_offset_ = {};
         snow_phase_ = 0;
         wetness_ = rain_.enabled ? rain_.intensity : 0.0F;
@@ -128,16 +146,29 @@ public:
 
     void set(const WeatherSettings& settings) noexcept {
         if (settings == target_ || !valid_weather(settings)) return;
+        // This switch applies immediately without restarting an unrelated transition.
+        if (settings.starlight != target_.starlight) {
+            target_.starlight = settings.starlight;
+            if (settings == target_) return;
+        }
         start_ = current_;
         start_sea_state_ = sea_state_;
         start_storm_ = storm_;
         start_rain_ = rain_;
         start_snow_ = snow_;
+        start_moon_ = moon_;
         storm_.enabled = settings.storm.enabled;
         target_ = settings;
         // An edit to a paused preview is visible immediately at the frozen wind offset.
         remaining_ = paused_ ? 0.0 : settings.transition_seconds;
-        if (remaining_ == 0) { sea_state_ = settings.sea_state; current_ = settings.clouds; storm_ = settings.storm; rain_ = settings.rain; snow_ = settings.snow; }
+        if (remaining_ == 0) {
+            sea_state_ = settings.sea_state;
+            current_ = settings.clouds;
+            storm_ = settings.storm;
+            rain_ = settings.rain;
+            snow_ = settings.snow;
+            moon_ = settings.moon;
+        }
     }
 
     void advance(double dt) noexcept {
@@ -154,7 +185,21 @@ public:
             storm_ = s;
             rain_ = target_.rain;
             snow_ = target_.snow;
+            moon_ = target_.moon;
             if (remaining_ > 0) {
+                const auto& m = target_.moon;
+                // Fade the disc without sweeping through hidden phase edits.
+                if (start_moon_.enabled != m.enabled) {
+                    if (!m.enabled) moon_ = start_moon_;
+                    moon_.intensity *= m.enabled ? u : 1.0F-u;
+                } else if (m.enabled && m != start_moon_) {
+                    moon_.intensity = std::lerp(start_moon_.intensity, m.intensity, u);
+                    moon_.phase = std::fmod(start_moon_.phase + 1.0F +
+                        std::remainder(m.phase - start_moon_.phase, 1.0F) * u, 1.0F);
+                    moon_.diameter_degrees = std::lerp(start_moon_.diameter_degrees, m.diameter_degrees, u);
+                    for (std::size_t i = 0; i < m.color.size(); ++i)
+                        moon_.color[i] = std::lerp(start_moon_.color[i], m.color[i], u);
+                }
                 snow_.enabled = start_snow_.enabled || target_.snow.enabled;
                 snow_.intensity = std::lerp(start_snow_.enabled ? start_snow_.intensity : 0.0F,
                     target_.snow.enabled ? target_.snow.intensity : 0.0F, u);
@@ -229,6 +274,7 @@ private:
     StormSettings storm_{}, start_storm_{};
     RainSettings rain_{}, start_rain_{};
     SnowSettings snow_{}, start_snow_{};
+    MoonSettings moon_{}, start_moon_{};
     std::array<double, 3> snow_offset_{};
     double snow_phase_ = 0;
     float sea_state_ = default_sea_state, start_sea_state_ = default_sea_state;

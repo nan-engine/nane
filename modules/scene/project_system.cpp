@@ -689,6 +689,7 @@ void build_flat_plane_geometry(
     lighting.cycle = false;
     lighting.hour = 10.5;
     scene.lighting = lighting;
+    scene.weather.moon.enabled = true;
     scene.tone_mapper = ToneMapper::gt7;
     scene.mark_content_changed();
 
@@ -734,6 +735,7 @@ void build_flat_plane_geometry(
     lighting.cycle = false;
     lighting.hour = 10.5;
     scene.lighting = lighting;
+    scene.weather.moon.enabled = true;
     scene.tone_mapper = ToneMapper::gt7;
     scene.mark_content_changed();
 

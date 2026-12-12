@@ -42,6 +42,15 @@ layout(set=LIGHTING_SET,binding=LIGHTING_BINDING,std140) uniform Lighting {
     layout(offset=1872) vec4 snowMotion;
     vec4 snowfall;
 #endif
+#ifdef NANE_SKY
+    layout(offset=1904) vec4 moonDirectionRadius;
+    vec4 moonRadianceSunHeight;
+    vec4 moonDiscRight;
+    vec4 moonDiscUp;
+    vec4 galacticCenterStars;
+    vec4 galacticLongitude90Band;
+    vec4 galacticPoleMoonlight;
+#endif
 } lighting;
 vec3 dynamicSkyBackground(vec3 direction) {
     float elevation=sqrt(clamp(direction.y,0.0,1.0));

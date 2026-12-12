@@ -1,10 +1,12 @@
 #include "lighting.hpp"
+#include "weather.hpp"
 #include <algorithm>
 #include <bit>
 #include <cassert>
 #include <cmath>
 #include <glm/gtc/matrix_transform.hpp>
 #include <limits>
+#include <numbers>
 #include <tuple>
 
 namespace nane {
@@ -54,9 +56,16 @@ void advance_lighting_clock(LightingSettings &settings, double seconds, bool pau
     if (!paused && settings.dynamic && settings.cycle && std::isfinite(seconds) && seconds > 0)
         settings.hour = wrap_day_hour(settings.hour + seconds * 24.0 / settings.day_seconds);
 }
+// Equator at 0 degrees longitude, local solar time. +X is east, +Y up, -Z north.
+// The original daylight track fixes tan(solar declination) for this model day.
+namespace {
+constexpr float solar_declination_tangent = 0.35F;
+constexpr float obliquity = glm::radians(23.44F);
+constexpr glm::vec3 celestial_pole{0, 0, -1};
+}
 SunState evaluate_sun(double hour) noexcept {
     const float angle = static_cast<float>((wrap_day_hour(hour) - 6.0) * 3.141592653589793 / 12.0);
-    const glm::vec3 d = glm::normalize(glm::vec3(std::cos(angle), std::sin(angle), -0.35F));
+    const glm::vec3 d = glm::normalize(glm::vec3(std::cos(angle), std::sin(angle), -solar_declination_tangent));
     const float day = glm::smoothstep(-0.08F, 0.18F, d.y);
     const float high = glm::smoothstep(0.0F, 0.5F, d.y);
     SunState result;
@@ -72,6 +81,109 @@ SunState evaluate_sun(double hour) noexcept {
         1);
     return result;
 }
+MoonUniforms evaluate_moon(const MoonSettings& moon, glm::vec3 sun_direction) noexcept {
+    MoonUniforms result;
+    result.radiance_sun_height.w = sun_direction.y;
+    if (!moon.enabled) return result;
+
+    // Approximate the lunar orbit by the ecliptic. The tangent points east
+    // along it, so the waxing moon follows the sun across the local sky.
+    // cos(inclination at the sun) = cos(obliquity) / cos(declination).
+    const float cos_tilt = std::cos(obliquity) *
+        std::sqrt(1.0F + solar_declination_tangent * solar_declination_tangent);
+    const float sin_tilt = std::sqrt(1.0F - cos_tilt * cos_tilt);
+    const glm::vec3 east = glm::normalize(glm::cross(celestial_pole, sun_direction));
+    const glm::vec3 tangent = east * cos_tilt + glm::cross(sun_direction, east) * sin_tilt;
+    const double angle = moon.phase * (2.0 * std::numbers::pi);
+    const glm::vec3 axis = glm::normalize(sun_direction * static_cast<float>(std::cos(angle)) +
+                                          tangent * static_cast<float>(std::sin(angle)));
+    // Use the orbital frame even at conjunction and opposition, where
+    // normalizing the projected sun vector would give an undefined tilt.
+    const glm::vec3 up = glm::normalize(glm::cross(sun_direction, tangent));
+    const glm::vec3 right = glm::cross(axis, up);
+    result.disc_right = {right, glm::dot(sun_direction, right)};
+    result.disc_up = {up, std::clamp(-glm::dot(sun_direction, axis), -1.0F, 1.0F)};
+    const float radius = std::sin(glm::radians(moon.diameter_degrees * 0.5F));
+    const bool visible = moon.intensity > 0 && moon.phase > 0 && moon.phase < 1 && axis.y > -radius;
+    result.direction_radius = {axis, visible ? radius : 0.0F};
+    const auto& [red, green, blue] = moon.color;
+    result.radiance_sun_height = {glm::vec3(red, green, blue) * moon.intensity, sun_direction.y};
+    return result;
+}
+
+MoonObservation observe_moon(const MoonSettings& moon, const LightingSettings& clock) noexcept {
+    if (!moon.enabled) return {};
+    const glm::vec3 sun = clock.dynamic ? glm::vec3(evaluate_sun(clock.hour).direction_intensity)
+        : glm::normalize(glm::vec3(sun_direction_x, sun_direction_y, sun_direction_z));
+    const auto state = evaluate_moon(moon, sun);
+    const auto& d = state.direction_radius;
+    return {std::fmod(glm::degrees(std::atan2(d.z, d.x)) + 360.0F, 360.0F),
+            glm::degrees(std::asin(std::clamp(d.y, -1.0F, 1.0F))), state.illuminated_fraction()};
+}
+
+float MoonUniforms::night_weight() const noexcept {
+    if (direction_radius.w == 0 || glm::vec3(radiance_sun_height) == glm::vec3(0)) return 0;
+    // The one shadow atlas changes owner only once the sun has faded to zero.
+    const float night = 1.0F - glm::smoothstep(-0.16F, -0.015F, radiance_sun_height.w);
+    return night * illuminated_fraction() * glm::smoothstep(0.0F, 0.12F, direction_radius.y);
+}
+
+StarSkyUniforms evaluate_star_sky(glm::vec3 sun_direction, const MoonUniforms& moon,
+                                  float precipitation) noexcept {
+    if (sun_direction.y >= 0.0F) return {};
+
+    // The model day is on the ascending branch of the ecliptic, as in
+    // evaluate_moon. sin(solar RA) = tan(declination) / tan(obliquity).
+    // Project the sun onto the equator to share its clock, even at midnight.
+    const float sin_ra = solar_declination_tangent / std::tan(obliquity);
+    const float cos_ra = std::sqrt(1.0F - sin_ra * sin_ra);
+    const glm::vec3 equator = glm::normalize(glm::vec3(sun_direction.x, sun_direction.y, 0));
+    const glm::vec3 vernal = cos_ra * equator - sin_ra * glm::cross(celestial_pole, equator);
+    const glm::vec3 east = glm::cross(celestial_pole, vernal);
+    const auto local = [&](float x, float y, float z) {
+        return x * vernal + y * east + z * celestial_pole;
+    };
+
+    // The diffuse band needs a darker sky than the brightest individual stars.
+    // Clouds obscure each ray later, so clear gaps stay clear even in a large bank.
+    const float clear = 1.0F - glm::smoothstep(0.0F, 0.85F, precipitation);
+    const float brightness = glm::dot(glm::vec3(moon.radiance_sun_height), glm::vec3(0.2126F, 0.7152F, 0.0722F));
+    const float glare = glm::smoothstep(0.0F, 0.85F, brightness * moon.night_weight());
+    const float stars = glm::smoothstep(0.0F, 0.21F, -sun_direction.y) * clear;
+    const float band = glm::smoothstep(0.12F, 0.309017F, -sun_direction.y) * clear * (1.0F - glare);
+    // ICRS to Galactic, ESA Gaia astrometry transformation (Hipparcos Vol. 1, Eq. 1.5.11).
+    return {{local(-0.05487556F, -0.87343709F, -0.48383502F), stars},
+            {local( 0.49410943F, -0.44482963F,  0.74698224F), band},
+            {local(-0.86766615F, -0.19807637F,  0.45598378F), glare}};
+}
+
+float starlight_gain(const SunState& sun, const StarSkyUniforms& stars, const glm::vec4& cloud_layer) noexcept {
+    if (stars.center_stars.w <= 0.0F) return 1.0F;
+    // Half of the galactic great circle is always above the horizon. Use its
+    // mean contribution so rotation alone does not invalidate voxel radiance.
+    const float open_sky = 1.0F - cloud_layer.z * glm::smoothstep(0.0F, 1.0F, cloud_layer.w);
+    const float fill = open_sky * (0.014F * stars.center_stars.w + 0.006F * stars.longitude90_band.w);
+    // Normalize against the untinted dome so twilight never gets the deep-night
+    // multiplier. Sky tint and intensity still control the whole indirect term.
+    const float dome = 0.5F * (sun.sky_horizon.g + sun.sky_zenith.g);
+    return 1.0F + fill / std::max(0.0035F, dome);
+}
+
+glm::vec3 fog_illumination(const LightingUniforms& lighting) noexcept {
+    // Fog color is a daylight tint. Extinction stays independent of incoming
+    // light, including when the medium absorbs light in complete darkness.
+    // A fixed panorama has no measured sky color. Treat its authored
+    // intensities as daylight-relative so the default tint stays intact.
+    const bool dynamic = lighting.options.x > 0.5F;
+    const glm::vec3 sky = dynamic ? 0.5F * (glm::vec3(lighting.sky_horizon) + glm::vec3(lighting.sky_zenith))
+                                  : glm::vec3(1.0F);
+    const glm::vec3 key = dynamic ? glm::vec3(lighting.sun_color) : glm::vec3(1.0F);
+    // Calibrated to the default noon sky and directional light. The separate
+    // shadowed scattering term remains directional and may exceed this ceiling.
+    return glm::clamp(sky * (0.45F * lighting.sky_zenith.w) +
+                      key * (0.55F * lighting.sun_direction_intensity.w), 0.0F, 1.0F);
+}
+
 void DirtyVoxelBricks::reset(glm::vec3 origin, float cell) noexcept {
     origin_ = origin;
     cell_ = cell;

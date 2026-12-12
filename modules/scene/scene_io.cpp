@@ -1242,7 +1242,7 @@ bool load_scene_file(
     }
 
     try {
-        const Json root =
+        Json root =
             Json::parse(input, nullptr, false);
         if (root.is_discarded() ||
             !root.is_object() ||
@@ -1887,9 +1887,16 @@ bool load_scene_file(
             s.enabled = it->value("enabled", true);
             if (!s.valid()) { error = "Invalid snow surface dimensions or depth."; return false; }
         }
-        if (root.contains("weather") && !read_weather(root["weather"], loaded.weather)) {
-            error = "Invalid scene weather settings.";
-            return false;
+        if (auto weather = root.find("weather"); weather != root.end()) {
+            // Only old scene files may contain manual lunar coordinates. Live patches stay strict.
+            if (auto moon = weather->find("moon"); moon != weather->end() && moon->is_object()) {
+                moon->erase("azimuth");
+                moon->erase("elevation");
+            }
+            if (!read_weather(*weather, loaded.weather)) {
+                error = "Invalid scene weather settings.";
+                return false;
+            }
         }
         if (root.contains("baked_probe_volume") &&
             !read_probe_volume(root.at("baked_probe_volume"), loaded.baked_probe_volume.emplace())) {

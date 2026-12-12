@@ -1074,6 +1074,7 @@ private:
     bool lighting_shadow_initialized_ = false;
     glm::mat4 lighting_shadow_view_{1};
     double lighting_shadow_hour_ = 0;
+    float lighting_shadow_moon_phase_ = -1.0F; // Negative while the atlas follows the sun.
     float lighting_shadow_aspect_ = 0;
     float lighting_shadow_fov_ = camera_vertical_fov;
     double gi_light_elapsed_ = 1000.0, gi_geometry_elapsed_ = 1000.0;

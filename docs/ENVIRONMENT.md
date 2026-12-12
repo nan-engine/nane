@@ -13,7 +13,9 @@ scripts\run_windows.cmd --lighting dynamic --gi voxel --day-length 600
 scripts\run_windows.cmd --lighting-room --time-of-day 12 --day-cycle off --camera-z 4 --gi-extent 48
 ```
 
-Fog uses scene fields `color`, `density`, `height_falloff`, `base_height`, `start_distance`, `maximum_distance` and `maximum_opacity`. Use fixed exposure for repeatable screenshots. Emissive materials accept linear HDR RGB factors and an optional sRGB texture. [Emission and scene exposure](MATERIAL_EMISSION.md)
+**Atmospheric fog** uses `color` as a daylight tint. The sky and the active directional light (Sun or Moon) determine its brightness and hue. With no incoming light the fog still obscures distant surfaces. The separate `sun_scattering` control adds shadowed directional scattering. Local lamps do not brighten the entire fog layer. The extinction controls are `density`, `height_falloff`, `base_height`, `start_distance`, `maximum_distance` and `maximum_opacity`.
+
+Use fixed exposure for repeatable screenshots. Emissive materials accept linear HDR RGB factors and an optional sRGB texture. [Emission and scene exposure](MATERIAL_EMISSION.md)
 
 ## Anti-aliasing and motion blur
 
@@ -57,6 +59,45 @@ The editor and game accept partial `weather.set` updates. To bring in a storm ov
 ```
 
 Read `weather.get` for targets, current cloud and sea state, current rain and surface wetness. Native modules can update `SceneDocument::weather`.
+
+### Moon
+
+Open **Window → Weather → Moon** and enable **Show moon**. Select **Full**, set **Hour** to 20 and click **Look at moon** to turn the edit camera toward the rising moon. Enable **Advance time** to watch it cross the sky. The starter and empty templates enable the moon. Existing scenes without moon settings retain their original lighting.
+
+| Control | Range and effect |
+| --- | --- |
+| Phase | Sets the orbital angle from the sun. 0 and 1 are new moon, 0.25 is first quarter, 0.5 is full and 0.75 is last quarter. Changing phase moves the moon even when time is stopped. |
+| Diameter | Angular diameter from 0.1° to 45°. Try 0.5° for a small disc or 3.5° for the template size. |
+| Intensity and Moon color | Brightness from 0 to 16 and linear RGB channels from 0 to 1. Zero intensity hides the disc and removes its light. |
+| Azimuth and Elevation | Read-only position. Azimuth runs from 0° along +X through 90° along +Z to 360°. Elevation is the angle above the horizon. |
+
+The dynamic sky uses one repeating model day at latitude 0°, longitude 0°, in local solar time. +X is east and −Z is north. The moon follows the ecliptic with a fixed phase until you change it. There is no monthly progression. The full moon is opposite the sun and rises at sunset. First quarter is highest in the evening and last quarter in the morning. The illuminated side always faces the sun, including below the horizon. Diameter, color and intensity remain independent of orbital position.
+
+In dynamic lighting the moon takes over directional shadows after sunset, with strength weighted by phase and altitude. Cloud cover can hide the disc. The legacy panorama has a fixed sun and no running day clock. Changing **Hour** switches to dynamic lighting.
+
+For a pale blue waxing moon, send this partial update to `weather.set` in the editor or game.
+
+```json
+{"hour":19,"moon":{"enabled":true,"phase":0.16,"diameter_degrees":5,"intensity":1.2,"color":[0.72,0.85,1]},"transition_seconds":0}
+```
+
+`weather.get` reports the target in `moon` and the live settings in `current_moon`. While enabled, the latter includes the computed `azimuth`, `elevation` and `illuminated_fraction`. Timed phase changes take the shortest arc. Old scenes load without their manual coordinates. New scene saves omit them and `weather.set` rejects them.
+
+### Stars and the Milky Way
+
+In **Window → Weather**, set **Hour** to 22, select **New** under **Moon** and clear the clouds and precipitation. Look southeast, about 24° above the horizon (engine azimuth 32°). With **Advance time** enabled, the galactic center climbs toward the south and reaches about 61° elevation at 02:10. The following command sets up the same view conditions in a scene with clear air.
+
+```json
+{"hour":22,"cycle":false,"transition_seconds":0,"moon":{"enabled":true,"phase":0},"clouds":{"enabled":false},"rain":{"enabled":false},"snow":{"enabled":false}}
+```
+
+The star field rotates with the same fixed equatorial model day as the Sun and Moon. Its orientation uses the [ICRS to Galactic rotation from ESA](https://gea.esac.esa.int/archive/documentation/GDR4/Data_processing/chap_cu3ast/sec_cu3ast_intro/ssec_cu3ast_intro_tansforms.html). Individual stars, dust lanes and the glow of unresolved stars are procedural. The same sky repeats each day without seasonal drift.
+
+The brightest stars appear first during twilight. The band reaches full contrast when the Sun is [18° below the horizon](https://aa.usno.navy.mil/faq/RST_defs). Moonlight reduces contrast according to the Moon's phase, altitude, brightness, color and angular separation from the view. A high full moon at default brightness washes out the band. Clouds block the sky along each sight line, and heavy rain or snow hides the stars.
+
+Stars and the Milky Way add a faint diffuse light to the dynamic sky. The renderer estimates their combined contribution across the hemisphere. Cloud coverage, density and precipitation reduce it. **Sky light intensity** scales all skylight on surfaces and in fog.
+
+**Window → Weather → Time of day → Starlight** is on by default. Turn it off to remove just the stellar contribution from surfaces and fog. The stars, Milky Way, base sky lighting and Moon remain in place. The switch is saved with the scene. A `weather.set` patch of `{"starlight":false}` takes effect immediately and preserves ongoing weather transitions.
 
 ## Particles
 

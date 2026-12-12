@@ -1,8 +1,9 @@
 #version 450
 #extension GL_GOOGLE_include_directive:require
 #define NANE_SSS_TEMPORAL 1
+#define NANE_SKY 1
 #include "lighting_common.glsl"
-#include "sky_stars.glsl"
+#include "sky_moon.glsl"
 #include "subsurface_output.glsl"
 
 layout(location = 0) in vec2 inNdc;
@@ -43,8 +44,7 @@ void main()
         frame.previousUnjitteredViewProjection * vec4(viewDirection, 0.0);
     vec3 outputSky;
     if(lighting.options.x>0.5 || lighting.cloudWindShadow.w>0.5) {
-        outputSky=addNightStars(
-            dynamicSky(viewDirection),viewDirection,lighting.sunDirectionIntensity.y);
+        outputSky=celestialSky(viewDirection);
     } else {
         const float longitude =
             atan(viewDirection.x, -viewDirection.z) * inverseTwoPi
@@ -55,6 +55,7 @@ void main()
         outputSky = texture(
             skyTexture,
             vec2(fract(longitude), latitude)).rgb;
+        outputSky=addMoon(outputSky,outputSky,viewDirection);
     }
     writeOpaqueSurface(outputSky,1.0);
     outMotionVector =

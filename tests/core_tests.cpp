@@ -2312,7 +2312,9 @@ int main() {
             .gradient_blend = 0.35F}, .transition_seconds = 6,
             .storm = {.rain_buildup = 0.75F, .enabled = true, .interval_seconds = 11.0F,
                       .flash_strength = 0.4F, .thunder_volume = 0.6F, .thunder_duration = 7.0F},
-            .rain = {.enabled = true, .intensity = .43F, .fall_speed = 12, .splashes = .3F, .volume = .8F}};
+            .rain = {.enabled = true, .intensity = .43F, .fall_speed = 12, .splashes = .3F, .volume = .8F},
+            .moon = {.enabled = true, .phase = .71F, .diameter_degrees = 6, .intensity = 3.2F,
+                     .color = {.7F, .4F, .25F}}, .starlight = false};
         source_scene.lighting.emplace();
         source_scene.lighting->sun_tint = {1.1F, 0.8F, 0.5F};
         source_scene.lighting->sky_tint = {0.95F, 1.0F, 0.75F};

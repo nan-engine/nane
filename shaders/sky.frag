@@ -1,7 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive:require
+#define NANE_SKY 1
 #include "lighting_common.glsl"
-#include "sky_stars.glsl"
+#include "sky_moon.glsl"
 #include "subsurface_output.glsl"
 
 layout(location = 0) in vec2 inNdc;
@@ -35,8 +36,7 @@ void main()
 
     vec3 outputSky;
     if(lighting.options.x>0.5 || lighting.cloudWindShadow.w>0.5) {
-        outputSky=addNightStars(
-            dynamicSky(viewDirection),viewDirection,lighting.sunDirectionIntensity.y);
+        outputSky=celestialSky(viewDirection);
     } else {
         // Equirectangular lookup: +Y is the zenith. The U coordinate repeats so
         // the generated panorama remains continuous while the camera rotates.
@@ -49,6 +49,7 @@ void main()
         outputSky = texture(
             skyTexture,
             vec2(fract(longitude), latitude)).rgb;
+        outputSky=addMoon(outputSky,outputSky,viewDirection);
     }
     writeOpaqueSurface(outputSky,1.0);
 #ifdef NANE_SSS_OUTPUT

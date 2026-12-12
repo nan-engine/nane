@@ -7295,7 +7295,8 @@ void VulkanRenderer::update_frame_uniform(
     if (lighting_settings_.dynamic) {
         uniforms.sun_direction_intensity = lighting_uniforms_.sun_direction_intensity;
         uniforms.sun_color_sky_yaw = lighting_uniforms_.sun_color;
-        uniforms.sky_ambient = glm::vec4(glm::vec3(lighting_uniforms_.sky_zenith) * 0.4F, 1);
+        const auto& zenith = lighting_uniforms_.sky_zenith;
+        uniforms.sky_ambient = glm::vec4(glm::vec3(zenith) * (0.4F * zenith.w), 1);
     } else if (sky_panorama_.studio_lighting) {
         // The panorama stores linear radiance divided by 16 before sRGB encoding.
         // This keeps the panel reflections bright while metering diffuse fill independently.
@@ -7348,7 +7349,7 @@ void VulkanRenderer::update_frame_uniform(
             glm::vec4(camera_position, static_cast<float>(extent.height));
     }
 #if NANE_EDITOR_ENABLED
-    if (authored_scene_enabled_ && !editor_sun_visible_) {
+    if (!lighting_settings_.dynamic && authored_scene_enabled_ && !editor_sun_visible_) {
         uniforms.sun_direction_intensity.w = 0.0F;
     }
     uniforms.surface_seconds = static_cast<float>(surface_time_seconds_);
@@ -12060,10 +12061,10 @@ void VulkanRenderer::record_commands(
                 distant ? cloud_resolve_pipeline_ : cloud_pipeline_, {}, false);
         }
         if (fog_active()) {
+            const auto& [red, green, blue] = fog_settings_.color;
+            const glm::vec3 illumination = fog_illumination(lighting_uniforms_);
             const FogPushConstants push{
-                .color_density = glm::vec4(
-                    fog_settings_.color[0], fog_settings_.color[1], fog_settings_.color[2],
-                    fog_settings_.density),
+                .color_density = glm::vec4(glm::vec3(red, green, blue) * illumination, fog_settings_.density),
                 .height_distance = glm::vec4(
                     fog_settings_.base_height, fog_settings_.height_falloff,
                     fog_settings_.start_distance, fog_settings_.maximum_distance),

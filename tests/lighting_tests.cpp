@@ -535,6 +535,185 @@ int main() {
         expect(weather.snow_offset() == offset && weather.snowfall() > 0, "paused snow stays visible and stationary");
     }
     {
+        MoonSettings moon;
+        moon.enabled = true;
+        moon.phase = 0;
+        const auto stars = [&](double hour, float precipitation = 0.0F) {
+            const glm::vec3 sun(evaluate_sun(hour).direction_intensity);
+            return evaluate_star_sky(sun, evaluate_moon(moon, sun), precipitation);
+        };
+        const auto midnight = stars(0);
+        const glm::vec3 center(midnight.center_stars);
+        const glm::vec3 pole(midnight.pole_moonlight);
+        const glm::vec3 longitude90(midnight.longitude90_band);
+        expect(std::abs(glm::length(center)-1.0F) < 1e-5F &&
+               glm::length(glm::cross(center, longitude90)-pole) < 1e-5F,
+               "galactic basis is orthonormal and right handed");
+        expect(glm::length(glm::vec3(stars(24).center_stars)-center) < 1e-5F &&
+               glm::length(glm::vec3(stars(23.999).center_stars)-center) < 0.001F,
+               "star field follows the repeating day continuously through midnight");
+        const auto transit = stars(2.17);
+        expect(stars(20).center_stars.y < 0 && stars(22).center_stars.x > 0 &&
+               std::abs(transit.center_stars.x) < 0.002F && transit.center_stars.z > 0 &&
+               std::abs(glm::degrees(std::asin(transit.center_stars.y))-61.06F) < 0.02F &&
+               stars(4).center_stars.x < 0, "galactic center rises southeast, transits south and moves west");
+        expect(stars(12).center_stars.w == 0 && stars(18.4).center_stars.w > 0 &&
+               stars(18.4).longitude90_band.w == 0 && midnight.longitude90_band.w == 1 &&
+               stars(0, 1).longitude90_band.w == 0, "twilight and precipitation reduce faint sky visibility");
+        moon.phase = 0.5F;
+        expect(stars(0).longitude90_band.w == 0 && stars(0).center_stars.w > 0,
+               "a high full moon washes out the band but leaves bright stars");
+        moon.phase = 0.25F;
+        expect(stars(20).longitude90_band.w > 0 && stars(20).longitude90_band.w < 1 &&
+               stars(3).longitude90_band.w == 1, "moonset restores dark sky");
+        moon.phase = 0.5F;
+        moon.intensity = 0;
+        expect(stars(0).center_stars == midnight.center_stars && stars(0).longitude90_band.w == 1,
+               "moon settings affect contrast without rotating the galaxy");
+    }
+    {
+        MoonSettings moon;
+        moon.enabled = true;
+        moon.phase = 0;
+        const auto night = evaluate_sun(0);
+        const auto noon = evaluate_sun(12);
+        const glm::vec3 sun(night.direction_intensity);
+        const auto stars = evaluate_star_sky(sun, evaluate_moon(moon, sun), 0);
+        const float gain = starlight_gain(night, stars, {});
+        const auto late = evaluate_sun(3);
+        const auto rotated = evaluate_star_sky(glm::vec3(late.direction_intensity), {}, 0);
+        expect(starlight_gain(late, rotated, {}) == gain, "star rotation alone keeps cached indirect light valid");
+        const float partial = starlight_gain(night, stars, {0,0,0.5F,1});
+        expect(gain > partial && partial > 1 && starlight_gain(night, stars, {0,0,1,1}) == 1 &&
+               starlight_gain(night, stars, {0,0,1,0}) == gain, "a thick cloud layer blocks stellar fill");
+        expect(starlight_gain(noon, {}, {}) == 1 &&
+               starlight_gain(night, evaluate_star_sky(sun, {}, 1), {}) == 1, "no stellar fill by day or in heavy rain");
+        LightingUniforms light;
+        light.options.x = 1;
+        light.sky_zenith = night.sky_zenith;
+        light.sky_horizon = night.sky_horizon;
+        const auto base = fog_illumination(light);
+        light.sky_zenith.w = gain;
+        const auto dark = fog_illumination(light);
+        expect(dark.g > base.g && dark.b < 0.04F && dark.b > dark.r, "starlit fog stays faint and cool");
+        moon.phase = 0.5F;
+        const auto full = evaluate_moon(moon, sun);
+        light.sun_color = glm::vec4(glm::vec3(full.radiance_sun_height), 1);
+        light.sun_direction_intensity.w = 0.045F * full.night_weight();
+        light.sky_zenith.w = starlight_gain(night, evaluate_star_sky(sun, full, 0), {});
+        const auto lit = fog_illumination(light);
+        expect(lit.g > dark.g && lit.b < 0.1F, "moonlight lifts the fog without turning it white");
+        light.sky_zenith.w = 0;
+        light.sun_direction_intensity.w = 0;
+        expect(fog_illumination(light) == glm::vec3(0), "unlit fog has no emission");
+        light.sky_zenith = noon.sky_zenith;
+        light.sky_horizon = noon.sky_horizon;
+        light.sun_color = noon.color;
+        light.sun_direction_intensity = noon.direction_intensity;
+        expect(fog_illumination(light) == glm::vec3(1), "noon preserves the authored fog color");
+        light.options.x = 0;
+        light.sun_direction_intensity.w = 1;
+        expect(fog_illumination(light) == glm::vec3(1), "static daylight preserves the authored tint");
+    }
+    {
+        WeatherSettings settings;
+        expect(settings.starlight && !read_weather({{"starlight", 0}}, settings) && settings.starlight,
+               "starlight defaults on and requires a boolean");
+        WeatherSystem weather;
+        settings.transition_seconds = 2;
+        settings.moon.enabled = true;
+        weather.set(settings);
+        weather.advance(1);
+        expect(read_weather({{"starlight",false}}, settings) && settings.moon.enabled,
+               "starlight patch leaves the moon intact");
+        weather.set(settings);
+        expect(!weather.starlight(), "starlight turns off immediately");
+        weather.advance(1);
+        expect(weather.moon() == settings.moon, "starlight toggle preserves moon transition timing");
+        weather.set_paused(true);
+        settings.starlight = true;
+        weather.set(settings);
+        expect(weather.starlight(), "starlight also toggles in paused Edit preview");
+    }
+    {
+        WeatherSettings lunar;
+        expect(!lunar.moon.enabled && read_weather({{"moon", {{"enabled",true}, {"phase",0.25},
+            {"diameter_degrees",0.1}, {"intensity",2},
+            {"color",{1,0.5,0.25}}}}}, lunar), "legacy scenes opt in to the moon independently");
+        const auto solar = [](double hour) { return glm::vec3(evaluate_sun(hour).direction_intensity); };
+        const auto quarter = evaluate_moon(lunar.moon, solar(20));
+        expect(std::abs(quarter.direction_radius.w-std::sin(glm::radians(0.05F))) < 1e-6F &&
+               glm::vec3(quarter.radiance_sun_height) == glm::vec3(2,1,0.5F) &&
+               std::abs(quarter.night_weight()-0.5F) < 1e-5F, "waxing moon size, color and fraction");
+        const auto day = evaluate_moon(lunar.moon, solar(15));
+        expect(day.direction_radius.y > 0 && day.night_weight() == 0 && day.direction_radius.x > 0 &&
+               quarter.direction_radius.x < 0, "first quarter crosses the sky without replacing daylight");
+        auto copy = lunar;
+        expect(read_weather({{"moon", {{"phase",0.75}}}}, copy) && copy.moon.color == lunar.moon.color &&
+               evaluate_moon(copy.moon,solar(6)).direction_radius.y > 0.9F &&
+               evaluate_moon(copy.moon,solar(18)).direction_radius.y < -0.9F, "last quarter is a morning moon");
+        for (const auto& patch : std::array<nlohmann::json, 8>{{
+            {{"phase",1.1}}, {{"diameter_degrees",0}}, {{"intensity",-1}}, {{"color",{1,2,0}}},
+            {{"color",{1,1}}}, {{"azimuth",270}}, {{"elevation",20}}, {{"unknown",0}}}}) {
+            copy = lunar;
+            expect(!read_weather({{"clouds",{{"enabled",true}}},{"moon",patch}}, copy) && copy == lunar,
+                   "bad moon patch rejected atomically");
+        }
+        // The projected light in the disc's rotating frame must reconstruct
+        // the actual solar direction, including across midnight and at syzygy.
+        for (int step = 0; step <= 32; ++step) {
+            auto moon = lunar.moon;
+            moon.phase = static_cast<float>(step)/32.0F;
+            const float separation = std::cos(glm::radians(360.0F * moon.phase));
+            auto previous = glm::vec3(evaluate_moon(moon, solar(-0.25)).direction_radius);
+            for (int tick = 0; tick <= 96; ++tick) {
+                const auto sun = solar(tick * 0.25);
+                const auto m = evaluate_moon(moon, sun);
+                const auto axis = glm::vec3(m.direction_radius);
+                const auto right = glm::vec3(m.disc_right);
+                const auto up = glm::vec3(m.disc_up);
+                expect(std::abs(glm::dot(axis,sun)-separation) < 1e-5F &&
+                       std::abs(m.illuminated_fraction()-0.5F*(1-separation)) < 1e-5F,
+                       "phase fixes elongation for the entire day");
+                expect(glm::length(right*m.disc_right.w-axis*m.disc_up.w-sun) < 1e-5F &&
+                       glm::length(glm::cross(right,axis)-up) < 1e-5F, "lit side points toward the sun");
+                const float motion = glm::length(previous-axis);
+                expect(motion > 0.05F && motion < 0.067F, "smooth diurnal motion through midnight");
+                previous = axis;
+            }
+        }
+        lunar.moon.phase = 0.5F;
+        expect(evaluate_moon(lunar.moon,solar(0)).night_weight() > 0.999F &&
+               evaluate_moon(lunar.moon,solar(12)).direction_radius.w == 0,
+               "full moon lights the scene at midnight and sets by midday");
+        for (float phase : {0.0F,1.0F}) {
+            lunar.moon.phase = phase;
+            expect(evaluate_moon(lunar.moon,solar(12)).direction_radius.w == 0, "no disc at new moon");
+        }
+        lunar.moon.phase = 0.9F;
+        expect(evaluate_moon(lunar.moon,solar(0)).night_weight() == 0, "moon below horizon emits no light");
+        WeatherSystem weather;
+        weather.reset(lunar);
+        lunar.transition_seconds = 2;
+        lunar.moon.phase = 0.1F;
+        lunar.moon.color[1] = 1;
+        weather.set(lunar);
+        weather.advance(1);
+        expect(std::abs(std::remainder(weather.moon().phase,1.0F)) < 1e-5F &&
+               weather.moon().color[1] == 0.75F, "shortest path through new moon");
+        weather.advance(1);
+        expect(weather.moon() == lunar.moon, "moon reaches exact target");
+        lunar.moon.enabled = false;
+        weather.set(lunar);
+        weather.advance(1);
+        expect(weather.moon().enabled && weather.moon().intensity == 1, "moon fades out");
+        weather.set_paused(true);
+        lunar.moon.enabled = true;
+        lunar.moon.intensity = 4;
+        weather.set(lunar);
+        expect(weather.moon() == lunar.moon, "moon edits apply while preview is paused");
+    }
+    {
         SnowSurface snow;
         expect(!snow.height({0,0}), "legacy scene has no deformable surface");
         snow.configure({.enabled = true});

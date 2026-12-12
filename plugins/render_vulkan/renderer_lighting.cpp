@@ -804,10 +804,15 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     if (!lighting_settings_.dynamic) {
         voxel_light_due_ = false;
         voxel_job_finishes_ = false;
-        const bool weather_lighting = u.cloud_wind_shadow.w > 0 || u.rain.x > 0 || u.rain.y > 0 || snow_active();
-        if (weather_lighting) {
-            u.sun_direction_intensity = glm::vec4(glm::normalize(glm::vec3(
-                sun_direction_x, sun_direction_y, sun_direction_z)), 1.0F);
+        const glm::vec3 sun = glm::normalize(glm::vec3(sun_direction_x, sun_direction_y, sun_direction_z));
+        u.moon = evaluate_moon(weather_.moon(), sun);
+        u.stars = {};
+        const bool weather_lighting = u.cloud_wind_shadow.w > 0 || u.rain.x > 0 || u.rain.y > 0 ||
+                                      snow_active() || u.moon.direction_radius.w > 0;
+        // Fog reads these values on the CPU even when no weather pass needs
+        // a new copy of the static lighting buffer.
+        if (weather_lighting || fog_active()) {
+            u.sun_direction_intensity = glm::vec4(sun, 1.0F);
             if (authored_scene_enabled_ && !editor_sun_visible_) u.sun_direction_intensity.w = 0;
             u.sun_color = glm::vec4(1.0F, 0.91F, 0.74F, 1.0F);
             u.sky_horizon = glm::vec4(0.52F, 0.67F, 0.82F, 1.0F);
@@ -824,6 +829,8 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     }
     frame.lighting_needs_static_reset = true;
     const auto sun = evaluate_sun(lighting_settings_.hour);
+    u.moon = evaluate_moon(weather_.moon(), glm::vec3(sun.direction_intensity));
+    u.stars = evaluate_star_sky(glm::vec3(sun.direction_intensity), u.moon, std::max(u.rain.x, u.snowfall.x));
     u.sun_direction_intensity = sun.direction_intensity;
     const auto& key = lighting_settings_.sun_tint;
     const auto& sky = lighting_settings_.sky_tint;
@@ -832,18 +839,29 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     u.sky_zenith = sun.sky_zenith * sky_tint;
     u.sky_horizon = sun.sky_horizon * sky_tint;
     u.sky_zenith.w = lighting_settings_.sky_intensity;
+    if (weather_.starlight()) u.sky_zenith.w *= starlight_gain(sun, u.stars, u.cloud_layer);
     if (authored_scene_enabled_ && !editor_sun_visible_)
         u.sun_direction_intensity.w = 0;
+    const float moonlight = u.moon.night_weight();
+    if (moonlight > 0) {
+        // Reuse the directional path for clouds, water, surfaces and GI at night.
+        u.sun_direction_intensity = glm::vec4(glm::vec3(u.moon.direction_radius), 0.045F * moonlight);
+        u.sun_color = glm::vec4(glm::vec3(u.moon.radiance_sun_height), 1.0F);
+    }
     const double shadow_hour = std::floor(lighting_settings_.hour * 3600.0) / 3600.0;
+    const float shadow_phase = moonlight > 0 ? weather_.moon().phase : -1.0F;
     if (mode_ != RunMode::instancing &&
         (!lighting_shadow_initialized_ || lighting_shadow_view_ != view ||
-         lighting_shadow_hour_ != shadow_hour || lighting_shadow_aspect_ != aspect ||
+         lighting_shadow_hour_ != shadow_hour || lighting_shadow_moon_phase_ != shadow_phase ||
+         lighting_shadow_aspect_ != aspect ||
          lighting_shadow_fov_ != vertical_fov_degrees_)) {
-        // One in-game second bounds solar stepping to a much smaller angle than
-        // the old 15-second interval; paused lighting reuses the exact same atlas.
-        const auto shadow_sun = evaluate_sun(shadow_hour);
+        // Both shadow casters follow the same one-second clock. A phase edit
+        // must also move the cascades while the clock is stopped.
+        glm::vec3 direction(evaluate_sun(shadow_hour).direction_intensity);
+        if (moonlight > 0)
+            direction = glm::vec3(evaluate_moon(weather_.moon(), direction).direction_radius);
         const auto tile_resolution = shadow_map_.width() / 2;
-        const auto matrices = shadow_cascades(view, aspect, glm::vec3(shadow_sun.direction_intensity),
+        const auto matrices = shadow_cascades(view, aspect, direction,
                                                tile_resolution, vertical_fov_degrees_);
         if (!lighting_shadow_initialized_ || matrices != u.shadow_matrices) {
             for (unsigned i = 0; i < matrices.size(); ++i) {
@@ -863,6 +881,7 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         lighting_shadow_initialized_ = true;
         lighting_shadow_view_ = view;
         lighting_shadow_hour_ = shadow_hour;
+        lighting_shadow_moon_phase_ = shadow_phase;
         lighting_shadow_aspect_ = aspect;
         lighting_shadow_fov_ = vertical_fov_degrees_;
     }

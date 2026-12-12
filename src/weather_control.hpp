@@ -97,6 +97,13 @@ inline nlohmann::json weather_state(const SceneDocument& scene, const Renderer& 
     result["current_storm"] = storm_json(renderer.current_storm());
     result["current_rain"] = rain_json(renderer.weather().rain());
     result["current_snow"] = snow_json(renderer.weather().snow());
+    result["current_moon"] = moon_json(renderer.weather().moon());
+    if (renderer.weather().moon().enabled) {
+        const auto pose = observe_moon(renderer.weather().moon(), renderer.lighting_settings());
+        result["current_moon"]["azimuth"] = pose.azimuth;
+        result["current_moon"]["elevation"] = pose.elevation;
+        result["current_moon"]["illuminated_fraction"] = pose.illuminated_fraction;
+    }
     result["snow_active"] = renderer.snow_active();
     result["snow_offset"] = renderer.weather().snow_offset();
     result["rain_active"] = renderer.rain_active();

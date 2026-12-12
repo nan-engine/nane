@@ -68,6 +68,12 @@ Headers: [`src/animated_character.hpp`](../src/animated_character.hpp), [`src/sk
 
 ---
 
+### Moon
+
+Game modules can edit `SceneDocument::weather.moon` (`MoonSettings`) during play. The daylight clock and the selected phase determine position and tilt. The phase stays fixed across midnight. The editor and runtime expose the same controls via [weather.set and weather.get](ENVIRONMENT.md#moon). Rebuild native game modules against the updated SDK because the scene layout changed.
+
+`SceneDocument::weather.starlight` controls the contribution of stars and the Milky Way to surface and fog lighting. It defaults to `true`. Setting it to `false` keeps the visible night sky and moonlight.
+
 ### Snow contact
 
 Enable **Snow on ground** in the Weather panel to author a horizontal snow bed. The scene stores its world-space center, XZ size in metres and powder depth in `snow_surface`. For a walking character, place the bed at the height of the supporting collider. The field holds 513 × 385 height samples. Camera depth and directional shadows use the displaced mesh.

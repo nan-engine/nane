@@ -22,6 +22,31 @@ struct SunState {
 };
 [[nodiscard]] double wrap_day_hour(double hour) noexcept;
 [[nodiscard]] SunState evaluate_sun(double hour) noexcept;
+struct MoonSettings;
+struct alignas(16) MoonUniforms {
+    glm::vec4 direction_radius{}; // World direction, sine of angular radius (zero when hidden).
+    glm::vec4 radiance_sun_height{}; // RGB reflected light, true solar elevation for sky and stars.
+    glm::vec4 disc_right{}; // World tangent, sun component along it.
+    glm::vec4 disc_up{}; // Orbit normal, sun component toward the observer.
+    [[nodiscard]] float illuminated_fraction() const noexcept { return 0.5F * (1.0F + disc_up.w); }
+    [[nodiscard]] float night_weight() const noexcept;
+};
+[[nodiscard]] MoonUniforms evaluate_moon(const MoonSettings& moon, glm::vec3 sun_direction) noexcept;
+struct MoonObservation {
+    float azimuth{}, elevation{}, illuminated_fraction{};
+};
+[[nodiscard]] MoonObservation observe_moon(const MoonSettings& moon, const LightingSettings& clock) noexcept;
+struct alignas(16) StarSkyUniforms {
+    // World-to-galactic rotation rows. W holds visibility of bright stars,
+    // visibility of the diffuse band, and scattered moonlight respectively.
+    glm::vec4 center_stars{};
+    glm::vec4 longitude90_band{};
+    glm::vec4 pole_moonlight{};
+};
+[[nodiscard]] StarSkyUniforms evaluate_star_sky(glm::vec3 sun_direction, const MoonUniforms& moon,
+                                               float precipitation) noexcept;
+[[nodiscard]] float starlight_gain(const SunState& sun, const StarSkyUniforms& stars,
+                                   const glm::vec4& cloud_layer) noexcept;
 void advance_lighting_clock(LightingSettings &settings, double seconds, bool paused) noexcept;
 inline constexpr unsigned gi_resolution = 64, gi_brick_size = 8;
 inline constexpr unsigned gi_geometry_resolution = 128, gi_radiance_resolution = 96, gi_radiance_mips = 3;
@@ -97,13 +122,18 @@ struct alignas(16) LightingUniforms {
     std::array<TransformRows, max_sky_occluders> sky_occluder_rows{}; // World to [-1,1]; Z is thinnest.
     glm::vec4 snow_motion{}; // wrapping world offset XYZ, periodic flutter phase
     glm::vec4 snowfall{}; // intensity, blizzard strength, horizontal wind direction X/Z
+    MoonUniforms moon{};
+    StarSkyUniforms stars{};
 };
 static_assert(offsetof(LightingUniforms, snow_motion) == 1872);
 static_assert(offsetof(LightingUniforms, gi_focus) == 1072);
 static_assert(offsetof(LightingUniforms, sky_occluder_info) == 1088);
 static_assert(offsetof(LightingUniforms, sky_occluder_rows) == 1104);
-static_assert(sizeof(LightingUniforms) == 1904);
+static_assert(offsetof(LightingUniforms, moon) == 1904);
+static_assert(offsetof(LightingUniforms, stars) == 1968);
+static_assert(sizeof(LightingUniforms) == 2016);
 static_assert(sizeof(GiTriangle) == 48);
+[[nodiscard]] glm::vec3 fog_illumination(const LightingUniforms& lighting) noexcept;
 struct LightingStatistics {
     std::uint64_t shadow_passes = 0, shadow_tiles = 0;
     std::uint32_t last_shadow_mask = 0;

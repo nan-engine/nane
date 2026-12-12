@@ -11164,6 +11164,42 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
             lighting.day_seconds = day;
             clock_changed = true;
         }
+        changed |= ImGui::Checkbox("Starlight", &weather.starlight);
+        ImGui::SetItemTooltip("Let stars and the Milky Way light surfaces and fog. The stars stay visible when off.");
+        constexpr auto clamp = ImGuiSliderFlags_AlwaysClamp;
+        ImGui::SeparatorText("Moon");
+        auto& moon = weather.moon;
+        changed |= ImGui::Checkbox("Show moon", &moon.enabled);
+        if (moon.enabled) {
+            const auto& live = renderer.weather().moon();
+            const auto position = observe_moon(live, lighting);
+            const bool below = position.elevation <= -0.5F * live.diameter_degrees;
+            ImGui::SameLine();
+            ImGui::BeginDisabled(play_state_ != EditorPlayState::edit || !live.enabled || below ||
+                                 live.phase == 0 || live.phase == 1 || live.intensity == 0);
+            if (ImGui::Button("Look at moon"))
+                camera = FlyCamera(camera.position(), glm::radians(position.azimuth), glm::radians(position.elevation));
+            ImGui::EndDisabled();
+            ImGui::SetItemTooltip("Turn the edit camera toward the moon.");
+            changed |= ImGui::SliderFloat("Phase", &moon.phase, 0, 1, "%.3f", clamp);
+            ImGui::SetItemTooltip("Phase sets the angle from the sun. It stays fixed as time advances.");
+            if (ImGui::Button("New")) { moon.phase = 0; changed = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("First quarter")) { moon.phase = 0.25F; changed = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Full")) { moon.phase = 0.5F; changed = true; }
+            ImGui::SameLine();
+            if (ImGui::Button("Last quarter")) { moon.phase = 0.75F; changed = true; }
+            changed |= ImGui::SliderFloat("Diameter", &moon.diameter_degrees, 0.1F, 45, "%.2f deg", clamp);
+            changed |= ImGui::SliderFloat("Intensity", &moon.intensity, 0, 16, "%.2f", clamp);
+            ImGui::SetItemTooltip("Reflected brightness of the disc and its light on the scene at night.");
+            changed |= ImGui::ColorEdit3("Moon color", moon.color.data());
+            ImGui::TextDisabled("Azimuth %.1f deg   Elevation %+.1f deg", position.azimuth, position.elevation);
+            ImGui::SetItemTooltip("Position follows the sun. 0 degrees faces +X, 90 faces +Z.");
+            if (live.phase == 0 || live.phase == 1) ImGui::TextDisabled("New moon");
+            else if (below) ImGui::TextDisabled("Below the horizon");
+            else ImGui::TextDisabled("%.0f%% illuminated", 100.0F * position.illuminated_fraction);
+        }
         ImGui::SeparatorText("Volumetric clouds");
         ImGui::BeginDisabled(!renderer.fog_supported());
         changed |= ImGui::Checkbox("Enable cloud layer", &c.enabled);
@@ -11183,7 +11219,6 @@ void EditorUi::build_weather_panel(SceneDocument& scene, Renderer& renderer, Fly
             renderer.thunderstorm().set_override(std::nullopt);
             changed = true;
         }
-        constexpr auto clamp = ImGuiSliderFlags_AlwaysClamp;
         changed |= ImGui::SliderFloat("Coverage", &c.coverage, 0, 1, "%.2f", clamp);
         changed |= ImGui::SliderFloat("Density", &c.density, 0, 4, "%.2f", clamp);
         changed |= ImGui::SliderFloat("Initial cloud gradient", &c.gradient_strength, 0, 1, "%.2f", clamp);

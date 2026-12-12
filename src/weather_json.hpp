@@ -76,11 +76,28 @@ inline nlohmann::json snow_json(const SnowSettings& snow) {
     return {{"enabled", snow.enabled}, {"intensity", snow.intensity}, {"blizzard", snow.blizzard}};
 }
 
+struct MoonField {
+    const char* key;
+    float MoonSettings::*member;
+    double minimum, maximum;
+};
+inline constexpr std::array moon_fields{
+    MoonField{"phase", &MoonSettings::phase, 0, 1},
+    MoonField{"diameter_degrees", &MoonSettings::diameter_degrees, 0.1, 45},
+    MoonField{"intensity", &MoonSettings::intensity, 0, 16}
+};
+inline nlohmann::json moon_json(const MoonSettings& moon) {
+    nlohmann::json result{{"enabled", moon.enabled}, {"color", moon.color}};
+    for (const auto& f : moon_fields) result[f.key] = moon.*f.member;
+    return result;
+}
+
 inline nlohmann::json weather_json(const WeatherSettings& settings) {
     nlohmann::json clouds{{"enabled", settings.clouds.enabled}};
     for (const auto& f : cloud_fields) clouds[f.key] = settings.clouds.*f.member;
     return {{"clouds", std::move(clouds)}, {"transition_seconds", settings.transition_seconds}, {"sea_state", settings.sea_state},
-            {"storm", storm_json(settings.storm)}, {"rain", rain_json(settings.rain)}, {"snow", snow_json(settings.snow)}};
+            {"storm", storm_json(settings.storm)}, {"rain", rain_json(settings.rain)}, {"snow", snow_json(settings.snow)},
+            {"moon", moon_json(settings.moon)}, {"starlight", settings.starlight}};
 }
 
 template<class Settings, class Fields>
@@ -90,6 +107,18 @@ bool read_weather_fields(const nlohmann::json& object, Settings& settings, const
             if (!value.is_boolean()) return false;
             settings.enabled = value.template get<bool>();
             continue;
+        }
+        if constexpr (requires { settings.color; }) {
+            if (key == "color") {
+                if (!value.is_array() || value.size() != settings.color.size()) return false;
+                for (std::size_t i = 0; i < settings.color.size(); ++i) {
+                    if (!value[i].is_number()) return false;
+                    const double x = value[i].template get<double>();
+                    if (!(x >= 0 && x <= 1)) return false;
+                    settings.color[i] = static_cast<float>(x);
+                }
+                continue;
+            }
         }
         const auto field = std::find_if(fields.begin(), fields.end(), [&](const auto& f) { return key == f.key; });
         if (field == fields.end() || !value.is_number()) return false;
@@ -111,8 +140,13 @@ inline bool read_weather(const nlohmann::json& source, WeatherSettings& target) 
         } else if (key == "transition_seconds") {
             if (!value.is_number() || value.template get<double>() < 0 || value.template get<double>() > 86400) return false;
             next.transition_seconds = value.get<float>();
+        } else if (key == "starlight") {
+            if (!value.is_boolean()) return false;
+            next.starlight = value.get<bool>();
         } else if (key == "clouds" && value.is_object()) {
             if (!read_weather_fields(value, next.clouds, cloud_fields)) return false;
+        } else if (key == "moon" && value.is_object()) {
+            if (!read_weather_fields(value, next.moon, moon_fields)) return false;
         } else if (key == "storm" && value.is_object()) {
             if (!read_weather_fields(value, next.storm, storm_fields)) return false;
         } else if (key == "snow" && value.is_object()) {
