@@ -3618,7 +3618,7 @@ void EditorUi::draw_node_menu(SceneDocument& scene, SceneNodeId id, bool from_vi
     const auto node = scene.node(id);
     if (!node) return;
     const bool editable = play_state_ == EditorPlayState::edit;
-    if (from_viewport && ImGui::MenuItem("Показать в иерархии сцены")) {
+    if (from_viewport && ImGui::MenuItem("Show in Scene Hierarchy")) {
         if (set_scene_fullscreen(false)) {
             for (auto parent = scene.parent(id); parent; parent = scene.parent(parent))
                 scene.set_expanded(parent, true);
@@ -3631,7 +3631,7 @@ void EditorUi::draw_node_menu(SceneDocument& scene, SceneNodeId id, bool from_vi
     }
     const auto& asset_path = node->get().asset_path;
     const bool has_model = uses_model_asset(node->get().kind) && valid_scene_asset_path(asset_path);
-    if (ImGui::MenuItem("Показать в ассетах", nullptr, false, has_model)) {
+    if (ImGui::MenuItem("Show in Assets", nullptr, false, has_model)) {
         if (set_scene_fullscreen(false)) {
             focus_assets_ = true;
             scroll_to_asset_.reset();
