@@ -29,7 +29,7 @@ inline constexpr const char* nane_game_module_entry_symbol =
 
 [[nodiscard]] constexpr std::uint32_t nane_current_module_abi_stamp() noexcept {
     // Public scene, animation clip and gameplay runtime layouts are part of the C++ module ABI.
-    std::uint32_t stamp = 28U << 24U;
+    std::uint32_t stamp = 29U << 24U;
 #if defined(_DEBUG)
     stamp |= 1U << 0U;
 #endif

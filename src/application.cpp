@@ -191,8 +191,9 @@ void Application::initialize(const CliOptions& options) {
     if (!renderer_.set_local_light_backend(options.local_light_backend)) {
         fatal("Invalid local-lighting backend");
     }
-    static_cast<void>(renderer_.set_tone_mapper(
-        resolve_scene_tone_mapper(options, scene_.tone_mapper)));
+    const auto mapper = resolve_scene_tone_mapper(options, scene_.tone_mapper);
+    if (!renderer_.set_tone_mapper(mapper))
+        fatal("Unregistered tone mapper " + std::string(mapper.token()) + ". Rebuild project shaders with --tone-mappers.");
     renderer_.clear_snow_tracks();
     if (!renderer_.set_fog_settings(resolve_scene_fog(options, scene_.fog))) {
         fatal("Invalid fog settings or unsupported sampled depth/HDR blending");
@@ -221,8 +222,8 @@ void Application::initialize(const CliOptions& options) {
         fatal("Invalid model LOD fade settings");
     }
 
-    if (!options.benchmark) {
-        input_actions_.set_hardware_polling_enabled(true);
+    if (!options.benchmark || options.benchmark_gameplay) {
+        input_actions_.set_hardware_polling_enabled(!options.benchmark);
         if (const auto root = find_runtime_asset_root(options.project_path)) {
             const std::filesystem::path bindings_path =
                 root->path / "config" / "input_bindings.json";
@@ -235,7 +236,7 @@ void Application::initialize(const CliOptions& options) {
                 }
             }
             std::string audio_err;
-            if (!options.no_audio && !audio_engine_.initialize(
+            if (!options.benchmark && !options.no_audio && !audio_engine_.initialize(
                     FramePlugins::audio_options(root->path, true),
                     audio_err)) {
                 std::cerr << "Warning: failed to initialize audio engine: "
@@ -324,10 +325,9 @@ void Application::initialize(const CliOptions& options) {
         if (team_.ui.enabled()) std::cout << "F2: annotate game objects and resume\n";
 #endif
         if (gameplay_.active()) {
-            std::cout
-                << "Controls: mouse orbit, WASD move/turn, Shift run, "
-                   "Space jump, F6 AA type, F7/F8 AA quality, "
-                   "Esc release/exit\n";
+            std::cout << "Play controls use project input bindings.\n";
+            if (!project_keyboard_shortcuts_)
+                std::cout << "Engine shortcuts: F6 AA type, F7/F8 AA quality, Esc release/exit\n";
         } else {
             std::cout
                 << "Controls: mouse look, WASD move, Shift boost, "
@@ -743,8 +743,6 @@ void Application::restart_gameplay_session() {
     if (!gameplay_.active()) {
         return;
     }
-    GameUiConfig cfg = gameplay_.game_ui().config();
-    cfg.start_in_main_menu = false;
     const std::string saved_locale(gameplay_.localization().locale());
 
     gameplay_.stop(
@@ -769,7 +767,7 @@ void Application::restart_gameplay_session() {
     }
 
     gameplay_.set_content_asset_root(root ? root->path : std::filesystem::path{});
-    gameplay_.configure_game_ui(cfg);
+    if (!gameplay_.load_project_defaults(scene_, error, true)) fatal(error);
     if (root && !root->game_module_path.empty()) {
         loaded_module_project_root_ = root->project_root;
         loaded_module_asset_root_ = root->path;
@@ -836,6 +834,7 @@ void Application::initialize_gameplay(const SceneRenderView& initial_view) {
     const auto root = find_runtime_asset_root(options_.project_path);
     gameplay_.set_content_asset_root(
         root ? root->path : std::filesystem::path{});
+    if (!gameplay_.load_project_defaults(scene_, error)) fatal(error);
     project_keyboard_shortcuts_ = root && root->project_keyboard_shortcuts;
     if (!options_.locale.empty()) {
         static_cast<void>(gameplay_.localization().set_locale(options_.locale));
@@ -1233,7 +1232,7 @@ void Application::process_event(const SDL_Event& event) {
     if (!options_.benchmark && key != InputKey::none) {
         input_actions_.set_key_down(key, true);
     }
-    if (gameplay_.active() && !(project_keyboard_shortcuts_ && loaded_game_module_.is_loaded()) &&
+    if (gameplay_.active() && !project_keyboard_shortcuts_ &&
         (event.key.key == SDLK_F9 || event.key.key == SDLK_F10)) {
         if (const auto root = find_runtime_asset_root(options_.project_path)) {
             const auto path = root->path / "saves/quicksave.nanesave.json";
@@ -1253,7 +1252,7 @@ void Application::process_event(const SDL_Event& event) {
 void Application::handle_key_action(
     const McpInputKey key,
     const bool allow_quit) {
-    if (gameplay_.active() && project_keyboard_shortcuts_ && loaded_game_module_.is_loaded()) return;
+    if (gameplay_.active() && project_keyboard_shortcuts_) return;
     switch (key) {
     case McpInputKey::escape:
         if (gameplay_.active() && gameplay_.game_ui().handles_escape_key()) {
@@ -1407,7 +1406,8 @@ void Application::update_camera(const float delta_seconds) {
             input.mouse_delta_x = look.x;
             input.mouse_delta_y = look.y;
         }
-        if (mouse_captured_ || input_actions_.gamepad_state().connected) {
+        if (mouse_captured_ || input_actions_.gamepad_state().connected ||
+            mcp_keys_down_.any() || mcp_keys_pressed_.any()) {
             action_move_axis = input_actions_.move_axis();
             character_jump = input_actions_.action_down(InputAction::jump);
             character_run = input_actions_.action_down(InputAction::run);
@@ -1463,11 +1463,6 @@ void Application::update_camera(const float delta_seconds) {
     const bool mcp_shift = mcp_key_active(McpInputKey::left_shift) ||
                            mcp_key_active(McpInputKey::right_shift);
     input.boost = input.boost || mcp_shift;
-    character_jump =
-        character_jump || mcp_key_active(McpInputKey::space);
-    character_run = character_run || mcp_shift;
-    character_interact =
-        character_interact || mcp_key_active(McpInputKey::e);
     input.mouse_delta_x += pending_mcp_mouse_delta_x_;
     input.mouse_delta_y += pending_mcp_mouse_delta_y_;
     pending_mouse_delta_x_ = 0.0F;
@@ -1500,10 +1495,10 @@ void Application::update_camera(const float delta_seconds) {
         GameplayFrameInput{
             .character = CharacterInput{
                 .move_axis = action_move_axis,
-                .forward = mcp_w,
-                .backward = mcp_s,
-                .left = mcp_a,
-                .right = mcp_d,
+                .forward = action_move_axis.y > .1F && input_actions_.action_down(InputAction::move_forward),
+                .backward = action_move_axis.y < -.1F && input_actions_.action_down(InputAction::move_backward),
+                .left = action_move_axis.x < -.1F && input_actions_.action_down(InputAction::move_left),
+                .right = action_move_axis.x > .1F && input_actions_.action_down(InputAction::move_right),
                 .jump = character_jump,
                 .run = character_run,
                 .interact = character_interact,
@@ -2059,7 +2054,8 @@ void Application::execute_mcp_command(const McpCommand& command) {
         return;
     }
     case McpCommandType::render_set_tone_mapper: {
-        if (!renderer_.set_tone_mapper(static_cast<ToneMapper>(command.value))) {
+        const auto mapper = parse_tone_mapper(command.text.data());
+        if (!mapper || !renderer_.set_tone_mapper(*mapper)) {
             fail("Invalid tone mapper");
             return;
         }

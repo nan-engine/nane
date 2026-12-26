@@ -572,7 +572,10 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     write_text_file(project / "assets/source/original.fbx", "source model");
     write_text_file(project / "assets/unused.png", "unreferenced image");
     write_text_file(project / "assets/saves/private.nanesave.json", "save data");
-    write_text_file(project / "assets/config/input_bindings.json", "{}");
+    const auto controls = project / "assets/config/input_bindings.json";
+    write_text_file(controls, R"({"schema":"nane.input_bindings","version":1,"actions":{}})");
+    write_text_file(project / "assets/config/custom.json",
+        R"( { "source_file" : "display.wav", "source_path":"external", "importer":12, "import_settings":{} } )");
     write_text_file(project / "assets/config/cast.json", R"([{"slug":"hero","height":1.78}])");
     // Game modules construct paths at runtime; no JSON references this clip.
     const auto audio_path = project / "assets/audio/from_code.wav";
@@ -638,6 +641,8 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     REQUIRE_MSG(load(), error);
     REQUIRE(table.at("point_volume.frag.spv") == "local/volume.frag.spv");
     for (const auto* invalid : {
+        R"({"version":1,"stages":{},"tone_mappers":["project.missing"]})",
+        R"({"version":1,"stages":{},"tone_mappers":["gt7"]})",
         R"({"version":1,"stages":{},"programs":[1,1]})",
         R"({"version":1,"stages":{},"programs":[3]})",
         R"({"version":1,"version":1,"stages":{"point_volume.frag.spv":"local/volume.frag.spv"}})",
@@ -674,6 +679,11 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
         REQUIRE(!std::filesystem::exists(destination));
     }
     write_text_file(ship_files, R"({"files":["world/map.bin","config/mask.pgm"]})");
+    write_text_file(controls, R"({"schema":"nane.input_bindings","version":1,"actions":{},"controls_menu":["missing"]})");
+    REQUIRE(!nane::ship_project(project, destination, shipped, error));
+    REQUIRE_MSG(error.find("input_bindings.json") != std::string::npos, error);
+    REQUIRE(!std::filesystem::exists(destination));
+    write_text_file(controls, R"({"schema":"nane.input_bindings","version":1,"actions":{}})");
     const auto floor_path = project / "assets/starter/flat_plane/materials/grid_floor.nanematerial.json";
     auto floor_doc = nlohmann::json::parse(read_binary_file(floor_path));
     floor_doc["project_shader"] = "sample.finish";
@@ -689,7 +699,8 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     compiled["programs"] = {17};
     write_text_file(stages, compiled.dump());
     REQUIRE_MSG(nane::ship_project(project, destination, shipped, error), error);
-    for (const auto* file : {"assets/world/map.bin", "assets/config/mask.pgm"})
+    for (const auto* file : {"assets/world/map.bin", "assets/config/mask.pgm",
+                             "assets/config/custom.json", "assets/config/input_bindings.json"})
         REQUIRE(read_binary_file(project / file) == read_binary_file(destination / file));
     REQUIRE(read_binary_file(destination / "assets/shaders/local/volume.frag.spv") == read_binary_file(custom));
     REQUIRE(read_binary_file(destination / "assets/shaders/stages.json") == read_binary_file(stages));

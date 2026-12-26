@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace nane {
 
@@ -235,7 +236,18 @@ struct BindingConflict {
     float inner_deadzone,
     float outer_deadzone) noexcept;
 
-class HardwareGamepadBackend;
+class InputBackend;
+
+enum class WheelDirection : std::uint8_t { none, up, down, left, right };
+
+struct ProjectInputAction {
+    std::string id;
+    std::string label;
+    InputContext context = InputContext::gameplay;
+    ActionBinding binding{};
+    std::vector<InputKey> extra_keys;
+    WheelDirection wheel{};
+};
 
 class InputActionSystem final {
 public:
@@ -259,6 +271,20 @@ public:
     [[nodiscard]] const GamepadConfig& gamepad_config() const noexcept {
         return gamepad_config_;
     }
+
+    // Replaces the whole project map atomically. A missing menu uses the legacy
+    // controls page. An explicit menu orders built-in and project actions together.
+    [[nodiscard]] bool configure_actions(std::vector<ProjectInputAction> actions,
+        std::optional<std::vector<std::string>> menu, std::string& error);
+    [[nodiscard]] std::span<const ProjectInputAction> project_actions() const noexcept;
+    [[nodiscard]] const std::vector<std::string>* controls_menu() const noexcept;
+    [[nodiscard]] const ProjectInputAction* project_action(std::string_view id) const noexcept;
+    [[nodiscard]] bool set_binding(std::string_view id, ActionBinding binding) noexcept;
+    [[nodiscard]] ActionBinding binding(std::string_view id) const noexcept;
+    [[nodiscard]] bool action_down(std::string_view id) const noexcept;
+    [[nodiscard]] bool action_pressed(std::string_view id) const noexcept;
+    [[nodiscard]] bool action_released(std::string_view id) const noexcept;
+    [[nodiscard]] float action_value(std::string_view id) const noexcept;
 
     void reset_bindings_to_default() noexcept;
     void set_binding(InputAction action, ActionBinding binding) noexcept;
@@ -373,7 +399,8 @@ private:
     RumbleMotorState rumble_{};
     InputContext context_ = InputContext::gameplay;
     bool hardware_polling_enabled_ = false;
-    std::unique_ptr<HardwareGamepadBackend> hardware_backend_;
+    std::unique_ptr<InputBackend> backend_;
+    friend bool load_input_bindings_file(const std::filesystem::path&, InputActionSystem&, std::string&);
 };
 
 [[nodiscard]] bool save_input_bindings_file(

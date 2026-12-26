@@ -185,7 +185,11 @@ bool Renderer::set_lighting_settings(LightingSettings settings) noexcept {
     return state_->renderer.set_lighting_settings(settings);
 }
 
-ToneMapper Renderer::tone_mapper() const noexcept {
+std::span<const ToneMapper> Renderer::tone_mappers() const noexcept {
+    return state_->renderer.tone_mappers();
+}
+
+const ToneMapper& Renderer::tone_mapper() const noexcept {
     return state_->renderer.tone_mapper();
 }
 

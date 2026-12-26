@@ -11,6 +11,7 @@ target_sources(nane_engine PRIVATE
     game_ui_runtime.cpp
     gameplay_framework.cpp
     gameplay_session.cpp
+    gameplay_defaults.cpp
     input_actions.cpp
     localization.cpp
     navigation.cpp

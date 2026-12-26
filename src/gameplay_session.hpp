@@ -106,6 +106,18 @@ struct GameplayFrameInput {
     glm::vec2 mouse_wheel{0.0F};
 };
 
+struct MovementNoise {
+    struct Event {
+        float loudness;
+        float radius;
+        float cooldown;
+    };
+    Event jump{1.0F, 16.0F, 0.25F};
+    Event landing{1.25F, 20.0F, 0.25F};
+    Event run{0.85F, 14.0F, 0.35F};
+    float landing_threshold = 2.5F;
+};
+
 struct GameplayPlayerSetup {
     SceneNodeId custom_player_node{};
     bool disable_default_player_cube = false;
@@ -114,6 +126,8 @@ struct GameplayPlayerSetup {
     std::optional<glm::vec3> spawn_position{};
     std::optional<float> spawn_yaw_radians{};
     InputContext initial_input_context = InputContext::gameplay;
+    float spawn_distance = 5.0F;
+    MovementNoise noise{};
 };
 
 struct GameplayUpdateContext {
@@ -203,6 +217,9 @@ struct GameplayExtensionCallbacks {
 
 class GameplaySession final {
 public:
+    // Apply the project catalog once, before the native game supplies overrides.
+    [[nodiscard]] bool load_project_defaults(const SceneDocument& scene, std::string& error,
+                                             bool restarting = false);
     void set_player_setup(const GameplayPlayerSetup& setup);
     [[nodiscard]] const GameplayPlayerSetup& player_setup() const noexcept {
         return player_setup_;

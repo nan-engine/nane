@@ -105,6 +105,7 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "window.set_fullscreen",
     "debug.get_metrics", "debug.reset_metrics",
     "weather.get", "weather.set", "weather.simulate",
+    "render.set_tone_mapper",
     "render.set_exposure",
     "render.set_color_grading",
     "render.set_subsurface",
@@ -654,7 +655,7 @@ void append_performance_tools(Json& tools) {
         "render.set_tone_mapper", "Set tone mapper",
         "Select SDR display mapping after reconstruction; applies on the next frame.",
         object_schema(Json{{"mapper", Json{{"type", "string"},
-            {"enum", Json::array({"reinhard", "gt7"})}}}}, Json::array({"mapper"})),
+            {"description", "reinhard, gt7 or a registered project.<name>"}}}}, Json::array({"mapper"})),
         false, false, true));
     tools.push_back(tool_definition(
         "render.set_exposure", "Set scene exposure",
@@ -961,6 +962,12 @@ void append_performance_tools(Json& tools) {
     tools.push_back(tool_definition("window.set_fullscreen", "Set fullscreen Scene View",
         "Enter or leave fullscreen Scene View as with F11. Check fullscreen in editor.get_state after the window changes.",
         object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
+    tools.push_back(tool_definition(
+        "render.set_tone_mapper", "Set tone mapper",
+        "Select a built-in or project tone mapper. Save the scene in Edit mode to persist.",
+        object_schema(Json{{"mapper", Json{{"type", "string"},
+            {"description", "reinhard, gt7 or a registered project.<name>"}}}}, Json::array({"mapper"})),
+        false, false, true));
     tools.push_back(tool_definition("editor.weather.preview", "Preview scene weather",
         "Toggle cloud motion, rain and storms in Edit mode. Paused clouds stay visible and resume from the same wind position.",
         object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
@@ -3492,6 +3499,20 @@ void append_performance_tools(Json& tools) {
         }
         return true;
     };
+    if (name == "render.set_tone_mapper") {
+        if (arguments.size() != 1 || !arguments.contains("mapper") ||
+            !arguments["mapper"].is_string()) {
+            error = "Expected reinhard, gt7 or project.<name>";
+            return false;
+        }
+        const auto mapper = parse_tone_mapper(arguments["mapper"].get<std::string_view>());
+        if (!mapper) {
+            error = "Expected reinhard, gt7 or project.<name>";
+            return false;
+        }
+        command.type = McpCommandType::render_set_tone_mapper;
+        return copy_command_text(mapper->token(), command.text, error, "mapper");
+    }
     if (name == "render.set_exposure") {
         constexpr std::array<std::string_view, 7> numeric_fields{
             "compensation_ev", "minimum_ev", "maximum_ev", "low_percentile",
@@ -5691,17 +5712,16 @@ void append_performance_tools(Json& tools) {
     if (name == "render.set_tone_mapper") {
         if (arguments.size() != 1 || !arguments.contains("mapper") ||
             !arguments["mapper"].is_string()) {
-            error = "mapper must be reinhard or gt7";
+            error = "Expected reinhard, gt7 or project.<name>";
             return false;
         }
         const auto mapper = parse_tone_mapper(arguments["mapper"].get<std::string_view>());
         if (!mapper) {
-            error = "mapper must be reinhard or gt7";
+            error = "Expected reinhard, gt7 or project.<name>";
             return false;
         }
         command.type = McpCommandType::render_set_tone_mapper;
-        command.value = static_cast<std::uint32_t>(*mapper);
-        return true;
+        return copy_command_text(mapper->token(), command.text, error, "mapper");
     }
     if (name == "render.set_exposure") {
         constexpr std::array<std::string_view, 7> numeric_fields{

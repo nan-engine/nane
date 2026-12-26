@@ -1,6 +1,9 @@
 #ifndef NANE_DISPLAY_MAPPING
 #define NANE_DISPLAY_MAPPING
 #include "gt7_tone_mapping.glsl"
+#ifdef NANE_PROJECT_TONE_MAPPERS
+#include "nane_tone_mappers.glsl"
+#endif
 
 layout(std430, set = 0, binding = 6) readonly buffer ExposureState
 {
@@ -80,6 +83,12 @@ vec3 displayMapping(
     const float exposure = exposureMode == 1u ? safeAuto : fixedExposure;
     if (any(isnan(radiance)) || any(isinf(radiance))) radiance = vec3(0.0);
     radiance = max(radiance, vec3(0.0)) * exposure;
+#ifdef NANE_PROJECT_TONE_MAPPERS
+    if (mapper >= 3u) {
+        vec3 mapped = naneProjectToneMap(mapper, radiance);
+        radiance = any(isnan(mapped)) || any(isinf(mapped)) ? vec3(0.0) : clamp(mapped, 0.0, 1.0);
+    } else
+#endif
     if (mapper == 2u) {
         // Calibrate the engine's 0.18 middle grey to GT7's 250-nit SDR scale
         // (reference framebuffer unit = 100 nits), before the reference curve.

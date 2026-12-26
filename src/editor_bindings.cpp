@@ -1,4 +1,5 @@
 #include "editor_bindings.hpp"
+#include "gameplay_defaults.hpp"
 #include "editor_components.hpp"
 #include "editor_panels.hpp"
 #include "asset_browser.hpp"
@@ -639,7 +640,7 @@ bool BindingEditor::choose_audio(AudioSourceComponent& source) const {
 }
 
 bool BindingEditor::draw(Renderer& renderer, AudioEngine* audio, const AssetEntry* selection,
-                         std::string_view model) {
+                         std::string_view model, SceneUuid selected_node) {
     const bool local = !model.empty();
     auto& page = local ? model_ : project_;
     const bool other = local && page.target != model;
@@ -684,6 +685,27 @@ bool BindingEditor::draw(Renderer& renderer, AudioEngine* audio, const AssetEntr
     if (!local) edit_schemas(picked ? selection : nullptr);
     auto& entries = page.draft.at("slots");
     const auto* clips = local ? renderer.find_model_animations(model) : nullptr;
+    if (!local && ImGui::TreeNode("Built-in gameplay settings")) {
+        ImGui::TextWrapped("Add missing settings, then Save slots and restart Play. Native game code can override defaults.");
+        const auto focus_group = [&](const char* prefix) {
+            page.first = 0;
+            page.filter.fill(0);
+            std::memcpy(page.filter.data(), prefix, std::strlen(prefix));
+        };
+        if (selected_node && ImGui::Button("Use selected object as player and spawn")) {
+            entries["nane.player.node"] = {{"type","text"},{"value",format_scene_uuid(selected_node)}};
+            page.dirty = true;
+            focus_group("nane.player.");
+        }
+        for (const auto* prefix : {"nane.player.", "nane.movement.", "nane.camera.",
+                                   "nane.animation.", "nane.noise.", "nane.ui."}) {
+            if (ImGui::Button(prefix)) {
+                page.dirty |= add_gameplay_defaults(entries, prefix);
+                focus_group(prefix);
+            }
+        }
+        ImGui::TreePop();
+    }
     if (ImGui::TreeNodeEx("Add slot",entries.empty()? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
         if (local && !page.metadata.skinned) {
             int choice = std::max(0,page.kind-1);
@@ -753,7 +775,7 @@ bool BindingEditor::draw(Renderer& renderer, AudioEngine* audio, const AssetEntr
             else if (type=="animation") ImGui::TextWrapped("Select a compatible .naneanim clip in Assets.");
             else if (type=="texture") ImGui::TextWrapped("Select a .nanetexture.json map in Assets.");
             else if (type=="material") ImGui::TextWrapped("Select a .nanematerial.json file in Assets.");
-            else ImGui::TextWrapped("Select a matching %s file in Assets.",type.data());
+            else ImGui::TextWrapped("Select a matching %.*s file in Assets.",int(type.size()),type.data());
         }
         ImGui::BeginDisabled(!*page.name.data() || entries.contains(page.name.data()) ||
                              entries.size() >= 16384 || (needs_asset && !compatible));

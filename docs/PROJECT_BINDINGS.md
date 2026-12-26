@@ -1,6 +1,6 @@
 # Project bindings
 
-The engine loads project data under the project's own `assets/` directory. Two open projects have separate catalogs. New games can start without either catalog. For this SDK update, rebuild older native game modules and C++ component providers once against ABI 28 and the matching CRT.
+The engine loads project data under the project's own `assets/` directory. Two open projects have separate catalogs. New games can start without either catalog. For this SDK update, rebuild older native game modules and C++ component providers once against ABI 29 and the matching CRT.
 
 ## Choose the editing scope
 
@@ -14,6 +14,40 @@ The engine loads project data under the project's own `assets/` directory. Two o
 | Custom native behaviour | Project module or V2 plugin | Build that module or plugin and reopen the project. |
 
 Use Edit mode for authoring. Without a selection, **Project bindings** is available in the Inspector. **Reload** discards an unsaved catalog draft only when the button explicitly says so. A catalog save checks for concurrent disk edits. After an external change, reload before editing again. The editor checks paths and model compatibility before publishing a replacement. Keep the original cooked model, animation files and imported materials. Removing an override restores their data.
+
+## Configure the standard player
+
+In **Inspector → Bindings → Project bindings → Built-in gameplay settings**, choose a group to add its missing slots and filter the Inspector to that group. **Save slots** and restart Play. Selecting a scene object first also offers **Use selected object as player and spawn**. Save the scene so the object's UUID persists. The active scene must contain that object. Remove the node slot when switching to a different scene with its own native player selection.
+
+| Prefix | Controls |
+| --- | --- |
+| `nane.player.` | Scene UUID, animated controller, default cube and spawn distance from camera |
+| `nane.movement.` | Speeds, gravity, turning, capsule dimensions, step and slope limits |
+| `nane.camera.` | Mouse look, distance, target height, pitch in radians and collision probe |
+| `nane.animation.` | Standard controller clip names, looping, root motion, rates, thresholds and timing |
+| `nane.noise.` | Per-event hearing radius, loudness, cooldown in seconds and landing threshold. Zero radius disables an event. This affects NPC perception independently of audio playback. |
+| `nane.ui.` | Title, subtitle, main menu, pause, HUD, crosshair, markers, subtitles and FPS |
+
+These apply to the built-in controllers. Both hosts load them before the game module. In C++, copy `session.player_setup()` before overriding individual values with `set_player_setup`. Supplying an entirely new setup replaces those values. A custom controller or overlay consumes its own project slots. Catalog validation checks ranges and related limits together.
+
+## Author input and the controls menu
+
+In **Audio & Input → Input Actions & Gamepad → Project actions**, create an ID, choose a context, assign keys, extra keys, a mouse wheel direction or gamepad button. Use **Settings menu** to order project and built-in actions together. Press **Save Bindings** to persist the editor's configuration in `assets/config/input_bindings.json`. Restart the standalone game to read changes. Settings made from the game's controls page last for that session.
+
+```json
+{
+  "schema": "nane.input_bindings",
+  "version": 1,
+  "actions": {},
+  "project_actions": {
+    "inspect": {"label":"Inspect", "context":"gameplay", "primary_key":"b"},
+    "advance": {"label":"Next item", "wheel":"up", "extra_keys":["y"]}
+  },
+  "controls_menu": ["move_forward", "inspect", "advance"]
+}
+```
+
+The four contexts are `gameplay`, `ui`, `cutscene` and `secondary`. In the standard settings UI, Tab advances to the next page. A project action named `nane.ui.next_tab` in the UI context replaces this shortcut. Omit `controls_menu` to retain the standard list. Up to 1024 project actions can coexist with standard actions. IDs must be distinct from the built-ins. Query `action_down(id)`, `action_pressed(id)`, `action_released(id)` and `action_value(id)` through the host's input system. Use the current binding to display a prompt. A new input mapping can drive existing behavior immediately. Implement genuinely new behavior in a project controller, component or plugin.
 
 ## Create a project catalog
 
@@ -139,6 +173,29 @@ See [NaneMaterial](../shaders/project_material_api.glsl). Read `worldPosition`, 
 The compiler records the sorted program numbers in `programs` and the stage overrides under `nane_materials/` in `assets/shaders/stages.json`. Remove material references before retiring a slot. Rebuilding with no slots detaches the generated overrides and keeps the source and binary files. Avoid reusing a number for a different program.
 
 Projects that own a `surface_shader` family or individual model stages must integrate the hook in their own compiler. Load `script = runpy.run_path(str(sdk / "scripts/compile_project_shaders.py"))`, read `slots = script["material_slots"](project)` and call `script["material_header"](project, scratch, slots)` with existing source files and a temporary include directory. Pass `-DNANE_PROJECT_MATERIALS=1` and include the temporary, project shader and SDK shader directories for every applicable model fragment variant. Publish `list(slots)` as `programs` alongside the validated binaries. The generic `--materials` command refuses to replace custom model stages.
+
+## Project tone mappers
+
+Put each curve in one project file such as `shaders/tone_mappers/soft.glsl`. The basename uses one to 55 lowercase ASCII letters, digits, underscores or hyphens. Each file declares a single entry function.
+
+```glsl
+vec3 NANE_TONE_MAP(vec3 rgb) {
+    return rgb / (vec3(1.0) + rgb);
+}
+```
+
+The input is nonnegative linear HDR after exposure. Return display-linear SDR RGB before grading and sRGB encoding. The renderer clamps to [0, 1] and rejects nonfinite results. Give helper symbols unique names. Use include guards and a different extension such as `.inc` for shared code.
+
+```powershell
+python -B scripts/compile_project_shaders.py $project --tone-mappers
+python -B scripts/compile_project_shaders.py $project --check
+```
+
+The compiler collects up to 256 curves, builds all eight display stages, validates SPIR-V and publishes the sorted registry in `assets/shaders/stages.json`. It refuses to replace manually mapped display stages. Migrate those overrides first. Other stage mappings are preserved. Reopen the game or editor after building new GLSL. Switching among compiled curves uses the existing pipeline.
+
+Select **Tone mapper → project.soft** and save the scene. The JSON field `"tone_mapper":"project.soft"` stores the name independently of the library's numeric order. The command-line override is `--tone-mapper project.soft`. The editor MCP response to `editor.get_state` includes `tone_mappers`. Call `render.set_tone_mapper` with `{"mapper":"project.soft"}`, then `editor.scene.save` in Edit mode. The standalone runtime command changes only the current session.
+
+Reassign any scenes that use a removed curve. Run `--tone-mappers` to update the remaining set or `--clear-tone-mappers` to detach all generated mappings without deleting files. Ship rejects unregistered selections and incomplete libraries.
 
 ## Project shaders
 

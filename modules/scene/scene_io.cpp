@@ -994,8 +994,7 @@ bool save_scene_file(
         metadata["lod_fade"] = token;
     }
     if (scene.tone_mapper) {
-        if (*scene.tone_mapper != ToneMapper::reinhard &&
-            *scene.tone_mapper != ToneMapper::gt7) {
+        if (scene.tone_mapper->token().empty()) {
             error = "Scene tone mapper is invalid.";
             return false;
         }

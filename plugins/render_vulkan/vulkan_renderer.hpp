@@ -171,7 +171,8 @@ public:
     [[nodiscard]] std::uint32_t gpu_grass_instances() const noexcept { return gpu_grass_instances_; }
     [[nodiscard]] float gpu_grass_wind_seconds() const noexcept { return glm::abs(gpu_grass_wind_seconds_); }
     [[nodiscard]] bool set_lighting_settings(LightingSettings settings) noexcept;
-    [[nodiscard]] ToneMapper tone_mapper() const noexcept { return tone_mapper_; }
+    [[nodiscard]] const ToneMapper& tone_mapper() const noexcept { return tone_mappers_[tone_mapper_index_ - 1]; }
+    [[nodiscard]] std::span<const ToneMapper> tone_mappers() const noexcept { return tone_mappers_; }
     [[nodiscard]] DepthPrepass depth_prepass() const noexcept { return depth_prepass_; }
     [[nodiscard]] bool wireframe_supported() const noexcept {
 #if NANE_EDITOR_ENABLED
@@ -237,9 +238,13 @@ public:
     // Display mapping runs after temporal reconstruction, so switching it does
     // not invalidate scene-linear history or touch any in-flight resources.
     [[nodiscard]] bool set_tone_mapper(ToneMapper mapper) noexcept {
-        if (mapper != ToneMapper::reinhard && mapper != ToneMapper::gt7) return false;
-        tone_mapper_ = mapper;
-        return true;
+        for (std::size_t i = 0; i < tone_mappers_.size(); ++i) {
+            if (mapper == tone_mappers_[i]) {
+                tone_mapper_index_ = static_cast<std::uint32_t>(i + 1);
+                return true;
+            }
+        }
+        return false;
     }
     [[nodiscard]] const ExposureSettings& exposure_settings() const noexcept {
         return exposure_settings_;
@@ -1151,7 +1156,8 @@ private:
     std::uint64_t shelter_scene_ = 0;
     LightingSettings lighting_settings_{};
     SolarOrbit solar_orbit_{};
-    ToneMapper tone_mapper_ = ToneMapper::reinhard;
+    std::vector<ToneMapper> tone_mappers_{ToneMapper::reinhard, ToneMapper::gt7};
+    std::uint32_t tone_mapper_index_ = 1;
     ExposureSettings exposure_settings_{};
     float vertical_fov_degrees_ = camera_vertical_fov;
     float camera_exposure_offset_ev_ = 0.0F;

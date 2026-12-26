@@ -4,6 +4,8 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
+#include <set>
 #include <cmath>
 #include <fstream>
 #include <system_error>
@@ -465,6 +467,183 @@ private:
 #endif
 };
 
+namespace {
+constexpr std::array<std::string_view,5> wheel_names{"none","up","down","left","right"};
+
+struct ProjectLatch {
+    ActionBinding original{};
+    bool physical{}, pending_down{}, pending_up{}, down{}, pressed{}, released{};
+    float value{};
+
+    void record(bool held) noexcept {
+        if (physical == held) return;
+        physical = held;
+        (held ? pending_down : pending_up) = true;
+    }
+};
+
+bool valid_input_binding(const ActionBinding& b) noexcept {
+    return b.primary_key < InputKey::count && b.secondary_key < InputKey::count &&
+           b.gamepad_button < GamepadButton::count;
+}
+
+float wheel_step(WheelDirection direction, glm::vec2 wheel) noexcept {
+    switch (direction) {
+    case WheelDirection::up: return std::max(0.F, wheel.y);
+    case WheelDirection::down: return std::max(0.F, -wheel.y);
+    case WheelDirection::left: return std::max(0.F, -wheel.x);
+    case WheelDirection::right: return std::max(0.F, wheel.x);
+    default: return 0.F;
+    }
+}
+
+bool includes_key(const ProjectInputAction& action, InputKey key) noexcept {
+    return action.binding.primary_key == key || action.binding.secondary_key == key ||
+        std::ranges::find(action.extra_keys,key) != action.extra_keys.end();
+}
+
+template<class Active>
+bool any_key(const ProjectInputAction& action, const Active& active) noexcept {
+    return active(action.binding.primary_key) || active(action.binding.secondary_key) ||
+        std::ranges::any_of(action.extra_keys, active);
+}
+} // namespace
+
+class InputBackend final {
+public:
+    HardwareGamepadBackend hardware;
+    std::vector<ProjectInputAction> actions;
+    std::vector<ProjectLatch> states;
+    std::optional<std::vector<std::string>> menu;
+    std::optional<std::array<ActionBinding, input_action_count>> defaults;
+
+    std::size_t index(std::string_view id) const noexcept {
+        const auto it = std::ranges::lower_bound(actions,id,{},&ProjectInputAction::id);
+        return it != actions.end() && it->id == id ? static_cast<std::size_t>(it-actions.begin()) : actions.size();
+    }
+};
+
+std::span<const ProjectInputAction> InputActionSystem::project_actions() const noexcept {
+    if (!backend_) return {};
+    return backend_->actions;
+}
+const std::vector<std::string>* InputActionSystem::controls_menu() const noexcept {
+    return backend_ && backend_->menu ? &*backend_->menu : nullptr;
+}
+const ProjectInputAction* InputActionSystem::project_action(std::string_view id) const noexcept {
+    if (!backend_) return nullptr;
+    const auto i = backend_->index(id);
+    return i < backend_->actions.size() ? &backend_->actions[i] : nullptr;
+}
+
+bool InputActionSystem::configure_actions(std::vector<ProjectInputAction> actions,
+    std::optional<std::vector<std::string>> menu, std::string& error) {
+    error.clear();
+    if (!backend_ || actions.size() > 1024 || (menu && menu->size() > actions.size()+input_action_count)) {
+        error = "Invalid action count or controls menu size.";
+        return false;
+    }
+    std::ranges::sort(actions,{},&ProjectInputAction::id);
+    std::vector<ProjectLatch> states;
+    states.reserve(actions.size());
+    std::string_view previous;
+    for (const auto& action : actions) {
+        if (action.id.empty() || action.id.size()>127 || action.id == previous ||
+            action.id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != std::string::npos ||
+            parse_input_action(action.id) || action.label.size()>192 || action.label.find('\0')!=std::string::npos ||
+            action.context > InputContext::secondary || action.wheel > WheelDirection::right ||
+            !valid_input_binding(action.binding) || action.extra_keys.size()>input_key_count) {
+            error = "Invalid, duplicate or reserved project action: " + action.id;
+            return false;
+        }
+        std::bitset<input_key_count> seen;
+        for (const auto key : action.extra_keys) {
+            if (key == InputKey::none || key >= InputKey::count || seen[static_cast<std::size_t>(key)]) {
+                error = "Invalid or duplicate extra key for " + action.id;
+                return false;
+            }
+            seen.set(static_cast<std::size_t>(key));
+        }
+        previous = action.id;
+        states.push_back({.original=action.binding});
+    }
+    if (menu) {
+        std::set<std::string_view> ids;
+        for (const auto& id : *menu) {
+            if (!ids.insert(id).second || (!parse_input_action(id) &&
+                !std::ranges::binary_search(actions, id, {}, &ProjectInputAction::id))) {
+                error = "Duplicate or unknown controls menu entry: " + id;
+                return false;
+            }
+        }
+    }
+    backend_->actions = std::move(actions);
+    backend_->states = std::move(states);
+    backend_->menu = std::move(menu);
+    return true;
+}
+
+bool InputActionSystem::set_binding(std::string_view id, ActionBinding next) noexcept {
+    if (!backend_ || !valid_input_binding(next)) return false;
+    if (next.primary_key == next.secondary_key) next.secondary_key = InputKey::none;
+    const auto i = backend_->index(id);
+    if (i == backend_->actions.size()) {
+        const auto builtin = parse_input_action(id);
+        if (!builtin) return false;
+        set_binding(*builtin,next);
+        return true;
+    }
+    auto& action = backend_->actions[i];
+    action.binding = next;
+    auto& state = backend_->states[i];
+    state = ProjectLatch{.original=state.original};
+    state.physical = any_key(action,[&](InputKey key) { return keys_down_[static_cast<std::size_t>(key)]; }) ||
+                     filtered_gamepad_.button_down(next.gamepad_button);
+    return true;
+}
+
+ActionBinding InputActionSystem::binding(std::string_view id) const noexcept {
+    if (const auto* a = project_action(id)) return a->binding;
+    if (const auto builtin = parse_input_action(id)) return binding(*builtin);
+    return {};
+}
+
+bool InputActionSystem::action_down(std::string_view id) const noexcept {
+    if (backend_) {
+        const auto i = backend_->index(id);
+        if (i < backend_->states.size()) return backend_->states[i].down;
+    }
+    const auto builtin = parse_input_action(id);
+    return builtin ? action_down(*builtin) : false;
+}
+
+bool InputActionSystem::action_pressed(std::string_view id) const noexcept {
+    if (backend_) {
+        const auto i = backend_->index(id);
+        if (i < backend_->states.size()) return backend_->states[i].pressed;
+    }
+    const auto builtin = parse_input_action(id);
+    return builtin ? action_pressed(*builtin) : false;
+}
+
+bool InputActionSystem::action_released(std::string_view id) const noexcept {
+    if (backend_) {
+        const auto i = backend_->index(id);
+        if (i < backend_->states.size()) return backend_->states[i].released;
+    }
+    const auto builtin = parse_input_action(id);
+    return builtin ? action_released(*builtin) : false;
+}
+
+float InputActionSystem::action_value(std::string_view id) const noexcept {
+    if (backend_) {
+        const auto i = backend_->index(id);
+        if (i < backend_->states.size()) return backend_->states[i].value;
+    }
+    const auto builtin = parse_input_action(id);
+    return builtin ? action_value(*builtin) : 0.F;
+}
+
 std::string_view to_token(const InputContext context) noexcept {
     switch (context) {
     case InputContext::gameplay: return "gameplay";
@@ -606,7 +785,7 @@ glm::vec2 apply_radial_deadzone(
 }
 
 InputActionSystem::InputActionSystem()
-    : hardware_backend_(std::make_unique<HardwareGamepadBackend>()) {
+    : backend_(std::make_unique<InputBackend>()) {
     reset_bindings_to_default();
 }
 
@@ -617,8 +796,8 @@ InputActionSystem& InputActionSystem::operator=(InputActionSystem&&) noexcept =
 
 void InputActionSystem::set_hardware_polling_enabled(
     const bool enabled) noexcept {
-    if (hardware_polling_enabled_ && !enabled && hardware_backend_) {
-        hardware_backend_->stop_rumble();
+    if (hardware_polling_enabled_ && !enabled && backend_) {
+        backend_->hardware.stop_rumble();
     }
     hardware_polling_enabled_ = enabled;
 }
@@ -641,8 +820,11 @@ void InputActionSystem::set_gamepad_config(
 
 void InputActionSystem::reset_bindings_to_default() noexcept {
     for (std::size_t i = 0U; i < input_action_count; ++i) {
-        bindings_[i] = action_table[i].default_binding;
+        set_binding(static_cast<InputAction>(i), backend_ && backend_->defaults ?
+            (*backend_->defaults)[i] : action_table[i].default_binding);
     }
+    if (backend_) for (std::size_t i=0;i<backend_->actions.size();++i)
+        (void)set_binding(backend_->actions[i].id, backend_->states[i].original);
 }
 
 void InputActionSystem::set_binding(
@@ -735,6 +917,12 @@ void InputActionSystem::set_key_down(
         last_pressed_key_ = key;
     }
     keys_down_[idx] = down;
+    if (backend_) for (std::size_t i=0;i<backend_->actions.size();++i) {
+        const auto& action = backend_->actions[i];
+        if (!includes_key(action,key)) continue;
+        const bool held = any_key(action,[&](InputKey k) { return keys_down_[static_cast<std::size_t>(k)]; });
+        backend_->states[i].record(held || filtered_gamepad_.button_down(action.binding.gamepad_button));
+    }
     for (std::size_t i = 0; i < bindings_.size(); ++i) {
         const ActionBinding& bind = bindings_[i];
         if (bind.primary_key == key || bind.secondary_key == key) {
@@ -805,6 +993,13 @@ void InputActionSystem::release_all() noexcept {
 
 void InputActionSystem::clear_action_latches() noexcept {
     key_presses_.reset();
+    if (backend_) for (std::size_t i=0;i<backend_->actions.size();++i) {
+        const auto& a = backend_->actions[i];
+        auto& s = backend_->states[i];
+        s = ProjectLatch{.original=s.original};
+        s.physical = filtered_gamepad_.button_down(a.binding.gamepad_button) ||
+            any_key(a,[&](InputKey k) { return keys_down_[static_cast<std::size_t>(k)]; });
+    }
     action_down_.fill(false);
     action_pressed_.fill(false);
     action_released_.fill(false);
@@ -837,9 +1032,9 @@ void InputActionSystem::begin_frame(const float delta_seconds) noexcept {
                     gamepad_button_bit(GamepadButton::right_trigger);
             }
         }
-    } else if (hardware_polling_enabled_ && hardware_backend_) {
+    } else if (hardware_polling_enabled_ && backend_) {
         raw_gamepad_ =
-            hardware_backend_->poll(dt, gamepad_config_.trigger_threshold);
+            backend_->hardware.poll(dt, gamepad_config_.trigger_threshold);
     } else {
         raw_gamepad_ = {};
     }
@@ -875,6 +1070,7 @@ void InputActionSystem::begin_frame(const float delta_seconds) noexcept {
         previous_gamepad_buttons_ = 0U;
     }
 
+    mouse_wheel_ = std::exchange(pending_wheel_, glm::vec2(0.0F));
     const auto key_active = [this](const InputKey key) noexcept {
         const auto idx = static_cast<std::size_t>(key);
         return key != InputKey::none && idx < input_key_count &&
@@ -912,6 +1108,23 @@ void InputActionSystem::begin_frame(const float delta_seconds) noexcept {
             : 0.0F;
     }
 
+    if (backend_) for (std::size_t i=0;i<backend_->actions.size();++i) {
+        const auto& a = backend_->actions[i];
+        auto& s = backend_->states[i];
+        const bool active = a.context == context_;
+        const auto button = a.binding.gamepad_button;
+        const bool keys = any_key(a,key_active);
+        const bool pad = filtered_gamepad_.button_down(button);
+        const float wheel = wheel_step(a.wheel,mouse_wheel_);
+        s.record(keys || pad);
+        // Consecutive wheel events are distinct impulses even without a blank frame.
+        s.down = active && (s.physical || wheel>0.F);
+        s.pressed = active && (s.pending_down || wheel>0.F);
+        s.released = active && (s.pending_up || (wheel>0.F && !s.physical));
+        const bool digital = keys || (pad && !is_analog_trigger(button));
+        s.value = active ? std::max(wheel,digital ? 1.F : std::clamp(analog_trigger_value(button),0.F,1.F)) : 0.F;
+        s.pending_down = s.pending_up = false;
+    }
     pending_pressed_.fill(false);
     pending_released_.fill(false);
     keys_pulsed_.fill(false);
@@ -969,7 +1182,6 @@ void InputActionSystem::begin_frame(const float delta_seconds) noexcept {
     pending_mouse_dx_ = 0.0F;
     pending_mouse_dy_ = 0.0F;
     key_presses_ = std::exchange(pending_key_presses_, {});
-    mouse_wheel_ = std::exchange(pending_wheel_, glm::vec2(0.0F));
 
     ui_nav_step_ = {0.0F, 0.0F};
     if (context_ == InputContext::ui) {
@@ -1083,10 +1295,10 @@ void InputActionSystem::stop_rumble() noexcept {
 void InputActionSystem::push_hardware_rumble(
     const float low_freq,
     const float high_freq) noexcept {
-    if (!hardware_polling_enabled_ || !hardware_backend_) {
+    if (!hardware_polling_enabled_ || !backend_) {
         return;
     }
-    hardware_backend_->set_rumble(low_freq, high_freq);
+    backend_->hardware.set_rumble(low_freq, high_freq);
 }
 
 bool save_input_bindings_file(
@@ -1118,7 +1330,7 @@ bool save_input_bindings_file(
         };
     }
     const GamepadConfig& gp = system.gamepad_config();
-    const Json doc{
+    Json doc{
         {"schema", bindings_schema},
         {"version", bindings_schema_version},
         {"gamepad",
@@ -1133,19 +1345,30 @@ bool save_input_bindings_file(
         {"actions", std::move(actions_json)},
     };
 
-    const std::filesystem::path temp_path =
-        file_path.string() + ".tmp";
+    for (const auto& action : system.project_actions()) {
+        auto& entry = doc["project_actions"][action.id];
+        entry = {{"label",action.label}, {"context",to_token(action.context)},
+                 {"primary_key",to_token(action.binding.primary_key)},
+                 {"secondary_key",to_token(action.binding.secondary_key)},
+                 {"gamepad_button",to_token(action.binding.gamepad_button)},
+                 {"wheel",wheel_names[static_cast<std::size_t>(action.wheel)]}};
+        for (const auto key : action.extra_keys) entry["extra_keys"].push_back(to_token(key));
+    }
+    if (const auto* menu = system.controls_menu()) doc["controls_menu"] = *menu;
+    const auto serialized = doc.dump(2) + "\n";
+    if (serialized.size() > 1024ULL * 1024ULL) { error = "Input bindings exceed 1 MiB."; return false; }
+    auto temp_path = file_path;
+    temp_path += ".tmp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     {
-        std::ofstream out(temp_path, std::ios::binary | std::ios::trunc);
+        std::ofstream out(temp_path, std::ios::binary | std::ios::noreplace);
         if (!out) {
             error = "Unable to open temporary input bindings file for writing.";
             return false;
         }
-        const std::string serialized = doc.dump(2) + "\n";
         out.write(
             serialized.data(),
             static_cast<std::streamsize>(serialized.size()));
-        out.flush();
+        out.close();
         if (!out) {
             error = "Failed to flush temporary input bindings file.";
             std::filesystem::remove(temp_path, fs_err);
@@ -1172,6 +1395,51 @@ bool save_input_bindings_file(
     return true;
 }
 
+namespace {
+bool read_binding(const Json& entry, ActionBinding& bind, std::string& error) {
+    if (entry.contains("primary_key")) {
+        if (!entry["primary_key"].is_string()) {
+            error = "primary_key must be a string.";
+            return false;
+        }
+        const auto k = parse_input_key(
+            entry["primary_key"].get<std::string_view>());
+        if (!k) {
+            error = "Unknown primary_key token.";
+            return false;
+        }
+        bind.primary_key = *k;
+    }
+    if (entry.contains("secondary_key")) {
+        if (!entry["secondary_key"].is_string()) {
+            error = "secondary_key must be a string.";
+            return false;
+        }
+        const auto k = parse_input_key(
+            entry["secondary_key"].get<std::string_view>());
+        if (!k) {
+            error = "Unknown secondary_key token.";
+            return false;
+        }
+        bind.secondary_key = *k;
+    }
+    if (entry.contains("gamepad_button")) {
+        if (!entry["gamepad_button"].is_string()) {
+            error = "gamepad_button must be a string.";
+            return false;
+        }
+        const auto b = parse_gamepad_button(
+            entry["gamepad_button"].get<std::string_view>());
+        if (!b) {
+            error = "Unknown gamepad_button token.";
+            return false;
+        }
+        bind.gamepad_button = *b;
+    }
+    return true;
+}
+} // namespace
+
 bool load_input_bindings_file(
     const std::filesystem::path& file_path,
     InputActionSystem& system,
@@ -1192,10 +1460,19 @@ bool load_input_bindings_file(
         error = "Unable to open input bindings file.";
         return false;
     }
-    const Json doc = Json::parse(in, nullptr, false);
-    if (doc.is_discarded() || !doc.is_object() ||
-        doc.value("schema", std::string{}) != bindings_schema ||
-        doc.value("version", 0U) != bindings_schema_version ||
+    bool malformed = false;
+    std::vector<std::set<std::string>> keys;
+    const Json doc = Json::parse(in,[&](int depth,Json::parse_event_t event,Json& item) {
+        if (depth>8) { malformed = true; return false; }
+        if (event == Json::parse_event_t::object_start) keys.emplace_back();
+        if (event == Json::parse_event_t::object_end && !keys.empty()) keys.pop_back();
+        if (event == Json::parse_event_t::key && (keys.empty() || !keys.back().insert(item.get<std::string>()).second))
+            malformed = true;
+        return true;
+    },false);
+    if (malformed || doc.is_discarded() || !doc.is_object() ||
+        !doc.contains("schema") || !doc["schema"].is_string() || doc["schema"].get<std::string_view>() != bindings_schema ||
+        !doc.contains("version") || doc["version"] != bindings_schema_version ||
         !doc.contains("actions") || !doc["actions"].is_object()) {
         error = "Invalid input bindings JSON schema or version.";
         return false;
@@ -1213,48 +1490,58 @@ bool load_input_bindings_file(
             return false;
         }
         ActionBinding bind = staged[static_cast<std::size_t>(*parsed_action)];
-        if (entry.contains("primary_key")) {
-            if (!entry["primary_key"].is_string()) {
-                error = "primary_key must be a string.";
-                return false;
-            }
-            const auto k = parse_input_key(
-                entry["primary_key"].get<std::string_view>());
-            if (!k) {
-                error = "Unknown primary_key token.";
-                return false;
-            }
-            bind.primary_key = *k;
-        }
-        if (entry.contains("secondary_key")) {
-            if (!entry["secondary_key"].is_string()) {
-                error = "secondary_key must be a string.";
-                return false;
-            }
-            const auto k = parse_input_key(
-                entry["secondary_key"].get<std::string_view>());
-            if (!k) {
-                error = "Unknown secondary_key token.";
-                return false;
-            }
-            bind.secondary_key = *k;
-        }
-        if (entry.contains("gamepad_button")) {
-            if (!entry["gamepad_button"].is_string()) {
-                error = "gamepad_button must be a string.";
-                return false;
-            }
-            const auto b = parse_gamepad_button(
-                entry["gamepad_button"].get<std::string_view>());
-            if (!b) {
-                error = "Unknown gamepad_button token.";
-                return false;
-            }
-            bind.gamepad_button = *b;
-        }
+        if (!read_binding(entry,bind,error)) return false;
         staged[static_cast<std::size_t>(*parsed_action)] = bind;
     }
 
+    std::vector<ProjectInputAction> actions;
+    if (doc.contains("project_actions")) {
+        const auto& entries = doc.at("project_actions");
+        if (!entries.is_object() || entries.size()>1024) {
+            error = "Expected a project_actions object with up to 1024 actions.";
+            return false;
+        }
+        for (const auto& [id, entry] : entries.items()) {
+            error = "Invalid project action: " + id;
+            if (!entry.is_object()) return false;
+            for (const auto& field : entry.items()) {
+                const auto& key = field.key();
+                if (key == "extra_keys") continue;
+                if ((key != "label" && key != "context" && key != "wheel" && key != "primary_key" &&
+                     key != "secondary_key" && key != "gamepad_button") || !field.value().is_string()) return false;
+            }
+            ProjectInputAction a;
+            a.id = id;
+            a.label = entry.value("label",std::string{});
+            const auto context = parse_input_context(entry.value("context",std::string("gameplay")));
+            if (!context || !read_binding(entry,a.binding,error)) return false;
+            a.context = *context;
+            const auto wheel = std::ranges::find(wheel_names,entry.value("wheel",std::string("none")));
+            if (wheel == wheel_names.end()) return false;
+            a.wheel = static_cast<WheelDirection>(wheel-wheel_names.begin());
+            if (entry.contains("extra_keys")) {
+                const auto& extra = entry.at("extra_keys");
+                if (!extra.is_array() || extra.size()>input_key_count) return false;
+                for (const auto& token : extra) {
+                    if (!token.is_string()) return false;
+                    const auto key = parse_input_key(token.get<std::string_view>());
+                    if (!key) return false;
+                    a.extra_keys.push_back(*key);
+                }
+            }
+            actions.push_back(std::move(a));
+        }
+    }
+    std::optional<std::vector<std::string>> menu;
+    if (doc.contains("controls_menu")) {
+        error = "Invalid controls menu.";
+        if (!doc["controls_menu"].is_array() || doc["controls_menu"].size()>input_action_count+actions.size()) return false;
+        menu.emplace();
+        for (const auto& id : doc["controls_menu"]) {
+            if (!id.is_string()) return false;
+            menu->push_back(id.get<std::string>());
+        }
+    }
     GamepadConfig gp = system.gamepad_config();
     if (doc.contains("gamepad")) {
         if (!doc["gamepad"].is_object()) {
@@ -1288,6 +1575,8 @@ bool load_input_bindings_file(
         }
     }
 
+    if (!system.configure_actions(std::move(actions), std::move(menu), error)) return false;
+    system.backend_->defaults = staged;
     for (std::size_t i = 0U; i < input_action_count; ++i) {
         system.set_binding(static_cast<InputAction>(i), staged[i]);
     }

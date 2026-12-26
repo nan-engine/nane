@@ -2,6 +2,7 @@
 #include "editor_panels.hpp"
 #include "editor_components.hpp"
 #include "editor_animation_controller.hpp"
+#include "editor_input_actions.hpp"
 #ifdef NANE_TEAM_UI
 #include "drop.hpp"
 #endif
@@ -223,6 +224,7 @@ struct AudioInputUiState {
         gamepad_button,
     };
 
+    ProjectActionEditor project_actions;
     std::optional<InputAction> capturing_action{};
     CaptureMode capture_mode = CaptureMode::none;
     GamepadState last_gamepad_for_capture{};
@@ -4166,7 +4168,8 @@ void EditorUi::build_inspector(
                 page == Page::bindings ? ImGuiTreeNodeFlags_DefaultOpen : 0))
             model_bindings_changed |= binding_editor_->draw(renderer,audio_engine_,asset,node.asset_path);
         if (page == Page::bindings && (!model || ImGui::CollapsingHeader("Project bindings")))
-            project_bindings_changed |= binding_editor_->draw(renderer,audio_engine_,asset,{});
+            project_bindings_changed |= binding_editor_->draw(renderer,audio_engine_,asset,{},
+                scene.uuid(selected_node_).value_or(SceneUuid{}));
     }
     const bool scatter_group = node.kind == SceneNodeKind::vegetation_layer || node.kind == SceneNodeKind::vegetation_preset;
     if (object_page && (node.kind == SceneNodeKind::folder || node.kind == SceneNodeKind::model || scatter_group)) {
@@ -11006,6 +11009,7 @@ void EditorUi::build_audio_input_panel() {
                 audio_input_ui_->status.c_str(), EditorTone::neutral);
         }
 
+        audio_input_ui_->project_actions.draw(*input_actions_,audio_input_ui_->error);
         if (ImGui::Button("Save Bindings")) {
             std::string save_err;
             const std::filesystem::path bindings_path =
@@ -13940,9 +13944,9 @@ void EditorUi::build_performance(
 
     auto lighting = renderer.lighting_settings();
     if (ImGui::BeginCombo("Tone mapper", to_token(renderer.tone_mapper()).data())) {
-        for (const auto mapper : {ToneMapper::reinhard, ToneMapper::gt7}) {
+        for (const auto& mapper : renderer.tone_mappers()) {
             if (ImGui::Selectable(to_token(mapper).data(), renderer.tone_mapper() == mapper) &&
-                mapper != renderer.tone_mapper() && renderer.set_tone_mapper(mapper)) {
+                (scene.tone_mapper != mapper || mapper != renderer.tone_mapper()) && renderer.set_tone_mapper(mapper)) {
                 checkpoint_scene(scene);
                 scene.tone_mapper = mapper;
                 scene.mark_content_changed();

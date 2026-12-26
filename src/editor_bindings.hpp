@@ -1,5 +1,6 @@
 #pragma once
 #include "project_bindings.hpp"
+#include "scene_uuid.hpp"
 #include "nane_editor_panels.h"
 
 #include <array>
@@ -64,6 +65,6 @@ public:
         std::map<std::string,const NaneEditorComponentV1*,std::less<>>& types) const;
     // True when saved or explicitly reloaded data should be applied to the scene.
     bool draw(Renderer& renderer, AudioEngine* audio, const AssetEntry* selection,
-              std::string_view model);
+              std::string_view model, SceneUuid selected = {});
 };
 } // namespace nane

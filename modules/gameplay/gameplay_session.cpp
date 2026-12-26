@@ -403,8 +403,6 @@ bool GameplaySession::start(
     cached_world_nodes_.clear();
     cached_world_node_index_by_id_.clear();
     has_prev_listener_position_ = false;
-    default_camera_look_enabled_ = true;
-
     glm::vec3 movement_forward = startup_camera.forward();
     movement_forward.y = 0.0F;
     const float direction_length_squared =
@@ -468,7 +466,7 @@ bool GameplaySession::start(
     if (player_setup_.spawn_position.has_value()) {
         spawn = *player_setup_.spawn_position;
     } else {
-        spawn = startup_camera.position() + movement_forward * 5.0F;
+        spawn = startup_camera.position() + movement_forward * player_setup_.spawn_distance;
         auto sampled_ground = collision_world_.sample_supporting_height(
             spawn.x,
             spawn.z,
@@ -484,9 +482,7 @@ bool GameplaySession::start(
         spawn.y = sampled_ground.value_or(fallback_ground);
     }
 
-    CharacterConfig base_cfg = player_setup_.use_animated_character
-        ? player_setup_.animated_character_config.movement
-        : CharacterConfig{};
+    CharacterConfig base_cfg = player_setup_.animated_character_config.movement;
     if (!player_setup_.spawn_position.has_value() ||
         base_cfg.ground_height == 0.0F) {
         base_cfg.ground_height = fallback_ground;
@@ -506,9 +502,7 @@ bool GameplaySession::start(
                     .resolved_feet;
     }
 
-    const float default_yaw = player_setup_.use_animated_character
-        ? std::atan2(movement_forward.x, movement_forward.z)
-        : std::atan2(movement_forward.x, movement_forward.z);
+    const float default_yaw = std::atan2(movement_forward.x, movement_forward.z);
     const float facing_yaw =
         player_setup_.spawn_yaw_radians.value_or(default_yaw);
 
@@ -528,7 +522,14 @@ bool GameplaySession::start(
     animated_player_.initialize(anim_cfg);
 
     if (owns_player_cube_ && player_node_) {
-        SceneNode& player = scene.node(player_node_)->get();
+        const auto runtime_player = scene.node(player_node_);
+        if (!runtime_player) {
+            error = "Runtime player was removed during startup.";
+            player_node_ = {};
+            owns_player_cube_ = false;
+            return false;
+        }
+        SceneNode& player = runtime_player->get();
         player.transform.translation =
             character_.position() + glm::vec3(0.0F, player_half_extents.y, 0.0F);
         player.transform.rotation_degrees.y = facing_yaw * radians_to_degrees;
@@ -1188,12 +1189,16 @@ bool GameplaySession::update_internal(
     }
     if (player_node_ ||
         !scene.npc_ais().empty()) {
+        const auto& noise = player_setup_.noise;
+        const auto emit = [&](const MovementNoise::Event& event) {
+            if (event.radius <= 0.0F || event.loudness <= 0.0F) return;
+            emit_ai_noise(active_player_pos, event.loudness, event.radius, player_node_);
+            player_noise_cooldown_ = event.cooldown;
+        };
         if (character_.just_jumped()) {
-            emit_ai_noise(active_player_pos, 1.0F, 16.0F, player_node_);
-            player_noise_cooldown_ = 0.25F;
-        } else if (character_.landing_impact_speed() > 2.5F) {
-            emit_ai_noise(active_player_pos, 1.25F, 20.0F, player_node_);
-            player_noise_cooldown_ = 0.25F;
+            emit(noise.jump);
+        } else if (character_.landing_impact_speed() > noise.landing_threshold) {
+            emit(noise.landing);
         } else if (ctx.input.character.run &&
                    player_noise_cooldown_ <= 0.0F &&
                    (ctx.input.character.forward ||
@@ -1202,8 +1207,7 @@ bool GameplaySession::update_internal(
                     ctx.input.character.right ||
                     glm::dot(ctx.input.character.move_axis,
                              ctx.input.character.move_axis) > 0.1F)) {
-            emit_ai_noise(active_player_pos, 0.85F, 14.0F, player_node_);
-            player_noise_cooldown_ = 0.35F;
+            emit(noise.run);
         }
     }
 

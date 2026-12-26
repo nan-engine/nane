@@ -5,6 +5,7 @@
 #include "game_overlay.hpp"
 #include "gameplay_framework.hpp"
 #include "gameplay_session.hpp"
+#include "gameplay_defaults.hpp"
 #include "input_actions.hpp"
 #include "physics_world.hpp"
 #include "runtime_transform_registry.hpp"
@@ -611,6 +612,50 @@ void test_game_overlay_canvas() {
 // -----------------------------------------------------------------------------
 // 10. GameplaySession 5-Stage Pipeline, Custom Player & Save/Load Hooks
 // -----------------------------------------------------------------------------
+void test_project_settings(const std::filesystem::path& root) {
+    using Json = nlohmann::json;
+    nane::SceneDocument scene;
+    const auto player = scene.create_node("Controlled node", nane::SceneNodeKind::cube);
+    scene.node(player)->get().transform.translation = {1.F, 0.F, 3.F};
+    Json slots = Json::object();
+    expect(nane::add_gameplay_defaults(slots,"nane."), "Generate settings from controller defaults");
+    slots.at("nane.player.node")["value"] = nane::format_scene_uuid(*scene.uuid(player));
+    slots.at("nane.movement.walk_speed")["value"] = 2.25F;
+    slots.at("nane.ui.title")["value"] = "Custom";
+    slots.at("nane.ui.crosshair")["value"] = false;
+    slots.at("nane.camera.look")["value"] = false;
+    slots.at("nane.animation.idle.clip")["value"] = "custom clip";
+    slots.at("nane.noise.run.radius")["value"] = 0;
+    expect(!nane::add_gameplay_defaults(slots,"nane.movement."), "Inspector preserves authored values");
+    const auto settings = root / "settings/config/bindings.json";
+    const auto publish = [&] { return write_text_file(settings, Json{{"version",1},{"slots",slots}}.dump()); };
+    std::string error;
+    nane::GameplaySession session;
+    session.set_content_asset_root(root / "settings");
+    if (!publish() || !session.load_project_defaults(scene,error)) {
+        expect(false,"Cannot load project settings");
+        std::cerr << error << '\n';
+        return;
+    }
+    const auto& setup = session.player_setup();
+    expect(setup.custom_player_node == player && setup.spawn_position == glm::vec3(1,0,3) &&
+        setup.animated_character_config.animation.idle.clip_name == "custom clip" &&
+        setup.noise.run.radius == 0 && !session.game_ui().config().show_crosshair &&
+        session.game_ui().config().title_text == "Custom", "Project settings configure UI, noise, clips and spawn");
+    slots.at("nane.camera.look") = {{"type","float"},{"value",1}};
+    expect(publish() && !session.load_project_defaults(scene,error) && !session.default_camera_look_enabled(),
+        "Invalid settings leave last valid defaults intact");
+    nane::FlyCamera camera, output;
+    expect(session.start(scene, {}, camera, output, error) && !session.default_camera_look_enabled() &&
+        session.character().config().walk_speed == 2.25F && session.player_node() == player,
+        "Start preserves camera selection and applies movement without animation");
+    session.stop();
+    session.set_content_asset_root({});
+    expect(session.load_project_defaults(scene,error) && session.default_camera_look_enabled() &&
+        !session.player_setup().custom_player_node && session.game_ui().config().show_crosshair,
+        "Opening a different project restores defaults");
+}
+
 void test_gameplay_session_hooks_and_lifecycle(const std::filesystem::path& root) {
     nane::SceneDocument scene;
     const nane::SceneNodeId floor =
@@ -974,6 +1019,7 @@ int main() {
     test_runtime_transform_registry();
     test_animated_character_controller();
     test_game_overlay_canvas();
+    test_project_settings(scratch.path());
     test_gameplay_session_hooks_and_lifecycle(scratch.path());
     test_smoothness_and_collider_offset_regressions();
     test_input_action_trigger_rebinding();

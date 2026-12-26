@@ -51,6 +51,31 @@ constexpr std::array<std::string_view, 8U> kRebindActionLocKeys{{
     "ui.action.quick_reset",
 }};
 
+// v1 projects without a list retain their original settings screen.
+std::size_t control_count(const InputActionSystem* input) noexcept {
+    const auto* menu = input ? input->controls_menu() : nullptr;
+    return menu ? menu->size() : kRebindableActions.size();
+}
+
+std::string_view control_id(const InputActionSystem* input, std::size_t i) noexcept {
+    if (const auto* menu = input ? input->controls_menu() : nullptr) return (*menu)[i];
+    return to_token(kRebindableActions[i]);
+}
+
+std::string_view control_label(const InputActionSystem* input, std::size_t i) noexcept {
+    const auto id = control_id(input,i);
+    if (input) {
+        if (const auto* action = input->project_action(id)) return action->label.empty() ? id : action->label;
+    }
+    if (const auto act = parse_input_action(id)) {
+        for (std::size_t j=0;j<kRebindableActions.size();++j)
+            if (kRebindableActions[j]==*act) return kRebindActionLocKeys[j];
+        return input_action_display_name(*act);
+    }
+    return id;
+}
+
+constexpr std::size_t page_rows = 14;
 [[nodiscard]] std::uint32_t apply_alpha(const std::uint32_t rgba8, const float alpha_factor) noexcept {
     const float src_a = static_cast<float>((rgba8 >> 24U) & 0xFFU);
     const auto a = static_cast<std::uint32_t>(
@@ -540,7 +565,7 @@ const DialogueNode* GameUiRuntime::current_dialogue_node() const noexcept {
     return &g.nodes[active_dialogue_node_];
 }
 
-std::size_t GameUiRuntime::current_menu_row_count() const noexcept {
+std::size_t GameUiRuntime::current_menu_row_count(const InputActionSystem* input) const noexcept {
     switch (screen_) {
     case GameUiScreen::main_menu:
         return has_started_gameplay_ ? 4U : 3U; // Continue(opt), New Game, Settings, Quit
@@ -553,7 +578,7 @@ std::size_t GameUiRuntime::current_menu_row_count() const noexcept {
         case GameUiSettingsTab::audio:
             return 7U;
         case GameUiSettingsTab::controls:
-            return 13U;
+            return 5U + control_count(input);
         case GameUiSettingsTab::interface_loc:
             return 10U;
         }
@@ -736,19 +761,14 @@ void GameUiRuntime::update_rebind_capture(const GameUiUpdateInput& in) noexcept 
         awaiting_rebind_ = false;
         return;
     }
-    if (key != InputKey::none) {
-        ActionBinding b = in.input_actions->binding(rebind_target_action_);
-        b.primary_key = key;
-        in.input_actions->set_binding(rebind_target_action_, b);
-        awaiting_rebind_ = false;
-        return;
-    }
-    if (gp_btn != GamepadButton::none) {
-        ActionBinding b = in.input_actions->binding(rebind_target_action_);
-        b.gamepad_button = gp_btn;
-        in.input_actions->set_binding(rebind_target_action_, b);
-        awaiting_rebind_ = false;
-    }
+    if (key == InputKey::none && gp_btn == GamepadButton::none) return;
+    awaiting_rebind_ = false;
+    if (selected_index_ < 3U || selected_index_-3U >= control_count(in.input_actions)) return;
+    const auto id = control_id(in.input_actions,selected_index_-3U);
+    auto binding = in.input_actions->binding(id);
+    if (key != InputKey::none) binding.primary_key = key;
+    else binding.gamepad_button = gp_btn;
+    (void)in.input_actions->set_binding(id,binding);
 }
 
 void GameUiRuntime::activate_menu_item(
@@ -968,21 +988,21 @@ void GameUiRuntime::activate_settings_item(
                 in.input_actions->set_gamepad_config(cfg);
                 return;
             }
-            if (row >= 3U && row < 3U + kRebindableActions.size()) {
+            if (row >= 3U && row < 3U + control_count(in.input_actions)) {
                 if (adjust_dir == 0) {
                     static_cast<void>(in.input_actions->consume_last_pressed_key());
                     static_cast<void>(in.input_actions->consume_last_pressed_gamepad_button());
-                    rebind_target_action_ = kRebindableActions[row - 3U];
+                    selected_index_ = row;
                     awaiting_rebind_ = true;
                 }
                 return;
             }
-            if (row == 3U + kRebindableActions.size() && adjust_dir == 0) {
+            if (row == 3U + control_count(in.input_actions) && adjust_dir == 0) {
                 in.input_actions->reset_bindings_to_default();
                 return;
             }
         }
-        if (row == 12U && adjust_dir == 0) {
+        if (row == 4U + control_count(in.input_actions) && adjust_dir == 0) {
             open_screen(settings_return_screen_);
         }
         return;
@@ -1043,7 +1063,7 @@ void GameUiRuntime::handle_dialogue_input(const GameUiUpdateInput& in) noexcept 
         static_cast<float>(std::max(in.viewport_extent.x, 1U)),
         static_cast<float>(std::max(in.viewport_extent.y, 1U)));
     UiScaler scaler(viewport_f, config_.scale_config);
-    const std::size_t choice_count = std::max<std::size_t>(current_menu_row_count(), 1U);
+    const std::size_t choice_count = std::max<std::size_t>(current_menu_row_count(in.input_actions), 1U);
     if (dialogue_choice_index_ >= choice_count) {
         dialogue_choice_index_ = 0U;
     }
@@ -1095,7 +1115,7 @@ void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept
     UiScaler scaler(viewport_f, config_.scale_config);
     const bool is_settings = (screen_ == GameUiScreen::settings);
     const UiRect panel = compute_menu_panel_rect(scaler, is_settings);
-    const std::size_t row_count = std::max<std::size_t>(current_menu_row_count(), 1U);
+    const std::size_t row_count = std::max<std::size_t>(current_menu_row_count(in.input_actions), 1U);
     if (selected_index_ >= row_count) {
         selected_index_ = 0U;
     }
@@ -1139,9 +1159,15 @@ void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept
                 }
             }
         }
-        for (std::size_t r = 0U; r < row_count; ++r) {
-            const UiRect row_rect = compute_menu_row_rect(scaler, panel, is_settings, r, row_count);
-            if (row_rect.contains(in.mouse_pos_px)) {
+        if (row_count>page_rows && in.input_actions && panel.contains(in.mouse_pos_px)) {
+            const auto delta = in.input_actions->mouse_wheel().y;
+            if (delta<0.F) selected_index_ = std::min(selected_index_+page_rows,row_count-1);
+            if (delta>0.F) selected_index_ = selected_index_>=page_rows ? selected_index_-page_rows : 0;
+        }
+        const auto first = selected_index_/page_rows*page_rows;
+        for (auto r=first; r<std::min(first+page_rows,row_count); ++r) {
+            const UiRect row_rect = compute_menu_row_rect(scaler, panel, is_settings, r-first, std::min(row_count,page_rows));
+            if (row_rect.contains(in.mouse_pos_px) && (row_count<=page_rows || in.mouse_left_pressed)) {
                 selected_index_ = r;
                 if (in.mouse_left_pressed) {
                     if (is_settings) {
@@ -1168,7 +1194,11 @@ void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept
         selected_index_ = (selected_index_ + 1U) % row_count;
     }
 
-    if (is_settings && in.input_actions->action_pressed(InputAction::recover)) {
+    // The UI context cannot receive gameplay actions. A project can replace
+    // this shortcut, including binding a gamepad button or disabling it.
+    constexpr std::string_view next_tab = "nane.ui.next_tab";
+    if (is_settings && (in.input_actions->project_action(next_tab)
+            ? in.input_actions->action_pressed(next_tab) : in.input_actions->key_pressed(InputKey::tab))) {
         const std::size_t t = (static_cast<std::size_t>(settings_tab_) + 1U) % 4U;
         open_settings_tab(static_cast<GameUiSettingsTab>(t));
         return;
@@ -1631,7 +1661,7 @@ void GameUiRuntime::render_dialogue(
         1.25F,
         true);
 
-    const std::size_t choice_count = std::max<std::size_t>(current_menu_row_count(), 1U);
+    const std::size_t choice_count = std::max<std::size_t>(current_menu_row_count(in.input_actions), 1U);
     std::array<char, 192U> cbuf{};
     for (std::size_t i = 0U; i < choice_count && i < kMaxDialogueChoices; ++i) {
         const UiRect cr = compute_dialogue_choice_rect(scaler, panel, i);
@@ -1740,14 +1770,20 @@ void GameUiRuntime::render_menu_overlay(
         }
     }
 
-    const std::size_t row_count = current_menu_row_count();
+    const std::size_t row_count = current_menu_row_count(in.input_actions);
     const std::string_view on_str = resolve_loc(in.localization, "ui.common.on");
     const std::string_view off_str = resolve_loc(in.localization, "ui.common.off");
     auto bool_str = [&](const bool v) noexcept { return v ? on_str : off_str; };
 
     std::array<char, 160U> val_buf{};
-    for (std::size_t r = 0U; r < row_count; ++r) {
-        const UiRect rr = compute_menu_row_rect(scaler, panel, is_settings, r, row_count);
+    const auto first = selected_index_<row_count ? selected_index_/page_rows*page_rows : 0U;
+    if (row_count>page_rows) {
+        std::snprintf(val_buf.data(),val_buf.size(),"%zu / %zu",first/page_rows+1,(row_count+page_rows-1)/page_rows);
+        canvas.draw_text_px({panel.min.x+scaler.px(32.F),panel.max.y-scaler.px(28.F)},val_buf.data(),
+                            scaler.px(13.F),kColorTextMuted,false);
+    }
+    for (auto r=first; r<std::min(first+page_rows,row_count); ++r) {
+        const UiRect rr = compute_menu_row_rect(scaler, panel, is_settings, r-first, std::min(row_count,page_rows));
         const bool selected = (r == selected_index_);
         canvas.draw_rounded_panel(
             rr.min,
@@ -1892,11 +1928,11 @@ void GameUiRuntime::render_menu_overlay(
             } else if (r == 2U) {
                 left_lbl = resolve_loc(in.localization, "ui.settings.invert_y");
                 right_val = bool_str(gp.invert_look_y);
-            } else if (r >= 3U && r < 3U + kRebindableActions.size()) {
+            } else if (r >= 3U && r < 3U + control_count(in.input_actions)) {
                 const std::size_t ai = r - 3U;
-                left_lbl = resolve_loc(in.localization, kRebindActionLocKeys[ai]);
-                const InputAction act = kRebindableActions[ai];
-                if (awaiting_rebind_ && rebind_target_action_ == act) {
+                left_lbl = resolve_loc(in.localization, control_label(in.input_actions,ai));
+                const auto act = control_id(in.input_actions,ai);
+                if (awaiting_rebind_ && selected_index_ == r) {
                     right_val = resolve_loc(in.localization, "ui.settings.press_key_prompt");
                 } else if (in.input_actions != nullptr) {
                     const ActionBinding b = in.input_actions->binding(act);
@@ -1912,7 +1948,7 @@ void GameUiRuntime::render_menu_overlay(
                         g.data());
                     right_val = val_buf.data();
                 }
-            } else if (r == 3U + kRebindableActions.size()) {
+            } else if (r == 3U + control_count(in.input_actions)) {
                 left_lbl = resolve_loc(in.localization, "ui.settings.reset_bindings");
             } else {
                 left_lbl = resolve_loc(in.localization, "ui.settings.back");

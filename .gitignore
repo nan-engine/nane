@@ -24,10 +24,6 @@ compile_commands.json
 /projects/*
 /projects/*/build/
 /art/
-/scripts/blender/*freight*.py
-/scripts/import_freight_yard.ps1
-/scripts/package_freight_yard.py
-/scripts/run_freight_yard.cmd
 
 # Runtime-generated renderer data
 /benchmark.json

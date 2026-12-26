@@ -383,6 +383,8 @@ endif()
 if(WIN32 AND TARGET nane_editor)
     find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
     if(Python3_Interpreter_FOUND)
+        add_test(NAME nane_engine_isolation COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/engine_isolation.py")
         add_test(NAME nane_editor_bindings COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_bindings_smoke.py" "$<TARGET_FILE:nane_editor>")
         set_tests_properties(nane_editor_bindings PROPERTIES TIMEOUT 180)
@@ -392,6 +394,9 @@ if(WIN32 AND TARGET nane_editor)
             add_test(NAME nane_project_shader_tools COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_shaders_smoke.py")
             set_tests_properties(nane_project_shader_tools PROPERTIES TIMEOUT 180)
+            add_test(NAME nane_editor_tone_mappers COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_tone_mappers.py" "$<TARGET_FILE:nane_editor>")
+            set_tests_properties(nane_editor_tone_mappers PROPERTIES TIMEOUT 180)
             find_program(NANE_TEST_SPIRV_OPT spirv-opt HINTS "$ENV{VULKAN_SDK}/Bin")
             if(NANE_TEST_SPIRV_OPT)
                 add_test(NAME nane_editor_material_programs COMMAND "${Python3_EXECUTABLE}" -B

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tone_mapping.hpp"
 #include <filesystem>
 #include <map>
 #include <optional>
@@ -24,6 +25,7 @@ inline constexpr auto project_shader_manifest = "stages.json";
 }
 [[nodiscard]] bool load_project_shaders(const std::filesystem::path& directory,
     const std::filesystem::path& stock, ProjectShaderStages& stages, std::string& error,
-    std::vector<std::uint16_t>& programs, bool surface_family = false);
+    std::vector<std::uint16_t>& programs, bool surface_family = false,
+    std::vector<ToneMapper>* mappers = nullptr);
 
 } // namespace nane

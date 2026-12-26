@@ -706,6 +706,39 @@ void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
             nane::GamepadButton::north);
     input.set_synthetic_gamepad(std::nullopt);
 
+    {
+        std::vector<nane::ProjectInputAction> commands;
+        std::vector<std::string> menu;
+        for (int i=0;i<20;++i) {
+            menu.push_back("demo."+std::to_string(i));
+            commands.push_back({.id=menu.back(),.label=menu.back()});
+        }
+        commands.push_back({.id="nane.ui.next_tab",.label="Next tab",.context=nane::InputContext::ui,
+                            .binding={nane::InputKey::b}});
+        std::string err;
+        REQUIRE(input.configure_actions(std::move(commands),menu,err));
+        ui.open_settings_tab(nane::GameUiSettingsTab::controls);
+        auto tap = [&](nane::InputKey key) {
+            input.begin_frame(.02F);
+            input.pulse_key(key);
+            input.begin_frame(.02F);
+            ui.update(make_input(.02F));
+        };
+        for (int i=0;i<22;++i) tap(nane::InputKey::down);
+        REQUIRE(ui.selected_index()==22U);
+        tap(nane::InputKey::enter);
+        REQUIRE(ui.awaiting_rebind());
+        tap(nane::InputKey::j);
+        REQUIRE(!ui.awaiting_rebind() && input.binding("demo.19").primary_key==nane::InputKey::j);
+        tap(nane::InputKey::down);
+        tap(nane::InputKey::enter);
+        REQUIRE(input.binding("demo.19").primary_key==nane::InputKey::none);
+        tap(nane::InputKey::tab);
+        REQUIRE(ui.settings_tab()==nane::GameUiSettingsTab::controls);
+        tap(nane::InputKey::b);
+        REQUIRE(ui.settings_tab()==nane::GameUiSettingsTab::interface_loc);
+    }
+
     // Interface & Language tab -> switch locale en -> ru via row 0
     ui.open_settings_tab(nane::GameUiSettingsTab::interface_loc);
     REQUIRE(ui.selected_index() == 0U);

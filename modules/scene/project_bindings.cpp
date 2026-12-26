@@ -1,4 +1,5 @@
 #include "project_bindings.hpp"
+#include "gameplay_defaults.hpp"
 #include "contact_properties.hpp"
 #include "scene_components.hpp"
 #include "native_asset_path.hpp"
@@ -289,6 +290,7 @@ bool ProjectBindings::validate(const Json& data, bool model, std::string& error)
         }
         if (!targets.emplace(entry["index"].get<unsigned>(), channel).second) return false;
     }
+    if (!model && !validate_gameplay_defaults(data["slots"], error)) return false;
     if (data.contains("components")) {
         error = "Invalid component registry.";
         if (model || !data["components"].is_object() || data["components"].size() > 1024) return false;

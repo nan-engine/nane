@@ -1374,7 +1374,7 @@ std::string cli_usage(std::string_view executable_name) {
                   "  1/2/3                   Scene/instancing/GPU workload mode\n"
                   "  Up/Down                 Adjust active benchmark load\n"
                   "  --lighting dynamic|legacy  Lighting path (dynamic by default)\n"
-                  "  --tone-mapper reinhard|gt7  SDR display mapping (reinhard)\n"
+                  "  --tone-mapper reinhard|gt7|project.NAME  SDR display mapping (reinhard)\n"
                   "  --fog off|height           Atmospheric height fog (off)\n"
                   "  --fog-density 0..1         Extinction per scene unit (0.002)\n"
                   "  --fog-height-falloff 0..10 Height density falloff (0.05; 0 = uniform)\n"

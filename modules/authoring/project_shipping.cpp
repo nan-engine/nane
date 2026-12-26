@@ -28,6 +28,7 @@
 #include "surface_shader.hpp"
 #include "project_shaders.hpp"
 #include "project_bindings.hpp"
+#include "input_actions.hpp"
 #include "animation_controller.hpp"
 #include "precipitation_shaders.hpp"
 #include <chrono>
@@ -36,6 +37,7 @@
 #include <exception>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <system_error>
 #include <thread>
@@ -603,7 +605,8 @@ template <typename Fn>
 
 [[nodiscard]] bool copy_game_content(
     const std::filesystem::path& root, const std::filesystem::path& target,
-    std::size_t& textures, std::string& error, std::span<const std::uint16_t> programs) {
+    std::size_t& textures, std::string& error, std::span<const std::uint16_t> programs,
+    std::span<const ToneMapper> mappers) {
     std::unordered_set<std::string> loose_files;
     if (!read_ship_files(root.parent_path(), loose_files, error)) return false;
     const auto canonical_root = std::filesystem::canonical(root);
@@ -771,6 +774,19 @@ template <typename Fn>
                 directly_used_models.insert(key);
                 for (const auto& slot : doc.at("slots")) if (!register_asset(slot)) return false;
             }
+            if (name == "config/input_bindings.json") {
+                auto controls = std::make_unique<InputActionSystem>();
+                if (!load_input_bindings_file(entry.path(), *controls, error)) {
+                    error = name + ": " + error;
+                    return false;
+                }
+            }
+            if (config && !typed_asset_metadata) {
+                // Only the project knows the semantics of arbitrary configuration.
+                // Raw clips ship independently. Never interpret a label as a path.
+                copy_runtime_file(entry.path(), target / rel);
+                continue;
+            }
             if (doc.is_object()) {
                 // Import provenance is editor data, not a runtime dependency.
                 for (const char* key : {"source_file", "source_path", "import_settings", "importer"}) {
@@ -863,7 +879,7 @@ template <typename Fn>
                 if (!regular_unlinked_file(root, img_rel, error)) return false;
                 copy_runtime_file(root / img_rel, target / img_rel);
                 fonts.push_back(rel);
-            } else if (scene || config || name.ends_with(".nanecue.json") || prefab) {
+            } else if (scene || name.ends_with(".nanecue.json") || prefab) {
                 if (!copy_audio_references(doc, root, target, error)) return false;
                 if (prefab) {
                     collect_model_references_in_json(doc, directly_used_models);
@@ -900,7 +916,7 @@ template <typename Fn>
             error = "Use a typed slot for a reserved or cooked asset: " + key;
             return false;
         }
-        if (!std::filesystem::exists(target / relative)) copy_runtime_file(root / relative,target / relative);
+        copy_runtime_file(root / relative, target / relative);
         if (!regular_unlinked_file(target,relative,error)) {
             error = "File slot requires a loose runtime file. Use a typed slot for cooked assets: " + key;
             return false;
@@ -914,6 +930,10 @@ template <typename Fn>
     for (const auto& scene : scenes) {
         SceneDocument loaded;
         if (!load_scene_file(target / scene, loaded, error)) return false;
+        if (loaded.tone_mapper && !std::ranges::contains(mappers, *loaded.tone_mapper)) {
+            error = utf8(scene) + ": Unregistered tone mapper " + std::string(loaded.tone_mapper->token());
+            return false;
+        }
         for (const auto& reference : loaded.sublevels) {
             const auto path = from_utf8(reference.scene_path);
             SceneDocument child;
@@ -1197,6 +1217,10 @@ template <typename Fn>
     for (const auto& scene : scenes) {
         SceneDocument loaded;
         if (!load_scene_file(target / scene, loaded, error)) return false;
+        if (loaded.tone_mapper && !std::ranges::contains(mappers, *loaded.tone_mapper)) {
+            error = utf8(scene) + ": Unregistered tone mapper " + std::string(loaded.tone_mapper->token());
+            return false;
+        }
         std::vector<SceneNodeRecord> nodes;
         loaded.build_node_records(nodes);
         for (const auto& node : nodes) {
@@ -1317,9 +1341,9 @@ bool ship_project(
                     package_config = info.value("configuration", "");
             }
         }
-        const bool packaged = package_config == "Release";
+        const bool packaged = installed_bin.has_value() && package_config == "Release";
         if ((!packaged && !workspace) ||
-            (packaged && within(destination, installed_bin->parent_path())) ||
+            (packaged && installed_bin && within(destination, installed_bin->parent_path())) ||
             (workspace && within(destination, *workspace / "build"))) {
             error = "Ship requires a Release engine and an output outside its installation.";
             return false;
@@ -1332,9 +1356,17 @@ bool ship_project(
         constexpr std::string_view runtime_name = "nane";
         constexpr std::string_view runtime_label = "Linux Release";
 #endif
-        const auto release_tree =
-            packaged ? installed_bin->parent_path() : *workspace / "build" / (std::string(build_tree_prefix) + "release");
-        const auto release_bin = packaged ? *installed_bin : release_tree / "bin";
+        std::filesystem::path release_tree, release_bin;
+        if (packaged && installed_bin) {
+            release_bin = *installed_bin;
+            release_tree = release_bin.parent_path();
+        } else if (workspace) {
+            release_tree = *workspace / "build" / (std::string(build_tree_prefix) + "release");
+            release_bin = release_tree / "bin";
+        } else {
+            error = "Cannot locate the Release installation.";
+            return false;
+        }
         const auto runtime = release_bin / runtime_name;
         std::ifstream cache(release_tree / "CMakeCache.txt");
         std::string line;
@@ -1401,11 +1433,12 @@ bool ship_project(
         }
         std::size_t textures = 0U;
         std::vector<std::uint16_t> programs;
+        std::vector<ToneMapper> mappers;
         ProjectShaderStages stages;
         const auto shaders = inspection.assets_directory / "shaders";
         if (!load_project_shaders(shaders, release_bin / "shaders", stages, error, programs,
-                                  !manifest.surface_shader.empty())) return false;
-        if (!copy_game_content(inspection.assets_directory, staging_path / "assets", textures, error, programs)) return false;
+                                  !manifest.surface_shader.empty(), &mappers)) return false;
+        if (!copy_game_content(inspection.assets_directory, staging_path / "assets", textures, error, programs, mappers)) return false;
         if (std::filesystem::exists(shaders / project_shader_manifest)) {
             const auto target = staging_path / "assets" / "shaders";
             copy_runtime_file(shaders / project_shader_manifest, target / project_shader_manifest);

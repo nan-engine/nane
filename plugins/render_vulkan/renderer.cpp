@@ -1052,7 +1052,7 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     const auto stock = resolve_engine_shader_path(sdl_base_directory(), "cube.vert.spv").parent_path();
     std::string shader_error;
     if (!load_project_shaders(shader_root_, stock, project_shaders_, shader_error, material_programs_,
-                              !surface_shader_directory.empty())) fatal(shader_error);
+                              !surface_shader_directory.empty(), &tone_mappers_)) fatal(shader_error);
     for (const auto& [stage, file] : project_shaders_)
         std::clog << "Project shader " << stage << " -> " << file << '\n';
     surface_shader_directory_ = surface_shader_directory;
@@ -14195,7 +14195,7 @@ void VulkanRenderer::record_commands(
                   ((smaa_t2x_phase_ & 1U) != 0U ? 4U : 0U)
             : (resolve_vegetation_aa ? 8U : 0U),
         lighting_settings_.dynamic && mode_ != RunMode::instancing
-            ? static_cast<std::uint32_t>(tone_mapper_) : 0U,
+            ? tone_mapper_index_ : 0U,
         static_cast<std::uint32_t>(exposure_mode_actual()),
         fixed_exposure_multiplier(effective_exposure),
         static_cast<std::uint32_t>(color_grading_actual()),

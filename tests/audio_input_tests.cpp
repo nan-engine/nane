@@ -285,6 +285,64 @@ void test_input_action_system(const std::filesystem::path& scratch_root) {
             loaded.gamepad_config().invert_look_y,
         "loaded InputActionSystem matches saved bindings and GamepadConfig");
 
+    {
+        nane::ProjectInputAction first{.id="demo.activate",.label="Activate",
+            .binding={Key::a, Key::b,nane::GamepadButton::right_trigger},
+            .extra_keys={Key::mouse_x1, Key::f6}};
+        nane::ProjectInputAction second{.id="demo.adjust",.context=nane::InputContext::ui,
+            .wheel=nane::WheelDirection::up};
+        std::vector<std::string> order{"demo.activate","move_forward"};
+        expect(loaded.configure_actions({first,second},order,error),"configure named commands");
+        expect(!loaded.configure_actions({first,first},order,error) &&
+               !loaded.configure_actions({second},order,error) &&
+               loaded.project_actions().size()==2,"invalid or dangling command is transactional");
+        expect(nane::save_input_bindings_file(json_path,loaded,error),"save project input map");
+        nane::InputActionSystem device;
+        expect(nane::load_input_bindings_file(json_path,device,error) &&
+               device.controls_menu() && *device.controls_menu()==order &&
+               device.binding(first.id)==first.binding && device.project_action(first.id)->label=="Activate",
+               "project controls order, labels and bindings round trip");
+        device.set_key_down(Key::mouse_x1,true);
+        device.set_key_down(Key::a,true);
+        device.set_key_down(Key::mouse_x1,false);
+        device.begin_frame(.02F);
+        expect(device.action_pressed(first.id) && !device.action_released(first.id) && device.action_down(first.id),
+               "physical aliases keep a command held");
+        device.set_key_down(Key::a,false);
+        device.set_key_down(Key::f6,true);
+        device.set_key_down(Key::f6,false);
+        device.begin_frame(.02F);
+        expect(device.action_pressed(first.id) && device.action_released(first.id) && !device.action_down(first.id),
+               "a short tap between frames preserves both edges");
+        nane::GamepadState trigger_pad{};
+        trigger_pad.connected=true;
+        trigger_pad.right_trigger=.82F;
+        device.set_synthetic_gamepad(trigger_pad);
+        device.begin_frame(.02F);
+        expect(device.action_pressed(first.id) && close_to(device.action_value(first.id),.82F),
+               "named analog trigger");
+        device.set_context(nane::InputContext::ui);
+        for (int i=0;i<2;++i) {
+            device.add_mouse_wheel({0,.5F});
+            device.begin_frame(.02F);
+            expect(!device.action_down(first.id) && device.action_pressed(second.id) &&
+                   device.action_released(second.id) && close_to(device.action_value(second.id),.5F),
+                   "fractional wheel steps and context isolation");
+        }
+        expect(device.set_binding(first.id,{Key::x}) && !device.set_binding("unknown",{Key::y}),
+               "rebind by name");
+        device.reset_bindings_to_default();
+        expect(device.binding(first.id)==first.binding && device.binding("interact").primary_key==Key::f,
+               "restore defaults authored by this project");
+        for (const char* bad : {R"({"a":{"primary_key":"bad"}})",R"({"jump":{}})",R"({"a":{},"a":{}})",
+                                R"({"a":{"wheel":"bad"}})", R"({"a":{"extra_keys":["none"]}})"}) {
+            std::ofstream(json_path) << R"({"schema":"nane.input_bindings","version":1,"actions":{},"project_actions":)"
+                << bad << '}';
+            expect(!nane::load_input_bindings_file(json_path,device,error) && !error.empty() &&
+                   device.binding(first.id)==first.binding,"invalid command leaves active controls intact");
+        }
+    }
+
     // Secondary context: digital & analog actions + recover/quick_reset + context isolation.
     nane::InputActionSystem sec;
     expect(

@@ -166,7 +166,8 @@ public:
     [[nodiscard]] std::uint32_t gpu_grass_instances() const noexcept;
     [[nodiscard]] float gpu_grass_wind_seconds() const noexcept;
     [[nodiscard]] bool set_lighting_settings(LightingSettings settings) noexcept;
-    [[nodiscard]] ToneMapper tone_mapper() const noexcept;
+    [[nodiscard]] const ToneMapper& tone_mapper() const noexcept;
+    [[nodiscard]] std::span<const ToneMapper> tone_mappers() const noexcept;
     [[nodiscard]] DepthPrepass depth_prepass() const noexcept;
     [[nodiscard]] bool wireframe_supported() const noexcept;
     [[nodiscard]] bool wireframe() const noexcept;

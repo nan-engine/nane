@@ -828,8 +828,8 @@ void EditorApplication::initialize(const CliOptions& options) {
     if (!renderer_.set_local_light_backend(options.local_light_backend)) {
         fatal("Invalid local-lighting backend");
     }
-    static_cast<void>(renderer_.set_tone_mapper(
-        resolve_scene_tone_mapper(options, scene_.tone_mapper)));
+    if (!renderer_.set_tone_mapper(resolve_scene_tone_mapper(options, scene_.tone_mapper)))
+        ui_.report_asset_error("Missing tone mapper. Rebuild project shaders with --tone-mappers or select another.");
     if (!renderer_.set_fog_settings(resolve_scene_fog(options, scene_.fog))) {
         fatal("Invalid fog settings or unsupported sampled depth/HDR blending");
     }
@@ -962,9 +962,8 @@ void EditorApplication::initialize(const CliOptions& options) {
     std::cout
         << "Editor controls: LMB select, Shift+LMB toggle group, W/E/R gizmo, F focus, Ctrl+D "
            "duplicate, Delete remove, RMB + WASD fly camera, F11 fullscreen Scene View, "
-           "F9 viewport statistics. Play controls: "
-           "WASD move/turn, Shift run, Space jump, mouse orbit, "
-           "Esc release mouse, LMB viewport recapture.\n";
+           "F9 viewport statistics. Configure Play controls in Audio & Input. "
+           "Esc releases the mouse. Click the viewport to recapture.\n";
 }
 
 void EditorApplication::main_loop(FramePlugins& plugins) {
@@ -1097,7 +1096,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
                 fatal("Scene lighting is unavailable; restart the editor with --gi voxel or a supported shadow resolution.");
             if (!renderer_.set_tone_mapper(
                     resolve_scene_tone_mapper(options_, scene_.tone_mapper)))
-                fatal("Scene tone mapper is invalid.");
+                ui_.report_asset_error("Scene tone mapper is unavailable. Check the project shader library.");
             if (!renderer_.set_subsurface_mode(
                     resolve_scene_subsurface(options_, scene_.subsurface)))
                 fatal("Scene subsurface mode is invalid.");
@@ -1484,6 +1483,15 @@ void EditorApplication::synchronize_gameplay_state() {
         loaded_module_asset_root_.clear();
         gameplay_.set_content_asset_root(ui_.asset_root());
         std::string error;
+        if (!gameplay_.load_project_defaults(scene_, error)) {
+            ui_.report_asset_error(std::move(error));
+            ui_.stop_play(scene_);
+            camera_ = edit_camera_before_play_;
+            submitted_scene_revision_ = 0U;
+            renderer_.invalidate_editor_scene();
+            observed_play_state_ = EditorPlayState::edit;
+            return;
+        }
         const std::filesystem::path project_dir = ui_.asset_root().parent_path();
         if (!project_dir.empty() &&
             std::filesystem::exists(project_dir / project_manifest_filename)) {
@@ -1971,11 +1979,15 @@ void EditorApplication::execute_mcp_command(
         } else if (ui_.play_state() == EditorPlayState::paused) {
             play_state = "paused";
         }
+        auto mappers = Json::array();
+        for (const auto& item : renderer_.tone_mappers()) mappers.push_back(item.token());
         succeed(
             "live editor state",
             Json{
                 {"protocol_version", "2025-11-25"},
                 {"mode", play_state},
+                {"tone_mapper", to_token(renderer_.tone_mapper())},
+                {"tone_mappers", std::move(mappers)},
                 {"fullscreen", (SDL_GetWindowFlags(window_.get()) & SDL_WINDOW_FULLSCREEN) != 0},
                 {"wireframe", renderer_.wireframe()},
                 {"geometry_lod", renderer_.cluster_lod_enabled() ? "cluster" : "mesh"},
@@ -4365,6 +4377,20 @@ void EditorApplication::execute_mcp_command(
         succeed("Weather updated", weather_state(scene_, renderer_, ui_.snow_controls));
         return;
     }
+    case McpCommandType::render_set_tone_mapper: {
+        const auto mapper = parse_tone_mapper(command.text.data());
+        if (!mapper || !renderer_.set_tone_mapper(*mapper)) {
+            fail("Unregistered tone mapper");
+            return;
+        }
+        if (ui_.play_state() == EditorPlayState::edit && scene_.tone_mapper != mapper) {
+            ui_.checkpoint_scene(scene_);
+            scene_.tone_mapper = mapper;
+            scene_.mark_content_changed();
+        }
+        succeed("Tone mapper applied", Json{{"tone_mapper", mapper->token()}});
+        return;
+    }
     case McpCommandType::render_set_motion_blur: {
         if (!renderer_.set_motion_blur_settings(command.motion_blur)) {
             fail("Motion blur settings are invalid or incompatible with the active AA mode");
@@ -4479,7 +4505,6 @@ void EditorApplication::execute_mcp_command(
     case McpCommandType::lighting_set:
     case McpCommandType::render_set_shadow_resolution:
     case McpCommandType::render_set_shadow_cache:
-    case McpCommandType::render_set_tone_mapper:
     case McpCommandType::render_set_depth_prepass:
     case McpCommandType::render_set_hair:
     case McpCommandType::render_set_lod_fade:

@@ -272,7 +272,7 @@ private:
     void handle_dialogue_input(const GameUiUpdateInput& in) noexcept;
 
     [[nodiscard]] const DialogueNode* current_dialogue_node() const noexcept;
-    [[nodiscard]] std::size_t current_menu_row_count() const noexcept;
+    [[nodiscard]] std::size_t current_menu_row_count(const InputActionSystem* input) const noexcept;
 
     void render_world_markers(GameOverlayCanvas& canvas, const UiScaler& scaler, const GameUiUpdateInput& in) const noexcept;
     void render_hud(GameOverlayCanvas& canvas, const UiScaler& scaler, const GameUiUpdateInput& in) const noexcept;
@@ -293,7 +293,6 @@ private:
     bool quit_requested_ = false;
 
     bool awaiting_rebind_ = false;
-    InputAction rebind_target_action_ = InputAction::interact;
     float nav_repeat_cooldown_ = 0.0F;
 
     std::array<UiSubtitleEntry, kMaxSubtitleSlots> subtitles_{};

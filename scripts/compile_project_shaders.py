@@ -199,6 +199,58 @@ def compile_materials(project, shared, folder, slots, work, compiler, validator,
         return list(pool.map(compile_one, work.items()))
 
 
+# The same exposed HDR signal can reach the display through any of these paths.
+TONE_DIR = "tone_mappers/"
+TONE_STAGES = {
+    "composite.frag.spv": ("composite.frag", []),
+    "tonemap.frag.spv": ("tonemap.frag", []),
+    "tonemap_quad.frag.spv": ("tonemap.frag", ["-DNANE_QUAD=1"]),
+    "motion_blur_scene.frag.spv": ("motion_blur.frag", ["-DNANE_MOTION_BLUR_RECONSTRUCTED=0"]),
+    "motion_blur_reconstructed.frag.spv": ("motion_blur.frag", ["-DNANE_MOTION_BLUR_RECONSTRUCTED=1"]),
+    "smaa_neighborhood.frag.spv": ("smaa_neighborhood.frag", []),
+    "smaa_neighborhood_blurred.frag.spv": ("smaa_neighborhood.frag", ["-DNANE_SMAA_BLURRED_SOURCE=1"]),
+    "smaa_temporal_resolve.frag.spv": ("smaa_temporal_resolve.frag", []),
+}
+
+
+def tone_sources(project):
+    directory = local(project, "shaders/tone_mappers")
+    sources = {}
+    for source in sorted(directory.glob("*.glsl")):
+        if not re.fullmatch(r"[a-z0-9_-]{1,55}", source.stem) or not safe(source.name):
+            raise ValueError(f"Invalid tone mapper name: {source.name}")
+        path = local(project, source.relative_to(project))
+        if not path.is_file():
+            raise ValueError(f"Missing tone mapper file: {source}")
+        sources["project." + source.stem] = path.read_bytes()
+    if not 1 <= len(sources) <= 256:
+        raise ValueError("Provide 1 to 256 shaders/tone_mappers/<name>.glsl files, or use --clear-tone-mappers")
+    return dict(sorted(sources.items()))
+
+
+def compile_tones(project, shared, folder, sources, work, compiler, validator):
+    includes, cases = [], []
+    for index, token in enumerate(sources, 3):
+        name = token.removeprefix("project.")
+        includes.extend([f"#define NANE_TONE_MAP naneTone{index}",
+                         f'#include "tone_mappers/{name}.glsl"', "#undef NANE_TONE_MAP"])
+        cases.append(f"    if (id == {index}u) return naneTone{index}(rgb);")
+    (folder / "nane_tone_mappers.glsl").write_text("\n".join(
+        includes + ["vec3 naneProjectToneMap(uint id, vec3 rgb) {"] + cases +
+        ["    return rgb;", "}", ""]), encoding="utf-8")
+    completed = []
+    for output, key in work.items():
+        source, flags = TONE_STAGES[key]
+        target = folder / key
+        subprocess.run([compiler, "-V", "--target-env", "vulkan1.3", "--target-env", "spirv1.5",
+                        "--spirv-val", "-DNANE_PROJECT_TONE_MAPPERS=1", f"-I{folder}",
+                        f"-I{project / 'shaders'}", f"-I{shared}", f"-I{shared / 'third_party/smaa'}",
+                        *flags, "-o", target, shared / source], check=True)
+        validate_binary(validator, target)
+        completed.append((output, target, shared / source, None))
+    return completed
+
+
 def run(args):
     project = args.project.resolve(strict=True)
     engine = args.engine.resolve(strict=True)
@@ -213,10 +265,34 @@ def run(args):
     if before is not None and len(before)>256*1024:
         raise ValueError("Shader manifest exceeds 256 KiB")
     data = json.loads(before, object_pairs_hook=unique) if before is not None else {"version": 1, "stages": {}}
-    if (not isinstance(data, dict) or set(data) - {"programs"} != {"version", "stages"}
+    if (not isinstance(data, dict) or set(data) - {"programs", "tone_mappers"} != {"version", "stages"}
             or type(data["version"]) is not int or data["version"] != 1 or not isinstance(data["stages"], dict)):
         raise ValueError("Expected version 1 and stages object")
     stages = data["stages"]
+    names = data.get("tone_mappers", [])
+    if (not isinstance(names, list) or len(names) > 256
+            or any(not isinstance(key, str) or not re.fullmatch(r"project\.[a-z0-9_-]{1,55}", key)
+                   for key in names) or sorted(set(names)) != names
+            or ("tone_mappers" in data and not names)):
+        raise ValueError("Invalid project tone mapper registry")
+    owns_tones = {k for k in TONE_STAGES if stages.get(k) == TONE_DIR + k}
+    if owns_tones != (set(TONE_STAGES) if names else set()):
+        raise ValueError("Incomplete tone mapper library")
+    sources = {}
+    if args.tone_mappers:
+        sources = tone_sources(project)
+        for key in TONE_STAGES:
+            if key in stages and key not in owns_tones:
+                raise ValueError(f"Tone mapper conflicts with custom stage: {key}")
+            stages[key] = TONE_DIR + key
+        data["tone_mappers"] = names = list(sources)
+    if args.clear_tone_mappers:
+        if not names:
+            raise ValueError("No tone mapper library to remove")
+        del data["tone_mappers"]
+        for key in owns_tones:
+            del stages[key]
+        names = []
     declared = data.get("programs", [])
     if (not isinstance(declared, list) or len(declared) > 16384
             or any(type(i) is not int or not 1 <= i <= 65535 for i in declared)
@@ -242,6 +318,8 @@ def run(args):
             data["programs"] = list(slots)
         else:
             data.pop("programs", None)
+    if args.unbind in owns_tones or args.only in owns_tones:
+        raise ValueError("Use --tone-mappers or --clear-tone-mappers for the complete display library")
     if args.unbind:
         if args.unbind not in stages:
             raise ValueError("No such project stage")
@@ -258,13 +336,14 @@ def run(args):
         if not delimiter or not source or key in stages:
             raise ValueError("Use --bind stage.frag.spv=local/file.frag for a new mapping")
         stages[key] = source + ".spv"
-    if (not stages and not args.check and not args.materials) or len(stages)>1024 or (args.only and args.only not in stages):
+    if (not stages and not args.check and not args.materials and not args.clear_tone_mappers) or len(stages)>1024 or (args.only and args.only not in stages):
         raise ValueError("Missing, empty or invalid stage selection")
     updated = (json.dumps(data, indent=2) + "\n").encode()
-    if (args.bind or args.materials) and len(updated)>256*1024:
+    if (args.bind or args.materials or args.tone_mappers) and len(updated)>256*1024:
         raise ValueError("Updated manifest would exceed 256 KiB")
     work = {}
     programs = {}
+    tone_work = {}
     checked_programs = False
     aliases = {}
     for key, relative in stages.items():
@@ -277,6 +356,11 @@ def run(args):
         owned = relative == PROGRAM_DIRECTORY + key and PROGRAM_STAGE.fullmatch(key)
         if relative.casefold().startswith(PROGRAM_DIRECTORY) and not owned:
             raise ValueError(f"Directory {PROGRAM_DIRECTORY} is reserved for material stages")
+        tone = key in TONE_STAGES and relative == TONE_DIR + key and bool(names)
+        if relative.casefold().startswith(TONE_DIR) and not tone:
+            raise ValueError("The tone_mappers directory is reserved for generated display stages")
+        if args.clear_tone_mappers or (args.tone_mappers and not tone):
+            continue
         if args.materials and not owned:
             continue
         if args.only and key != args.only:
@@ -284,6 +368,9 @@ def run(args):
         if args.bind and key != args.bind.partition("=")[0]:
             continue
         output = local(project, "assets/shaders/" + relative)
+        if tone and not args.check:
+            tone_work[output] = key
+            continue
         if owned and not args.materials and not checked_programs:
             if declared != list(material_slots(project)):
                 raise ValueError("Material bindings changed. Rebuild using --materials.")
@@ -297,6 +384,11 @@ def run(args):
         if args.bind and output.exists() and not source.is_file():
             raise ValueError(f"Cannot replace binary without its project source: {output}")
         work[output] = (source, shared / key[:-4])
+    if args.clear_tone_mappers:
+        if manifest.read_bytes() != before:
+            raise ValueError("Shader manifest changed. Retry.")
+        save(manifest, updated)
+        return
     validate = tool("spirv-val")
     if args.check:
         for path in work:
@@ -315,6 +407,11 @@ def run(args):
             # A lost source must never silently replace a working program with a starter.
             create = slots.keys() - set(declared) if args.materials else ()
             completed = compile_materials(project, shared, scratch, slots, programs, compiler, validate, create)
+        if tone_work:
+            sources = sources or tone_sources(project)
+            if list(sources) != names:
+                raise ValueError("Tone mappers changed. Rebuild using --tone-mappers.")
+            completed.extend(compile_tones(project, shared, scratch, sources, tone_work, compiler, validate))
         for i, (output, (source, template)) in enumerate(work.items()):
             create = not source.is_file()
             if create and not (args.bind and template.is_file()):
@@ -332,6 +429,8 @@ def run(args):
             if args.bind and output.exists() and output.read_bytes() != target.read_bytes():
                 raise ValueError(f"Conflicting binary. Choose a new output or edit the manifest: {output}")
             completed.append((output, target, source, candidate if create else None))
+        if tone_work and sources != tone_sources(project):
+            raise ValueError("Tone mapper sources changed during compilation. Retry.")
         if (programs or args.materials) and slots != material_slots(project):
             raise ValueError("Material slots changed during compilation. Retry.")
         if (manifest.read_bytes() if manifest.exists() else None) != before:
@@ -344,7 +443,7 @@ def run(args):
                     stream.write(template.read_bytes())
             save(output, target.read_bytes())
             print(f"{source} -> {output}")
-        if args.bind or args.materials:
+        if args.bind or args.materials or args.tone_mappers:
             save(manifest, updated)
 
 
@@ -358,6 +457,8 @@ if __name__ == "__main__":
     group.add_argument("--list", action="store_true", help="List available stage keys and active mappings")
     group.add_argument("--only", metavar="STAGE", help="Build only this existing stage")
     group.add_argument("--materials", action="store_true", help="Build the model shader variants for all shader slots")
+    group.add_argument("--tone-mappers", action="store_true", help="Build all shaders/tone_mappers/*.glsl")
+    group.add_argument("--clear-tone-mappers", action="store_true", help="Detach project display stages without deleting files")
     group.add_argument("--check", action="store_true", help="Validate prebuilt project binaries without writing")
     try:
         run(parser.parse_args())
