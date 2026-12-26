@@ -111,8 +111,8 @@ private:
     double animation_time_ = 0;
     McpControlPlane mcp_control_{};
     McpServer mcp_server_{mcp_control_};
-    std::bitset<32> mcp_keys_down_{};
-    std::bitset<32> mcp_keys_pressed_{};
+    std::bitset<input_key_count> mcp_keys_down_{};
+    std::bitset<input_key_count> mcp_keys_pressed_{};
     bool running_ = false;
     bool offscreen_capture_ = false;
     bool fullscreen_ = false;

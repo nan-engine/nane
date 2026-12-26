@@ -31,7 +31,7 @@ float scattering(Emitter light, vec3 ray, vec3 lateral, float center, float d2,
     if (start >= end) return 0.;
     // Distribute samples by the inverse-square light integral. Source radius
     // regularizes the core. Both solid surfaces and fog use the same depth cube.
-    float radius = authored ? (light.parameters.z > 1.5 ? .32 : .16) : light.parameters.x;
+    float radius = light.parameters.w>0. ? light.parameters.x : .1;
     float h = sqrt(d2 + radius*radius);
     float a = atan(start/h);
     const int samples = 12;
@@ -57,7 +57,7 @@ float scattering(Emitter light, vec3 ray, vec3 lateral, float center, float d2,
     }
     float stepAngle = (b-a) / float(samples);
     float probeT = spot ? clamp(h*tan(.5*(a+b)),start,end) : clamp(0.,start,end);
-    float medium = authored ? 0. : light.parameters.y;
+    float medium = authored ? fract(light.parameters.z) : light.parameters.y;
     if (lighting.snowfall.x>0.) {
         vec3 p = frame.eye.xyz+ray*(center+probeT);
         if (rainExposed(p)) {
@@ -71,12 +71,12 @@ float scattering(Emitter light, vec3 ray, vec3 lateral, float center, float d2,
     if (medium<=0.) return 0.;
     // Extinction to the scattering volume, independent of the background depth.
     medium *= exp(-max(0.,center+probeT)*snowMinimumExtinction(lighting.snowfall.x,lighting.snowfall.y));
-    if (authored) {
-        // Scene lights have no shadow cube. Integrate the clipped chord once.
+    if (light.parameters.w<=0.) {
+        // Without a cube, integrate the clipped chord once.
         float fade=max(0.,1.-(d2+probeT*probeT)/(r*r));
         // Integrate the reflector lobe along the visible chord instead of
         // lighting its whole length at the peak on a wide-angle luminaire.
-        if (spot && light.parameters.z > 1.5) {
+        if (spot) {
             float sum=0.;
             for (int i=0;i<4;++i) {
                 float t=h*tan(mix(a,b,(float(i)+.5)*.25));
@@ -85,7 +85,7 @@ float scattering(Emitter light, vec3 ray, vec3 lateral, float center, float d2,
                 float lobe=clamp(c*light.parameters.x+light.parameters.y,0.,1.);
                 sum+=lobe*lobe;
             }
-            angularWeight=.21*sum;
+            angularWeight=.25*sum;
         }
         float integral=(b-a)/h;
         return medium*integral*fade*fade*angularWeight;
@@ -126,9 +126,9 @@ void main() {
     float len = max(length(ray), 1e-6);
     ray /= len;
     vec3 toLight = light.sphere.xyz - frame.eye.xyz;
-    bool authored = light.parameters.w == 0. || light.parameters.w < -1.;
+    bool authored = lightIndex < lighting.localLightCounts.x - lighting.localLightCounts.z;
     bool spot = light.direction.w>.5;
-    float r = light.sphere.w*(authored && !spot ? .46 : 1.);
+    float r = light.sphere.w;
     float center = dot(toLight,ray);
     vec3 lateral = ray * center - toLight;
     float d2 = dot(lateral,lateral);

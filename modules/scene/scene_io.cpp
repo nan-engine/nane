@@ -1,4 +1,5 @@
 #include "water_json.hpp"
+#include "light_emitter.hpp"
 #include "ocean_bathymetry.hpp"
 #include "vfx_json.hpp"
 #include "weather_json.hpp"
@@ -857,7 +858,12 @@ bool save_scene_file(
         }
         if (node.kind == SceneNodeKind::point_light ||
             node.kind == SceneNodeKind::spot_light) {
-            ++local_light_count;
+            LightEmitter emitter;
+            if (const auto* data = node.component(light_emitter_type); data && !read_light_emitter(*data, emitter)) {
+                error = "Invalid light emitter.";
+                return false;
+            }
+            local_light_count += emitter.count();
             const PunctualLightType type = node.kind == SceneNodeKind::spot_light
                 ? PunctualLightType::spot
                 : PunctualLightType::point;
@@ -867,6 +873,11 @@ bool save_scene_file(
                 return false;
             }
         }
+    }
+
+    if (scene.point_shadow_count() > max_point_shadow_cubes) {
+        error = "Scene point shadow samples exceed the cube atlas capacity.";
+        return false;
     }
 
     Json metadata{{"format", "nane_scene"}, {"version", scene_file_version}};
@@ -1142,10 +1153,10 @@ bool save_scene_file(
                 encoded["light"]["night_only"] = true;
             }
             if (!node.light.voxel_gi) encoded["light"]["voxel_gi"] = false;
+            if (node.light.scattering_percent != 100)
+                encoded["light"]["scattering_percent"] = node.light.scattering_percent;
+            if (node.light.cast_shadows) encoded["light"]["cast_shadows"] = true;
             if (node.kind == SceneNodeKind::spot_light) {
-                if (node.light.cast_shadows) encoded["light"]["cast_shadows"] = true;
-                if (node.light.scattering_percent != 100)
-                    encoded["light"]["scattering_percent"] = node.light.scattering_percent;
                 encoded["light"]["inner_cone_degrees"] =
                     node.light.inner_cone_degrees;
                 encoded["light"]["outer_cone_degrees"] =
@@ -1482,7 +1493,7 @@ bool load_scene_file(
                 const Json& light_json = encoded["light"];
                 const bool has_night_only = light_json.contains("night_only");
                 const std::size_t expected_size = (is_spot ? 5U : 3U) +
-                    (is_spot && light_json.contains("scattering_percent") ? 1U : 0U) +
+                    (light_json.contains("scattering_percent") ? 1U : 0U) +
                     (has_night_only ? 1U : 0U) + (light_json.contains("voxel_gi") ? 1U : 0U) +
                     ((light_json.contains("cast_shadows") || light_json.contains("ray_shadow")) ? 1U : 0U);
                 if (light_json.size() != expected_size ||
@@ -1519,17 +1530,17 @@ bool load_scene_file(
                 // Read the old experimental name, always write the method-independent property.
                 const char* shadow_key = light_json.contains("cast_shadows") ? "cast_shadows" : "ray_shadow";
                 if (light_json.contains(shadow_key)) {
-                    if (!is_spot || !light_json[shadow_key].is_boolean() ||
+                    if (!light_json[shadow_key].is_boolean() ||
                         (light_json.contains("cast_shadows") && light_json.contains("ray_shadow"))) {
-                        error = "Expected a single boolean cast_shadows property on a spot light.";
+                        error = "Expected a single boolean cast_shadows property on a local light.";
                         return false;
                     }
                     light.cast_shadows = light_json[shadow_key].get<bool>();
                 }
                 if (light_json.contains("scattering_percent")) {
                     const auto& gain = light_json["scattering_percent"];
-                    if (!is_spot || !gain.is_number_integer() || gain < 0 || gain > 100) {
-                        error = "Spot scattering_percent must be an integer from 0 to 100.";
+                    if (!gain.is_number_integer() || gain < 0 || gain > 100) {
+                        error = "Light scattering_percent must be an integer from 0 to 100.";
                         return false;
                     }
                     light.scattering_percent = gain.get<std::uint8_t>();
@@ -1670,6 +1681,16 @@ bool load_scene_file(
                 if (!component_json::read_project_components(components, project_components)) {
                     error = "Invalid project component properties.";
                     return false;
+                }
+                if (project_components && project_components->contains(light_emitter_type)) {
+                    LightEmitter emitter;
+                    if ((*kind != SceneNodeKind::point_light && *kind != SceneNodeKind::spot_light) ||
+                        !read_light_emitter(project_components->at(light_emitter_type), emitter) ||
+                        local_light_count + emitter.count() - 1 > maximum_local_lights) {
+                        error = "Invalid light emitter or too many samples.";
+                        return false;
+                    }
+                    local_light_count += emitter.count() - 1;
                 }
                 for (const auto& [component_key, _] : components.items()) {
                     if (component_key == "project") continue;
@@ -2173,6 +2194,10 @@ bool load_scene_file(
             loaded.fog = settings;
         }
         loaded.mark_content_changed();
+        if (loaded.point_shadow_count() > max_point_shadow_cubes) {
+            error = "Scene point shadow samples exceed the cube atlas capacity.";
+            return false;
+        }
         output = std::move(loaded);
         return true;
     } catch (const std::exception&) {

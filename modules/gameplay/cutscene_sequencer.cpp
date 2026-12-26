@@ -844,7 +844,7 @@ bool valid_cutscene_sequence(const CutsceneSequence& seq) noexcept {
     for (const SequencerAudioClip& au : seq.audio_clips) {
         if (au.audio_asset_path.size() > 256U ||
             (!au.audio_asset_path.empty() &&
-             !valid_audio_asset_reference(au.audio_asset_path)) ||
+             !valid_audio_source_reference(au.audio_asset_path)) ||
             to_token(au.bus) == "unknown" ||
             !std::isfinite(au.start_time) || au.start_time < 0.0F ||
             !std::isfinite(au.volume) || au.volume < 0.0F || au.volume > 4.0F ||

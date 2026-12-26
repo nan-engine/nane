@@ -1125,7 +1125,7 @@ void CollisionWorld::clear() noexcept {
     capsules_.clear();
     convex_hulls_.clear();
     shared_meshes_.clear();
-    uniform_shoe_sounds_.clear();
+    uniform_contacts_.clear();
     triangle_meshes_.clear();
     std::fill(node_collider_lookup_.begin(), node_collider_lookup_.end(), NodeColliderRef{});
     bvh_nodes_.clear();
@@ -1237,9 +1237,9 @@ std::optional<std::uint32_t> CollisionWorld::intern_triangle_mesh(
     const std::size_t estimated_chunks =
         (tri_count + triangles_per_chunk - 1U) / triangles_per_chunk;
     mesh.indices.reserve(tri_count * 3U);
-    const bool has_sounds = !collision.material_shoe_sounds.empty() && collision.triangle_materials.size() == tri_count;
-    if (has_sounds) {
-        mesh.shoe_sounds = collision.material_shoe_sounds;
+    const bool has_contacts = !collision.material_contacts.empty() && collision.triangle_materials.size() == tri_count;
+    if (has_contacts) {
+        mesh.contacts = collision.material_contacts;
         mesh.triangle_materials.reserve(tri_count);
     }
     mesh.chunks.reserve(estimated_chunks);
@@ -1259,7 +1259,7 @@ std::optional<std::uint32_t> CollisionWorld::intern_triangle_mesh(
             glm::vec3 cmax(std::numeric_limits<float>::lowest());
             for (std::uint32_t idx = begin; idx < end; ++idx) {
                 const std::uint32_t src_t = tri_order[idx];
-                if (has_sounds) mesh.triangle_materials.push_back(collision.triangle_materials[src_t]);
+                if (has_contacts) mesh.triangle_materials.push_back(collision.triangle_materials[src_t]);
                 for (std::uint32_t corner = 0U; corner < 3U; ++corner) {
                     const std::uint32_t vi =
                         collision.triangle_indices[src_t * 3U + corner];
@@ -1413,15 +1413,23 @@ void CollisionWorld::rebuild_from_scene(
                 : nullptr;
         const auto record_counts = [&](bool is_trigger) {
             if (is_trigger) ++trigger_count_; else ++solid_count_;
-            if (!cooked || cooked->material_shoe_sounds.empty() || !find_node_collider(entry.id)) return;
+            if (!cooked || cooked->material_contacts.empty() || !find_node_collider(entry.id)) return;
             auto& ref = node_collider_lookup_[entry.id.index];
             if (ref.kind == ColliderStorageKind::triangle_mesh) return;
-            const auto& sounds = cooked->material_shoe_sounds;
-            const auto& sound = sounds.front();
-            if (sound.empty() || !std::ranges::all_of(sounds, [&](const auto& s){ return s == sound; })) return;
-            const auto it = std::ranges::find(uniform_shoe_sounds_, sound);
-            ref.shoe_sound = static_cast<std::uint32_t>(it - uniform_shoe_sounds_.begin());
-            if (it == uniform_shoe_sounds_.end()) uniform_shoe_sounds_.push_back(sound);
+            // Primitive colliders have no triangle ID. Keep the intersection
+            // of fields with the same value on every material of the mesh.
+            const auto& materials = cooked->material_contacts;
+            auto shared = materials.front();
+            std::erase_if(shared.fields,[&](const auto& field) {
+                return !std::ranges::all_of(materials,[&](const auto& material) {
+                    const auto* value = material.find(field.key);
+                    return value && *value == field.value;
+                });
+            });
+            if (shared.empty()) return;
+            const auto it = std::ranges::find(uniform_contacts_, shared);
+            ref.contact_index = static_cast<std::uint32_t>(it - uniform_contacts_.begin());
+            if (it == uniform_contacts_.end()) uniform_contacts_.push_back(std::move(shared));
         };
 
         if (resolved.shape == ColliderShape::sphere) {
@@ -2125,18 +2133,16 @@ void CollisionWorld::refit_bvh_storage_element(
     }
 }
 
-std::string_view CollisionWorld::shoe_contact_sound(const RaycastHit& hit) const noexcept {
+const ContactProperties* CollisionWorld::contact_properties(const RaycastHit& hit) const noexcept {
     const auto* ref = find_node_collider(hit.node_id);
-    if (!ref) return {};
+    if (!ref) return nullptr;
     if (ref->kind != ColliderStorageKind::triangle_mesh) {
-        if (ref->shoe_sound < uniform_shoe_sounds_.size()) return uniform_shoe_sounds_[ref->shoe_sound];
-        return {};
+        return ref->contact_index < uniform_contacts_.size() ? &uniform_contacts_[ref->contact_index] : nullptr;
     }
     const auto& mesh = shared_meshes_[triangle_meshes_[ref->first].shared_mesh_index];
-    if (hit.mesh_triangle >= mesh.triangle_materials.size()) return {};
+    if (hit.mesh_triangle >= mesh.triangle_materials.size()) return nullptr;
     const auto material = mesh.triangle_materials[hit.mesh_triangle];
-    if (material >= mesh.shoe_sounds.size()) return {};
-    return mesh.shoe_sounds[material];
+    return material < mesh.contacts.size() && !mesh.contacts[material].empty() ? &mesh.contacts[material] : nullptr;
 }
 
 std::optional<RaycastHit> CollisionWorld::raycast(

@@ -88,6 +88,7 @@ constexpr auto runtime_tool_names = std::to_array<std::string_view>({
     "window.set_mouse_capture",
     "input.key",
     "input.mouse_move",
+    "input.mouse_wheel",
     "input.mouse_button",
     "input.release_all",
     "engine.quit",
@@ -138,6 +139,7 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "editor.scene.remove_reverb_zone",
     "editor.audio.set_bus",
     "editor.audio.preview",
+    "editor.bindings.get", "editor.bindings.set", "editor.bindings.open", "editor.bindings.reload", "editor.component.set",
     "editor.scene.set_animator",
     "editor.scene.remove_animator",
     "editor.animation.preview",
@@ -169,6 +171,7 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "editor.material.get",
     "editor.material.set_tessellation",
     "editor.material.set_spom",
+    "editor.material.set_shader",
 #ifdef NANE_EDITOR_WHITEBOX
     "editor.white_box.place",
 #endif
@@ -823,6 +826,10 @@ void append_performance_tools(Json& tools) {
         false,
         false,
         true));
+    Json key_tokens = Json::array({"shift", "ctrl"});
+    for (std::size_t index = 1; index < input_key_count; ++index) {
+        key_tokens.push_back(nane::to_token(static_cast<InputKey>(index)));
+    }
     tools.push_back(tool_definition(
         "input.key",
         "Emulate an engine key",
@@ -831,11 +838,7 @@ void append_performance_tools(Json& tools) {
             Json{
                 {"key", Json{
                     {"type", "string"},
-                    {"enum", Json::array({
-                        "w", "a", "s", "d", "shift", "space", "e",
-                        "ctrl", "q", "escape", "v", "f", "r", "p",
-                        "1", "2", "3", "f4", "f6", "f7", "f8", "up", "down",
-                    })},
+                    {"enum", std::move(key_tokens)},
                 }},
                 {"action", action_schema},
             },
@@ -856,6 +859,17 @@ void append_performance_tools(Json& tools) {
         false,
         false,
         false));
+    tools.push_back(tool_definition(
+        "input.mouse_wheel",
+        "Scroll the mouse wheel",
+        "Inject fractional scroll steps into the next gameplay frame. Positive X is right and positive Y is up.",
+        object_schema(
+            Json{
+                {"delta_x", Json{{"type", "number"}}},
+                {"delta_y", Json{{"type", "number"}}},
+            },
+            Json::array({"delta_x", "delta_y"})),
+        false, false, false));
     tools.push_back(tool_definition(
         "input.mouse_button",
         "Emulate a mouse button",
@@ -1171,6 +1185,36 @@ void append_performance_tools(Json& tools) {
             {"volume", Json{{"type", "number"}, {"minimum", 0.0}, {"maximum", maximum_audio_volume}}},
             {"muted", Json{{"type", "boolean"}}},
         }, Json::array({"bus"})), false, false, true));
+    const Json binding_model{{"type","string"},{"maxLength",max_scene_asset_path_bytes}};
+    const Json binding_key{{"type","string"},{"minLength",1},{"maxLength",127}};
+    const Json binding_section{{"type","string"},{"enum",Json::array({"slots","components","animation_sets"})}};
+    const Json optional_object{{"type",Json::array({"object","null"})}};
+    tools.push_back(tool_definition(
+        "editor.bindings.get", "Inspect saved project or model bindings",
+        "Read a named entry or list entry names. Omit model for the project. Section defaults to slots.",
+        object_schema(Json{{"model",binding_model},{"section",binding_section},{"name",binding_key}}),
+        true,false,true));
+    tools.push_back(tool_definition(
+        "editor.bindings.open", "Open model slots",
+        "Open the model's animation, material and texture slots without creating a scene node.",
+        object_schema(Json{{"model",binding_model}}, Json::array({"model"})),false,false,false));
+    tools.push_back(tool_definition(
+        "editor.bindings.set", "Save one binding",
+        "Write a complete entry, or null to delete. Optional expected guards against stale edits. "
+        "Defaults to project slots. Model is a relative .naneasset.json path. Value and expected share 1023 bytes.",
+        object_schema(Json{{"model",binding_model},{"section",binding_section},{"name",binding_key},
+            {"value",optional_object},{"expected",optional_object}}, Json::array({"name","value"})),
+        false,true,true));
+    tools.push_back(tool_definition(
+        "editor.bindings.reload", "Refresh editor bindings",
+        "Read a saved model or project catalog and refresh previews without discarding pending edits.",
+        object_schema(Json{{"model",binding_model}}),false,false,true));
+    tools.push_back(tool_definition(
+        "editor.component.set", "Edit a project component on a scene node",
+        "Set an entire component object or null to remove. Read project_components from the node first. "
+        "Optional expected guards against stale edits. Undoable, save the scene separately.",
+        object_schema(Json{{"id",handle_schema},{"name",binding_key},{"value",optional_object},
+            {"expected",optional_object}},Json::array({"id","name","value"})),false,false,true));
     tools.push_back(tool_definition(
         "editor.audio.preview", "Preview or stop audio asset",
         "Preview a sandboxed audio asset or Sound Cue on the UI bus, or stop active preview playback.",
@@ -1245,6 +1289,7 @@ void append_performance_tools(Json& tools) {
                 {"light_color", light_color_schema},
                 {"affect_gi", Json{{"type","boolean"}}},
                 {"cast_shadows", Json{{"type","boolean"}}},
+                {"night_only", Json{{"type","boolean"}}},
                 {"scattering_percent", Json{{"type","integer"},{"minimum",0},{"maximum",100}}},
                 {"intensity_candela", Json{{"type", "number"}, {"minimum", 0.0},
                                               {"maximum", 1'000'000.0}}},
@@ -1290,6 +1335,8 @@ void append_performance_tools(Json& tools) {
             {"light_color", light_color_schema},
             {"affect_gi", Json{{"type","boolean"}}},
             {"cast_shadows", Json{{"type","boolean"}}},
+            {"night_only", Json{{"type","boolean"}}},
+            {"use_cone", Json{{"type","boolean"}}},
             {"scattering_percent", Json{{"type","integer"},{"minimum",0},{"maximum",100}}},
             {"intensity_candela", Json{{"type", "number"}, {"minimum", 0.0},
                                           {"maximum", 1'000'000.0}}},
@@ -1343,6 +1390,8 @@ void append_performance_tools(Json& tools) {
             {"limit", Json{{"type", "integer"}, {"minimum", 1}, {"maximum", 1000}}},
         }),
         true, false, true));
+    Json image_usages = Json::array();
+    for (const auto& usage : texture_usages) image_usages.push_back(usage.token);
     tools.push_back(tool_definition(
         "editor.assets.import", "Import source asset",
         "Queue a transactional background import into a directory below the asset root.",
@@ -1352,6 +1401,7 @@ void append_performance_tools(Json& tools) {
                                       {"maxLength", max_scene_asset_path_bytes}}},
                 {"destination_directory", Json{{"type", "string"},
                                                 {"maxLength", McpCommand::secondary_text_capacity - 1U}}},
+                {"image_usage", Json{{"type","string"},{"enum",std::move(image_usages)}}},
             },
             Json::array({"source_path"})),
         false, false, false));
@@ -1363,6 +1413,14 @@ void append_performance_tools(Json& tools) {
                                  {"maxLength", max_scene_asset_path_bytes}}}},
             Json::array({"path"})),
         true, false, true));
+    tools.push_back(tool_definition(
+        "editor.material.set_shader", "Assign project material shader",
+        "Choose a registered shader slot and optional scalar parameter. An empty name restores stock shading.",
+        object_schema(Json{
+            {"path",Json{{"type","string"},{"minLength",1},{"maxLength",max_scene_asset_path_bytes}}},
+            {"name",Json{{"type","string"},{"maxLength",127}}},
+            {"parameter",Json{{"type","number"},{"minimum",-1000000},{"maximum",1000000}}}},
+            Json::array({"path","name"})),false,false,true));
     tools.push_back(tool_definition(
         "editor.material.set_tessellation", "Set material tessellation",
         "Configure SPOM using the legacy tessellation material fields.",
@@ -1832,33 +1890,13 @@ void append_performance_tools(Json& tools) {
     return std::nullopt;
 }
 
-[[nodiscard]] std::optional<McpInputKey> parse_input_key(
+[[nodiscard]] std::optional<McpInputKey> parse_mcp_key(
     const std::string_view text) noexcept {
-    using Key = McpInputKey;
-    if (text == "w") return Key::w;
-    if (text == "a") return Key::a;
-    if (text == "s") return Key::s;
-    if (text == "d") return Key::d;
-    if (text == "shift") return Key::shift;
-    if (text == "space") return Key::space;
-    if (text == "e") return Key::e;
-    if (text == "ctrl") return Key::control;
-    if (text == "q") return Key::q;
-    if (text == "escape") return Key::escape;
-    if (text == "v") return Key::v;
-    if (text == "f") return Key::f;
-    if (text == "r") return Key::r;
-    if (text == "p") return Key::p;
-    if (text == "1") return Key::digit_1;
-    if (text == "2") return Key::digit_2;
-    if (text == "3") return Key::digit_3;
-    if (text == "f4") return Key::f4;
-    if (text == "f6") return Key::f6;
-    if (text == "f7") return Key::f7;
-    if (text == "f8") return Key::f8;
-    if (text == "up") return Key::arrow_up;
-    if (text == "down") return Key::arrow_down;
-    return std::nullopt;
+    if (text == "shift") return InputKey::left_shift;
+    if (text == "ctrl") return InputKey::left_ctrl;
+    const auto key = nane::parse_input_key(text);
+    if (key == InputKey::none) return std::nullopt;
+    return key;
 }
 
 [[nodiscard]] std::optional<AntiAliasingMethod> parse_anti_aliasing_method(
@@ -2164,6 +2202,8 @@ void append_performance_tools(Json& tools) {
         return true;
     };
     if (!flag("affect_gi",command.light.voxel_gi,McpCommand::edit_light_gi) ||
+        !flag("night_only",command.light.night_only,McpCommand::edit_light_night) ||
+        !flag("use_cone",command.use_cone,McpCommand::edit_light_cone) ||
         !flag("cast_shadows",command.light.cast_shadows,McpCommand::edit_spot_shadow)) return false;
     if (arguments.contains("scattering_percent")) {
         const auto& gain = arguments["scattering_percent"];
@@ -4591,6 +4631,74 @@ void append_performance_tools(Json& tools) {
         command.type = McpCommandType::editor_audio_set_bus;
         return true;
     }
+    if (name == "editor.bindings.open") {
+        const auto model = get_string(arguments,"model");
+        if (!only_keys(arguments,{"model"}) || !model || model->empty() ||
+            !copy_command_text(*model,command.text,error,"model")) {
+            if (error.empty()) error = "Specify a model asset path.";
+            return false;
+        }
+        command.type = McpCommandType::editor_bindings_open;
+        return copy_command_text("{}",command.secondary_text,error,"binding request");
+    }
+    if (name == "editor.bindings.get" || name == "editor.bindings.set" ||
+        name == "editor.bindings.reload" || name == "editor.component.set") {
+        const bool component = name == "editor.component.set";
+        const bool get = name == "editor.bindings.get";
+        const bool reload = name == "editor.bindings.reload";
+        if (component ? !only_keys(arguments,{"id","name","value","expected"}) :
+            get ? !only_keys(arguments,{"model","section","name"}) :
+            reload ? !only_keys(arguments,{"model"}) :
+            !only_keys(arguments,{"model","section","name","value","expected"})) {
+            error = "Unexpected binding or component argument";
+            return false;
+        }
+        if (component && (!arguments.contains("id") || !parse_node_handle(arguments["id"],command.node_id))) {
+            error = "A valid scene node handle is required";
+            return false;
+        }
+        if (arguments.contains("model")) {
+            const auto model = get_string(arguments,"model");
+            if (!model || model->empty() || !copy_command_text(*model,command.text,error,"model")) {
+                if (error.empty()) error = "Specify a model path or omit model";
+                return false;
+            }
+        }
+        if (arguments.contains("section")) {
+            const auto key = get_string(arguments,"section");
+            if (!key || (*key != "slots" && *key != "components" && *key != "animation_sets") ||
+                (*key != "slots" && arguments.contains("model"))) {
+                error = "Use slots, components or animation_sets. Models support slots only";
+                return false;
+            }
+        }
+        if (arguments.contains("name") || (!get && !reload)) {
+            const auto key = get_string(arguments,"name");
+            if (!key || key->empty() || key->size()>127 || key->find('\0')!=key->npos) {
+                error = "An entry name of 1 to 127 bytes is required";
+                return false;
+            }
+        }
+        if (!get && !reload && !arguments.contains("value")) {
+            error = "Provide an object as value or null to remove";
+            return false;
+        }
+        for (const auto key : {"value","expected"}) {
+            const auto entry = arguments.find(key);
+            if (entry != arguments.end() && !entry->is_object() && !entry->is_null()) {
+                error = "Value and expected must be objects or null";
+                return false;
+            }
+        }
+        Json payload = arguments;
+        payload.erase("model");
+        payload.erase("id");
+        if (!copy_command_text(payload.dump(),command.secondary_text,error,"binding request")) return false;
+        command.type = component ? McpCommandType::editor_component_set :
+            get ? McpCommandType::editor_bindings_get :
+            reload ? McpCommandType::editor_bindings_reload : McpCommandType::editor_bindings_set;
+        return true;
+    }
     if (name == "editor.audio.preview") {
         if (!only_keys(arguments, {"path", "stop", "volume"})) {
             error = "audio.preview accepts only path, stop, and volume";
@@ -4618,10 +4726,10 @@ void append_performance_tools(Json& tools) {
         }
         if (!stop_preview) {
             const auto path = get_string(arguments, "path");
-            if (!path || path->empty() || !valid_audio_asset_reference(*path) ||
+            if (!path || path->empty() || !valid_audio_source_reference(*path) ||
                 !copy_command_text(*path, command.text, error, "path")) {
                 if (error.empty()) {
-                    error = "audio.preview requires a valid relative audio/cue path unless stop=true";
+                    error = "audio.preview requires a valid audio file, cue or @slot unless stop=true";
                 }
                 return false;
             }
@@ -4821,7 +4929,7 @@ void append_performance_tools(Json& tools) {
                 "metallic", "roughness", "ambient_occlusion", "ior", "model",
                 "subsurface_profile", "subsurface_strength",
                 "light_color", "intensity_candela", "light_range", "affect_gi", "cast_shadows",
-                "inner_cone_degrees", "outer_cone_degrees", "scattering_percent"})) {
+                "inner_cone_degrees", "outer_cone_degrees", "scattering_percent", "night_only"})) {
             error = "create_node contains an unknown argument";
             return false;
         }
@@ -4881,7 +4989,7 @@ void append_performance_tools(Json& tools) {
                 "roughness", "ambient_occlusion", "ior", "model",
                 "subsurface_profile", "subsurface_strength",
                 "light_color", "intensity_candela", "light_range", "affect_gi", "cast_shadows",
-                "inner_cone_degrees", "outer_cone_degrees", "scattering_percent"}) ||
+                "inner_cone_degrees", "outer_cone_degrees", "scattering_percent", "night_only", "use_cone"}) ||
             !arguments.contains("id") ||
             !parse_node_handle(arguments["id"], command.node_id)) {
             error = "update_node requires a valid id and known patch fields";
@@ -4975,9 +5083,18 @@ void append_performance_tools(Json& tools) {
         return true;
     }
     if (name == "editor.assets.import") {
-        if (!only_keys(arguments, {"source_path", "destination_directory"})) {
-            error = "only source_path and destination_directory are accepted";
+        if (!only_keys(arguments, {"source_path", "destination_directory", "image_usage"})) {
+            error = "Only source_path, destination_directory and image_usage are accepted";
             return false;
+        }
+        if (arguments.contains("image_usage")) {
+            const auto token = get_string(arguments,"image_usage");
+            const auto usage = token ? parse_texture_usage(*token) : std::nullopt;
+            if (!usage) {
+                error = "Unknown image usage";
+                return false;
+            }
+            command.image_usage = *usage;
         }
         const auto source = get_string(arguments, "source_path");
         if (!source || source->empty() ||
@@ -5006,6 +5123,21 @@ void append_performance_tools(Json& tools) {
             return false;
         }
         command.type = McpCommandType::editor_get_material;
+        return true;
+    }
+    if (name == "editor.material.set_shader") {
+        const auto path = get_string(arguments,"path");
+        const auto program = get_string(arguments,"name");
+        const auto value = arguments.find("parameter");
+        if (!only_keys(arguments,{"path","name","parameter"}) || !path || path->empty() || !program ||
+            program->size()>127 || !copy_command_text(*path,command.text,error,"path") ||
+            !copy_command_text(*program,command.secondary_text,error,"name") ||
+            (value!=arguments.end() && (!value->is_number() || !(std::abs(value->get<double>())<=1.e6)))) {
+            if (error.empty()) error = "Specify a material path, shader name and optional finite parameter";
+            return false;
+        }
+        command.type = McpCommandType::editor_set_material_shader;
+        command.shader_parameter = arguments.value("parameter",1.F);
         return true;
     }
     if (name == "editor.material.set_spom" || name == "editor.material.set_tessellation") {
@@ -5798,7 +5930,7 @@ void append_performance_tools(Json& tools) {
             error = "key and action must be the only string arguments";
             return false;
         }
-        const auto key = parse_input_key(*key_text);
+        const auto key = parse_mcp_key(*key_text);
         const auto action = parse_input_action(*action_text);
         if (!key || !action) {
             error = "unsupported key or input action";
@@ -5809,7 +5941,7 @@ void append_performance_tools(Json& tools) {
         command.input_action = *action;
         return true;
     }
-    if (name == "input.mouse_move") {
+    if (name == "input.mouse_move" || name == "input.mouse_wheel") {
         const auto x = arguments.find("delta_x");
         const auto y = arguments.find("delta_y");
         if (x == arguments.end() || y == arguments.end() ||
@@ -5827,7 +5959,8 @@ void append_performance_tools(Json& tools) {
             error = "mouse deltas must be finite and within +/-1000000";
             return false;
         }
-        command.type = McpCommandType::input_mouse_move;
+        command.type = name == "input.mouse_wheel" ? McpCommandType::input_mouse_wheel :
+            McpCommandType::input_mouse_move;
         command.mouse_delta_x = static_cast<float>(delta_x);
         command.mouse_delta_y = static_cast<float>(delta_y);
         return true;

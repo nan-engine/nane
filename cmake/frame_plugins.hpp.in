@@ -1,5 +1,6 @@
 #pragma once
 #include "frame_plugin.hpp"
+#include "audio_engine.hpp"
 #include "nane_services.h"
 #ifdef _WIN32
 #include "project_plugin_host.hpp"
@@ -16,7 +17,16 @@ public:
     void load_project(const std::filesystem::path& root, bool editor) {
         project_.load(root, services_, editor);
     }
+
+    [[nodiscard]] bool reload_bindings(std::string& error) {
+        return project_.reload_bindings(error);
+    }
 #endif
+
+    [[nodiscard]] static AudioEngineOptions audio_options(const std::filesystem::path& root, bool hardware) {
+        AudioEngineOptions options{.asset_root = root, .enable_hardware_output = hardware};
+@audio_setup@        return options;
+    }
 
     [[nodiscard]] NaneServices services() const noexcept {
 #ifdef _WIN32
@@ -26,9 +36,10 @@ public:
 #endif
     }
 
-    void before_update([[maybe_unused]] float seconds) {
+    void before_update([[maybe_unused]] float seconds,
+                       [[maybe_unused]] ComponentPhase phase = ComponentPhase::play) {
 @updates@#ifdef _WIN32
-        project_.update(seconds);
+        project_.update(seconds, phase);
 #endif
     }
 
@@ -39,6 +50,11 @@ public:
     }
 
 private:
+    template<class T>
+    static void configure_audio(AudioEngineOptions& options) {
+        if constexpr (requires { T::configure_audio(options); }) T::configure_audio(options);
+    }
+
     template<class T>
     static void update(T& plugin, float seconds) {
         if constexpr (requires { plugin.before_update(seconds); }) plugin.before_update(seconds);

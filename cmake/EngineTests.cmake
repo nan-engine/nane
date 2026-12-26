@@ -139,6 +139,8 @@ if(NANE_HAS_authoring)
     set_target_properties(nane_asset_import_tests PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
     )
+    target_compile_definitions(nane_asset_import_tests PRIVATE
+        NANE_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
     nane_apply_cxx_warning_flags(nane_asset_import_tests)
     add_test(
         NAME nane_asset_import_tests
@@ -357,6 +359,7 @@ if(WIN32 AND NANE_HAS_gameplay)
         set_target_properties(${t} PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
         nane_apply_cxx_warning_flags(${t})
     endforeach()
+    target_link_libraries(nane_provider_consumer PRIVATE nane_engine glm::glm nlohmann_json::nlohmann_json)
     target_link_libraries(nane_provider_tests PRIVATE nane_engine glm::glm nlohmann_json::nlohmann_json)
     add_dependencies(nane_provider_tests nane_provider_fixture nane_provider_consumer)
     add_test(NAME nane_provider_tests COMMAND nane_provider_tests
@@ -372,6 +375,31 @@ if(WIN32 AND NANE_HAS_gameplay)
     endif()
     if(TARGET nane_lighting_tests AND TARGET nane_plugin_storm AND TARGET nane_plugin_rain AND TARGET nane_plugin_snow)
         add_test(NAME nane_standard_weather COMMAND nane_lighting_tests --plugins "${CMAKE_BINARY_DIR}/bin/plugins")
+    endif()
+endif()
+
+# Optional native integration fixtures. Python and the shader tools are not
+# runtime dependencies of exported projects.
+if(WIN32 AND TARGET nane_editor)
+    find_package(Python3 3.10 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME nane_editor_bindings COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_bindings_smoke.py" "$<TARGET_FILE:nane_editor>")
+        set_tests_properties(nane_editor_bindings PROPERTIES TIMEOUT 180)
+        find_program(NANE_TEST_GLSLANG glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin")
+        find_program(NANE_TEST_SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/Bin")
+        if(NANE_TEST_GLSLANG AND NANE_TEST_SPIRV_VAL)
+            add_test(NAME nane_project_shader_tools COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/project_shaders_smoke.py")
+            set_tests_properties(nane_project_shader_tools PROPERTIES TIMEOUT 180)
+            find_program(NANE_TEST_SPIRV_OPT spirv-opt HINTS "$ENV{VULKAN_SDK}/Bin")
+            if(NANE_TEST_SPIRV_OPT)
+                add_test(NAME nane_editor_material_programs COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_material_programs.py"
+                    "${CMAKE_CURRENT_SOURCE_DIR}" "$<TARGET_FILE:nane_editor>")
+                set_tests_properties(nane_editor_material_programs PROPERTIES TIMEOUT 300)
+            endif()
+        endif()
     endif()
 endif()
 

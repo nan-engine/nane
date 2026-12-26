@@ -1,6 +1,7 @@
 #include "audio_engine.hpp"
+#include "project_bindings.hpp"
 #include "audio_math.hpp"
-#include "thunder_recordings.hpp"
+#include "weather_recordings.hpp"
 
 #define MA_NO_ENGINE
 #define MA_NO_NODE_GRAPH
@@ -376,6 +377,7 @@ struct MixerVoice final {
 #endif
 
 struct AudioEngineState {
+    ProjectBindings bindings;
     static constexpr std::size_t max_voices = AudioEngine::max_voices;
     static constexpr std::size_t max_resident_clips =
         AudioEngine::max_resident_clips;
@@ -386,10 +388,8 @@ struct AudioEngineState {
     std::filesystem::path canonical_root{};
     std::uint32_t sample_rate = default_audio_sample_rate;
     // The device callback only reads PCM. All voices share the same immutable bank.
-    std::vector<float> thunder_pcm;
-    std::uint32_t thunder_pcm_rate = 0;
-    std::uint32_t last_thunder_take = thunder_take_count; // host thread only
-    std::vector<float> rain_pcm; // two immutable interleaved stereo loops
+    WeatherRecordings recordings;
+    std::uint32_t last_thunder_take = UINT32_MAX; // host thread only
     RainMix host_rain{}, mixer_rain{};
     glm::vec3 host_listener_position{};
     WaterSoundMix host_water{}, mixer_water{}, water_gain{};
@@ -400,7 +400,7 @@ struct AudioEngineState {
         float bubble = 0, velocity = 0, frequency = 0;
     };
     std::array<WaterChannel,2> water_channels{{{0x3248c9e1U}, {0xb973021dU}}};
-    double rain_cursor = 0;
+    std::array<double, 2> rain_cursor{};
     float drizzle_gain = 0, downpour_gain = 0, rain_cover = 0;
     std::array<float, 2> rain_low{};
 
@@ -842,10 +842,9 @@ struct AudioEngineState {
                 std::uint64_t total_clip_frames = 0;
                 std::uint32_t ch = 1;
                 if (is_thunder) {
-                    const std::size_t take_frames = thunder_pcm_rate * thunder_take_seconds;
-                    pcm = std::span{thunder_pcm}.subspan(v.resource_index * take_frames, take_frames);
-                    total_clip_frames = take_frames;
-                    effective_pitch = static_cast<float>(thunder_pcm_rate) / sr;
+                    pcm = recordings.thunder[v.resource_index];
+                    total_clip_frames = pcm.size();
+                    effective_pitch = static_cast<float>(recordings.rate) / sr;
                 } else {
                     if (v.resource_index >= max_resident_clips ||
                         !resident_clips[v.resource_index].ready.load(std::memory_order_acquire)) {
@@ -1114,24 +1113,18 @@ struct AudioEngineState {
             const float cover = mixer_rain.sheltered ? 1.0F : 0.0F;
             const float smooth = 1.0F - std::exp(-1.0F / (.065F * sr));
             const float lowpass = 1.0F - std::exp(-2.0F * std::numbers::pi_v<float> * 900.0F / sr);
-            const std::size_t loop_frames = rain_pcm.size() / 4;
-            const double step = static_cast<double>(thunder_pcm_rate) / sample_rate;
+            const double step = static_cast<double>(recordings.rate) / sample_rate;
             for (std::size_t f = 0; f < frames; ++f) {
                 drizzle_gain += smooth * (light - drizzle_gain);
                 downpour_gain += smooth * (heavy - downpour_gain);
                 rain_cover += smooth * (cover - rain_cover);
-                const auto a = static_cast<std::size_t>(rain_cursor);
-                const auto b = a+1 < loop_frames ? a+1 : 0;
-                const float frac = static_cast<float>(rain_cursor - static_cast<double>(a));
+                const auto first = recordings.read_loop(0, rain_cursor[0], step);
+                const auto second = recordings.read_loop(1, rain_cursor[1], step);
                 for (std::size_t ch = 0; ch < 2; ++ch) {
-                    const auto i = 2*a+ch, j = 2*b+ch, second = loop_frames*2;
-                    const float direct = drizzle_gain * std::lerp(rain_pcm[i], rain_pcm[j], frac) +
-                        downpour_gain * std::lerp(rain_pcm[second+i], rain_pcm[second+j], frac);
+                    const float direct = drizzle_gain * first[ch] + downpour_gain * second[ch];
                     rain_low[ch] += lowpass * (direct - rain_low[ch]);
                     sfx[2*f+ch] += std::lerp(direct, .26F*rain_low[ch], rain_cover);
                 }
-                rain_cursor += step;
-                if (rain_cursor >= static_cast<double>(loop_frames)) rain_cursor -= static_cast<double>(loop_frames);
             }
             ++bus_voice_counts[static_cast<std::size_t>(AudioBusId::sfx)];
             ++total_active_voices;
@@ -1538,19 +1531,10 @@ bool AudioEngine::initialize(
     auto st = std::make_unique<AudioEngineState>();
     st->options = options;
     st->canonical_root = std::move(canonical_root);
+    if (!st->canonical_root.empty() && !st->bindings.load(st->canonical_root, {}, error)) return false;
     st->sample_rate = options.sample_rate;
-    st->thunder_pcm_rate = std::min(st->sample_rate, thunder_recording_rate);
-    st->thunder_pcm.resize(thunder_take_count * thunder_take_seconds * st->thunder_pcm_rate);
-    if (!read_embedded_mono_audio(embedded_thunder_recordings(), st->thunder_pcm_rate, st->thunder_pcm)) {
-        error = "Unable to decode the built-in thunder recordings.";
-        return false;
-    }
+    if (!st->recordings.prepare(options, st->bindings, error)) return false;
     st->reverb_dsp.configure(st->sample_rate);
-    st->rain_pcm.resize(rain_loop_seconds * 4 * st->thunder_pcm_rate);
-    if (!read_embedded_audio(embedded_rain_recordings(), st->thunder_pcm_rate, 2, st->rain_pcm)) {
-        error = "Unable to decode the built-in rain recordings.";
-        return false;
-    }
 
     if (options.enable_hardware_output) {
         ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
@@ -1721,8 +1705,13 @@ void AudioEngine::stop_all_audio() noexcept {
     })) { state_->host_rain = {}; state_->host_water = {}; }
 }
 
+bool AudioEngine::reload_bindings(std::string& error) {
+    if (!state_) { error = "AudioEngine is not initialized."; return false; }
+    return state_->bindings.load(state_->canonical_root, {}, error);
+}
+
 AudioVoiceHandle AudioEngine::play_asset(
-    const std::string_view relative_asset_path,
+    std::string_view relative_asset_path,
     const AudioPlayParams& params,
     std::string& error) {
     error.clear();
@@ -1733,6 +1722,14 @@ AudioVoiceHandle AudioEngine::play_asset(
     if (state_->canonical_root.empty()) {
         error = "AudioEngine has no configured asset_root.";
         return {};
+    }
+    if (relative_asset_path.starts_with('@')) {
+        const auto id = relative_asset_path.substr(1);
+        relative_asset_path = state_->bindings.text(id, "audio");
+        if (relative_asset_path.empty()) {
+            error = "Unknown audio slot: " + std::string(id);
+            return {};
+        }
     }
     if (relative_asset_path.empty() ||
         !valid_audio_asset_reference(relative_asset_path)) {
@@ -1925,9 +1922,10 @@ AudioVoiceHandle AudioEngine::play_thunder(glm::vec3 position, float volume, flo
     if (!state_ || !(volume > 0 && volume <= 1) || !(duration >= 0.5F && duration <= 15)) return {};
     const auto handle = state_->allocate_voice_handle();
     if (!handle) return {};
-    std::uint32_t take = seed % thunder_take_count;
-    if (take == state_->last_thunder_take) {
-        take = (take + 1U + (seed / thunder_take_count) % (thunder_take_count - 1U)) % thunder_take_count;
+    const auto count = static_cast<std::uint32_t>(state_->recordings.thunder.size());
+    std::uint32_t take = seed % count;
+    if (count > 1 && take == state_->last_thunder_take) {
+        take = (take + 1U + (seed / count) % (count - 1U)) % count;
     }
     state_->host_voice_slots[handle->slot].start_command_seq = state_->next_command_seq;
     state_->mixer_live_generations[handle->slot].store(handle->generation, std::memory_order_release);

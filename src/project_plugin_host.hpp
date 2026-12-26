@@ -3,6 +3,7 @@
 #include "nane_services.h"
 #include <filesystem>
 #include <memory>
+#include <string>
 
 namespace nane {
 class ProjectPluginHost final {
@@ -13,7 +14,8 @@ public:
     ProjectPluginHost& operator=(const ProjectPluginHost&) = delete;
     void load(const std::filesystem::path& root, FramePluginServices& services, bool editor);
     [[nodiscard]] NaneServices services() const noexcept;
-    void update(float seconds) const noexcept;
+    [[nodiscard]] bool reload_bindings(std::string& error);
+    void update(float seconds, ComponentPhase phase = ComponentPhase::play);
     void render(const PluginFrame& frame) const noexcept;
 
 private:

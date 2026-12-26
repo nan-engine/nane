@@ -1,4 +1,5 @@
 #include "vulkan_renderer.hpp"
+#include "light_emitter.hpp"
 #include "coarse_depth_order.hpp"
 #include <algorithm>
 #include <bit>
@@ -134,11 +135,115 @@ bool VulkanRenderer::set_surface_data(SurfaceData data) noexcept {
     return true;
 }
 
+bool VulkanRenderer::has_material_program(std::uint16_t program) const noexcept {
+    return program==0 || std::ranges::binary_search(material_programs_,program);
+}
+
+bool VulkanRenderer::set_runtime_light_gain(SceneNodeId id, float gain) noexcept {
+    if (!id || !(gain >= 0.F && gain <= 1.F)) return false;
+    auto it = std::ranges::lower_bound(local_light_bindings_, id.index, {},
+        [](const LocalLightBinding& b) { return b.id.index; });
+    if (it == local_light_bindings_.end() || it->id != id) return false;
+    bool changed = false;
+    for (; it != local_light_bindings_.end() && it->id == id; ++it) {
+        auto& light = local_lights_[it->slot];
+        const float energy = it->intensity * gain;
+        if (light.color_intensity.w == energy) continue;
+        gi_local_dirty_ |= light.contributes_to_voxel_gi();
+        light.color_intensity.w = energy;
+        gi_local_dirty_ |= light.contributes_to_voxel_gi();
+        changed = true;
+    }
+    if (changed && ++local_light_revision_ == 0U) ++local_light_revision_;
+    return true;
+}
+
+void VulkanRenderer::reset_runtime_light_gains() noexcept {
+    bool changed = false;
+    for (const auto& binding : local_light_bindings_) {
+        auto& light = local_lights_[binding.slot];
+        const float energy = binding.intensity * binding.initial_gain;
+        if (light.color_intensity.w == energy) continue;
+        gi_local_dirty_ |= light.contributes_to_voxel_gi();
+        light.color_intensity.w = energy;
+        gi_local_dirty_ |= light.contributes_to_voxel_gi();
+        changed = true;
+    }
+    if (changed && ++local_light_revision_ == 0U) ++local_light_revision_;
+}
+
+bool VulkanRenderer::set_runtime_emitters(std::span<const RuntimeEmitter> lights, float scale) noexcept {
+    const auto base = local_lights_.size() - runtime_light_count_;
+    if (!(scale >= 0.F && scale <= 1.F) || lights.size() > maximum_local_lights - base) return false;
+
+    // The preallocated upload scratch has no outstanding readers. Stage the
+    // complete batch here so an invalid last sample leaves all caches intact.
+    auto& staged = local_lights_upload_;
+    staged.clear();
+    std::uint32_t shadows = 0;
+    bool spots = false, volume = false;
+    for (const auto& source : lights) {
+        const auto& emitter = source.emitter;
+        GpuPunctualLight packed{};
+        if (!emitter.valid() || emitter.count() > maximum_local_lights - base - staged.size() ||
+            emitter.count() > staged.capacity() - staged.size() ||
+            !make_gpu_punctual_light(source.light, source.type, source.world, packed)) return false;
+        spots |= source.type == PunctualLightType::spot;
+        volume |= emitter.density > 0.F;
+        packed.color_intensity.w *= scale * emitter.initial_gain;
+        for (unsigned i = 0; i < emitter.count(); ++i) {
+            auto sample = emitter.sample(packed, source.world, emitter.offset(i), source.light.scattering_percent);
+            for (int k = 0; k < 3; ++k)
+                if (!std::isfinite(sample.position_range[k])) return false;
+            if (sample.spot_scale_offset.w > 0.F) {
+                if (++shadows > max_point_shadow_cubes - authored_cube_count_) return false;
+                sample.spot_scale_offset.w = float(authored_cube_count_ + shadows);
+            }
+            staged.push_back(sample);
+        }
+    }
+    if (base + staged.size() > local_lights_.capacity()) return false;
+    if (scale == 0.F) {
+        staged.clear();
+        shadows = 0;
+        spots = volume = false;
+    }
+    bool changed = compact_point_count_ != 0 || staged.size() != runtime_light_count_;
+    for (auto i = base + staged.size(); i < local_lights_.size() && !gi_local_dirty_; ++i)
+        gi_local_dirty_ = local_lights_[i].contributes_to_voxel_gi();
+    local_lights_.resize(base + staged.size());
+    for (std::size_t i = 0; i < staged.size(); ++i) {
+        const auto& next = staged[i];
+        auto& previous = local_lights_[base + i];
+        if (next.spot_scale_offset.w > 0.F) {
+            const auto atlas = static_cast<unsigned>(next.spot_scale_offset.w) - 1U;
+            if (atlas >= authored_cube_count_ + runtime_shadow_count_ || point_cube_slots_[atlas] != base + i ||
+                previous.position_range != next.position_range || previous.spot_scale_offset.x != next.spot_scale_offset.x)
+                point_shadow_valid_[atlas] = false;
+            point_cube_slots_[atlas] = static_cast<std::uint32_t>(base + i);
+        }
+        if (previous.position_range == next.position_range && previous.color_intensity == next.color_intensity &&
+            previous.direction_type == next.direction_type && previous.spot_scale_offset == next.spot_scale_offset)
+            continue;
+        gi_local_dirty_ |= previous.contributes_to_voxel_gi() || next.contributes_to_voxel_gi();
+        previous = next;
+        changed = true;
+    }
+    runtime_light_count_ = static_cast<std::uint32_t>(staged.size());
+    runtime_shadow_count_ = shadows;
+    runtime_spots_ = spots;
+    runtime_density_ = volume;
+    compact_point_count_ = compact_volume_count_ = 0;
+    runtime_emission_ = scale;
+    if (changed && ++local_light_revision_ == 0U) ++local_light_revision_;
+    return true;
+}
+
 bool VulkanRenderer::set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept {
     const auto base = local_lights_.size() - runtime_light_count_;
     if (!std::isfinite(scale) || scale < 0.F || scale > 1.F || lights.size() > maximum_local_lights - base ||
         base + lights.size() > local_lights_.capacity()) return false;
-    std::uint32_t shadows = 0;
+    std::uint32_t shadows = 0, volumes = 0;
     for (const auto& p : lights) {
         for (int k = 0; k < 3; ++k) {
             if (!std::isfinite(p.position[k]) || !(p.color[k] >= 0.F && p.color[k] <= 1.F)) return false;
@@ -147,31 +252,36 @@ bool VulkanRenderer::set_runtime_lights(std::span<const RuntimePointLight> light
             !(p.intensity_candela >= 0.F && p.intensity_candela <= 1.e6F) ||
             !(p.scattering >= 0.F && p.scattering <= 1.F)) return false;
         if (p.casts_shadow()) {
-            if (!(p.source_radius >= .02F) || ++shadows > max_shadowed_runtime_lights) return false;
-        } else if (p.scattering != 0.F) return false;
+            if (!(p.source_radius >= .02F) || ++shadows > max_point_shadow_cubes - authored_cube_count_) return false;
+        } else if (p.scattering > 0.F) ++volumes;
     }
     if (scale == 0.F) {
         lights = {};
-        shadows = 0;
+        shadows = volumes = 0;
     }
-    bool changed = lights.size() != runtime_light_count_;
+    bool changed = lights.size() != runtime_light_count_ || compact_point_count_ != runtime_light_count_;
     // Removed emitters still contribute to cached radiance. Check the old
     // suffix before resizing, including when the whole batch is cleared.
     for (auto i = base + lights.size(); i < local_lights_.size() && !gi_local_dirty_; ++i)
         gi_local_dirty_ = local_lights_[i].contributes_to_voxel_gi();
     local_lights_.resize(base + lights.size());
-    // Stable partition into [authored | shadowed | surface-only] directly
+    // Stable partition into [scene | shadowed | volume | surface-only] directly
     // in the reserved array. Moving surface lights cannot move shadow cubes.
-    std::uint32_t cube = 0, plain = shadows;
+    std::uint32_t cube = 0, volume = shadows, plain = shadows + volumes;
     for (const auto& p : lights) {
         const bool shadow = p.casts_shadow();
-        const auto i = shadow ? cube++ : plain++;
+        const auto i = shadow ? cube++ : p.scattering > 0.F ? volume++ : plain++;
         auto& dst = local_lights_[base + i];
         const glm::vec4 bounds(p.position, p.range);
         const glm::vec4 energy(p.color, p.intensity_candela * scale);
-        const glm::vec4 params(p.source_radius, p.scattering, 0.F, shadow ? static_cast<float>(i + 1) : -1.F);
-        if (shadow && (i >= runtime_shadow_count_ || dst.position_range != bounds || dst.spot_scale_offset.x != params.x))
-            point_shadow_valid_[i] = false;
+        const auto atlas = authored_cube_count_ + i;
+        const glm::vec4 params(p.source_radius, p.scattering, 0.F, shadow ? static_cast<float>(atlas + 1) : -1.F);
+        if (shadow) {
+            if (i >= runtime_shadow_count_ || point_cube_slots_[atlas] != base + i ||
+                dst.position_range != bounds || dst.spot_scale_offset.x != params.x)
+                point_shadow_valid_[atlas] = false;
+            point_cube_slots_[atlas] = static_cast<std::uint32_t>(base + i);
+        }
         const auto tag = GpuPunctualLight::type_tag(false,p.voxel_gi);
         const bool emitter_changed = dst.position_range != bounds || dst.color_intensity != energy ||
                                      dst.direction_type.w != tag;
@@ -182,7 +292,9 @@ bool VulkanRenderer::set_runtime_lights(std::span<const RuntimePointLight> light
             changed = true;
         }
     }
-    runtime_light_count_ = static_cast<std::uint32_t>(lights.size());
+    runtime_spots_ = runtime_density_ = false;
+    compact_volume_count_ = shadows + volumes;
+    compact_point_count_ = runtime_light_count_ = static_cast<std::uint32_t>(lights.size());
     runtime_shadow_count_ = shadows;
     runtime_emission_ = scale;
     if (changed && ++local_light_revision_ == 0U) ++local_light_revision_;
@@ -226,16 +338,30 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
         const auto it = std::ranges::lower_bound(local_light_bindings_, id.index, {},
             [](const LocalLightBinding& b) { return b.id.index; });
         if (it == local_light_bindings_.end() || it->id != id) return false;
-        auto& light = local_lights_[it->slot];
-        const auto old_position = light.position_range;
-        const auto old_direction = light.direction_type;
-        if (!set_punctual_light_pose(light, {transform.x.w, transform.y.w, transform.z.w},
-                                    {-transform.x.z, -transform.y.z, -transform.z.z})) return false;
-        if (light.position_range != old_position || light.direction_type != old_direction) {
-            gi_local_dirty_ |= light.contributes_to_voxel_gi();
-            ++local_light_revision_;
-            if (!local_light_revision_) ++local_light_revision_;
+        const glm::vec3 forward{-transform.x.z, -transform.y.z, -transform.z.z};
+        const auto position = [&](glm::vec2 offset) {
+            const glm::vec4 local(offset, 0.F, 1.F);
+            return glm::vec3(glm::dot(transform.x, local), glm::dot(transform.y, local), glm::dot(transform.z, local));
+        };
+        // Validate the whole emitter before moving any sample.
+        auto last = it;
+        for (; last != local_light_bindings_.end() && last->id == id; ++last) {
+            auto check = local_lights_[last->slot];
+            if (!set_punctual_light_pose(check, position(last->offset), forward)) return false;
         }
+        bool changed = false;
+        for (auto sample = it; sample != last; ++sample) {
+            auto& light = local_lights_[sample->slot];
+            const auto old = light;
+            (void)set_punctual_light_pose(light, position(sample->offset), forward);
+            if (light.position_range != old.position_range || light.direction_type != old.direction_type) {
+                gi_local_dirty_ |= light.contributes_to_voxel_gi();
+                if (light.spot_scale_offset.w > 0.F)
+                    point_shadow_valid_[static_cast<unsigned>(light.spot_scale_offset.w) - 1U] = false;
+                changed = true;
+            }
+        }
+        if (changed && ++local_light_revision_ == 0U) ++local_light_revision_;
         return true;
     }
     const auto revision = runtime_transforms_.revision();

@@ -677,6 +677,30 @@ int main() {
             "PNG RGBA8 pixels round-trip exactly");
     }
 
+    // 1x1 RGBA16 PNG with samples 12af, 34ff, 5600, 7867.
+    constexpr std::array<std::uint8_t, 74> wide_png{
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x10, 0x06, 0x00, 0x00, 0x00, 0x4f, 0x85, 0x18, 0xca, 0x00, 0x00, 0x00,
+        0x11, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x10, 0x5a, 0x6f, 0xf2,
+        0x3f, 0x8c, 0xa1, 0x22, 0x1d, 0x00, 0x0e, 0x44, 0x03, 0x2a, 0x9c, 0x6b,
+        0x0c, 0xdf, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42,
+        0x60, 0x82,
+    };
+    expect(write_bytes(textures / "wide.png", wide_png) &&
+           write_json(textures / "wide.nanetexture.json",
+                      texture_metadata("wide", "textures/wide.png", "base_color", "srgb")),
+           "16-bit texture fixture");
+    constexpr auto wide_path = "painted/textures/wide.nanetexture.json";
+    const auto wide = nane::load_cooked_texture_asset(asset_root, wide_path);
+    expect(wide && wide->pixels == std::vector<std::uint8_t>{0x12, 0x34, 0x56, 0x78},
+           "16-bit texture keeps the high byte of each sample");
+    nane::CookedTextureLoadOptions wide_limit;
+    wide_limit.maximum_working_bytes = wide_png.size() + 11;
+    const auto bounded = nane::load_cooked_texture_asset(asset_root, wide_path, wide_limit);
+    expect(!bounded && bounded.error().code == nane::CookedTextureLoadErrorCode::limit_exceeded,
+           "16-bit temporary surface counts towards the decoding budget");
+
     constexpr std::array<std::uint8_t, 8U> raw_pixels{
         1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U};
     expect(
@@ -1047,9 +1071,9 @@ int main() {
         // Two repetitions of selectors 0..7, packed little-endian.
         block.pixels = {12, 0, 0x88, 0xc6, 0xfa, 0x88, 0xc6, 0xfa};
         std::vector<std::uint8_t> rgba;
-        std::string error;
+        std::string decode_error;
         auto check_palette = [&](const std::array<std::uint8_t, 8>& expected) {
-            if (!nane::decode_bc_mip0_to_rgba8(block, rgba, error) || rgba.size() != 64) return false;
+            if (!nane::decode_bc_mip0_to_rgba8(block, rgba, decode_error) || rgba.size() != 64) return false;
             for (std::size_t pixel = 0; pixel < 16; ++pixel) {
                 const auto v = expected[pixel % 8];
                 const std::array<std::uint8_t, 4> grey{v, v, v, 255};
@@ -1062,7 +1086,7 @@ int main() {
         expect(check_palette({0, 12, 2, 4, 7, 9, 0, 255}), "BC4 preserves six-level UNORM rounding");
         block.pixel_format = nane::CookedTexturePixelFormat::bc7_unorm;
         block.pixels.assign(16, 0);
-        expect(!nane::decode_bc_mip0_to_rgba8(block, rgba, error) && rgba.empty(),
+        expect(!nane::decode_bc_mip0_to_rgba8(block, rgba, decode_error) && rgba.empty(),
                "BC7 without a mode bit clears output and reports a decode error");
     }
 

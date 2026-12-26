@@ -1,4 +1,7 @@
 #include "editor_application.hpp"
+#include "light_emitter.hpp"
+#include "editor_bindings.hpp"
+#include "animation_controller.hpp"
 #include "editor_panels.hpp"
 #include "weather_control.hpp"
 #include "frame_plugins.hpp"
@@ -129,6 +132,8 @@ using Json = nlohmann::json;
             {"range", value.light.range},
             {"affect_gi", value.light.voxel_gi},
             {"cast_shadows", value.light.cast_shadows},
+            {"night_only", value.light.night_only},
+            {"use_cone", value.kind == SceneNodeKind::spot_light},
             {"scattering_percent", value.light.scattering_percent},
             {"inner_cone_degrees", value.light.inner_cone_degrees},
             {"outer_cone_degrees", value.light.outer_cone_degrees},
@@ -303,6 +308,9 @@ using Json = nlohmann::json;
     } else {
         result["npc_ai"] = nullptr;
     }
+    if (!depth || value.project_components) {
+        result["project_components"] = value.project_components ? *value.project_components : Json::object();
+    }
     if (renderer != nullptr &&
         value.kind == SceneNodeKind::model &&
         !value.asset_path.empty()) {
@@ -374,6 +382,8 @@ using Json = nlohmann::json;
     const MaterialTessellation& tessellation = snapshot.tessellation;
     return Json{
         {"path", snapshot.relative_path},
+        {"shader",snapshot.shader},
+        {"shader_parameter",snapshot.shader_parameter},
         {"name", snapshot.name},
         {"displacement_texture",
          snapshot.displacement_texture.empty()
@@ -459,6 +469,8 @@ void apply_light_patch(
     const McpCommand& command) noexcept {
     if ((command.edit_mask & McpCommand::edit_light_gi) != 0U)
         light.voxel_gi = command.light.voxel_gi;
+    if ((command.edit_mask & McpCommand::edit_light_night) != 0U)
+        light.night_only = command.light.night_only;
     if ((command.edit_mask & McpCommand::edit_spot_shadow) != 0U)
         light.cast_shadows = command.light.cast_shadows;
     if ((command.edit_mask & McpCommand::edit_spot_scattering) != 0U)
@@ -808,7 +820,7 @@ void EditorApplication::initialize(const CliOptions& options) {
                          options.model_vertex_format, asset_root->ocean_shader_directory(),
                          options.cluster_lod.value_or(asset_root->cluster_lod) && options.visibility_backend != "cpu",
                          asset_root->scene_draw_capacity, options.mesh_shaders.value_or(asset_root->mesh_shaders),
-                         asset_root->surface_shader_directory(), asset_root->solar_day);
+                         asset_root->surface_shader_directory(), asset_root->solar_day, asset_root->path);
     std::string font_error;
     if (!configure_project_overlay_font(asset_root->path, project_overlay_font_, gameplay_, renderer_, font_error)) {
         fatal(font_error);
@@ -895,20 +907,14 @@ void EditorApplication::initialize(const CliOptions& options) {
     {
         std::string audio_error;
         if (!audio_engine_.initialize(
-                AudioEngineOptions{
-                    .asset_root = asset_root->path,
-                    .enable_hardware_output = true,
-                },
+                FramePlugins::audio_options(asset_root->path, true),
                 audio_error)) {
             std::cerr << "warning: hardware audio output unavailable ("
                       << audio_error
                       << "); falling back to headless mixer.\n";
             audio_error.clear();
             if (!audio_engine_.initialize(
-                    AudioEngineOptions{
-                        .asset_root = asset_root->path,
-                        .enable_hardware_output = false,
-                    },
+                    FramePlugins::audio_options(asset_root->path, false),
                     audio_error)) {
                 std::cerr << "warning: headless audio initialization failed: "
                           << audio_error << "\n";
@@ -1050,6 +1056,20 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             running_ = false;
             break;
         }
+        if (std::exchange(ui_.project_bindings_changed, false)) {
+#ifdef _WIN32
+            std::string error;
+            if (!plugins.reload_bindings(error)) ui_.report_asset_error(std::move(error));
+#endif
+            submitted_scene_instance_id_ = 0;
+        }
+        if (std::exchange(ui_.model_bindings_changed, false)) {
+            // No references to preview clips may survive retirement of the asset cache.
+            const auto provider = make_renderer_skeletal_provider(&renderer_);
+            edit_animator_preview_.clear(&provider);
+            renderer_.reset_editor_asset_cache();
+            submitted_scene_instance_id_ = 0;
+        }
         if (ui_.consume_startup_camera_requested()) {
             camera_ = scene_startup_camera(scene_, options_.camera_z_explicit
                 ? std::optional<double>(options_.camera_z) : std::nullopt);
@@ -1132,7 +1152,8 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             sublevels_.update(scene_, camera_.position(), error);
             if (!error.empty()) std::cerr << "Sublevel: " << error << '\n';
         }
-        plugins.before_update(delta_seconds);
+        plugins.before_update(delta_seconds, ui_.play_state() == EditorPlayState::edit ? ComponentPhase::edit :
+            ui_.play_state() == EditorPlayState::playing ? ComponentPhase::play : ComponentPhase::paused);
         update_scene_snapshot();
         if (ui_.play_state() == EditorPlayState::playing) {
             update_gameplay(delta_seconds);
@@ -1801,6 +1822,11 @@ namespace {
     case McpCommandType::render_set_foliage_alpha:
     case McpCommandType::render_set_snow_mesh:
     case McpCommandType::render_set_vegetation_aa:
+    case McpCommandType::editor_bindings_set:
+    case McpCommandType::editor_bindings_open:
+    case McpCommandType::editor_bindings_reload:
+    case McpCommandType::editor_set_material_shader:
+    case McpCommandType::editor_component_set:
     case McpCommandType::editor_set_collider:
     case McpCommandType::editor_remove_collider:
     case McpCommandType::editor_set_rigid_body:
@@ -1864,6 +1890,7 @@ void EditorApplication::execute_mcp_command(
         switch (command.type) {
         case McpCommandType::debug_get_metrics:
         case McpCommandType::editor_get_state:
+        case McpCommandType::editor_bindings_get:
         case McpCommandType::editor_set_geometry_lod:
         case McpCommandType::editor_list_nodes:
         case McpCommandType::editor_find_by_uuid:
@@ -1897,6 +1924,7 @@ void EditorApplication::execute_mcp_command(
         McpCommand::edit_subsurface_profile |
         McpCommand::edit_subsurface_strength;
     constexpr std::uint32_t light_edit_mask =
+        McpCommand::edit_light_cone | McpCommand::edit_light_night |
         McpCommand::edit_spot_scattering |
         McpCommand::edit_light_gi |
         McpCommand::edit_light_color |
@@ -1906,8 +1934,6 @@ void EditorApplication::execute_mcp_command(
         McpCommand::edit_spot_inner |
         McpCommand::edit_spot_outer;
     constexpr std::uint32_t spot_edit_mask =
-        McpCommand::edit_spot_scattering |
-        McpCommand::edit_spot_shadow |
         McpCommand::edit_spot_inner |
         McpCommand::edit_spot_outer;
 
@@ -2150,19 +2176,22 @@ void EditorApplication::execute_mcp_command(
             Json{{"material", material_snapshot_json(snapshot)}});
         return;
     }
+    case McpCommandType::editor_set_material_shader:
     case McpCommandType::editor_set_material_tessellation: {
+        const bool shader = command.type == McpCommandType::editor_set_material_shader;
         MaterialEditorSnapshot snapshot;
         std::string error;
-        if (!ui_.set_material_tessellation(
+        if (!ui_.edit_material(
                 path_from_utf8(command.text.data()),
-                command.tessellation,
+                shader ? std::nullopt : std::optional{command.tessellation},
+                command.secondary_text.data(), command.shader_parameter,
                 snapshot,
                 error)) {
             fail(error);
             return;
         }
         succeed(
-            "material SPOM saved",
+            shader ? "material shader saved" : "material SPOM saved",
             Json{{"material", material_snapshot_json(snapshot)}});
         return;
     }
@@ -2552,6 +2581,74 @@ void EditorApplication::execute_mcp_command(
                 {"muted", audio_engine_.bus_muted(bus)},
                 {"audio", audio_engine_state_json(audio_engine_)},
             });
+        return;
+    }
+    case McpCommandType::editor_bindings_get:
+    case McpCommandType::editor_bindings_set:
+    case McpCommandType::editor_bindings_open:
+    case McpCommandType::editor_bindings_reload:
+    case McpCommandType::editor_component_set: {
+        const bool read = command.type == McpCommandType::editor_bindings_get;
+        if (!read && ui_.play_state() != EditorPlayState::edit) {
+            fail("Editing bindings and components is locked during Play");
+            return;
+        }
+        auto* bindings = ui_.binding_editor();
+        if (!bindings) { fail("Open a writable project first"); return; }
+        const auto request = Json::parse(command.secondary_text.data(),nullptr,false);
+        if (!request.is_object()) { fail("Invalid binding payload"); return; }
+        std::string error;
+        if (command.type == McpCommandType::editor_component_set) {
+            const auto node = scene_.node(command.node_id);
+            if (!node) { fail("Scene node handle is stale or invalid"); return; }
+            const auto& key = request.at("name").get_ref<const std::string&>();
+            const auto& value = request.at("value");
+            const auto* previous = node->get().component(key);
+            const Json current = previous ? *previous : Json(nullptr);
+            if (request.contains("expected") && request.at("expected") != current) {
+                fail("Component changed. Read the current node before editing again.");
+                return;
+            }
+            if (value != current) {
+                if (!value.is_null()) {
+                    if (!bindings->validate_component(node->get(),key,value,error)) { fail(error); return; }
+                    if (key == animation_controller_type) {
+                        const auto* clips = renderer_.find_model_animations(node->get().asset_path);
+                        AnimationStateMachine machine;
+                        if (!clips || !build_animation_controller(value,*clips,machine,error)) {
+                            fail(clips ? error : "Load a model with clips before adding a controller.");
+                            return;
+                        }
+                    }
+                }
+                ui_.checkpoint_scene(scene_);
+                const bool applied = value.is_null() ? scene_.remove_component(command.node_id,key) :
+                    scene_.set_component(command.node_id,key,value);
+                if (!applied) { fail("Invalid component, node type or light budget"); return; }
+            }
+            succeed("Project component",Json{{"changed",value != current},
+                {"node",scene_node_json(scene_,command.node_id)}});
+            return;
+        }
+        const std::string_view model = command.text.data();
+        if (command.type == McpCommandType::editor_bindings_open) {
+            if (!bindings->open_model(model,error)) { fail(error); return; }
+            succeed("Model slots opened",Json{{"model",model}});
+            return;
+        }
+        const bool reload = command.type == McpCommandType::editor_bindings_reload;
+        Json result;
+        if (!bindings->access(model,request,reload,result,error)) { fail(error); return; }
+        if (reload || result.at("changed") == true) {
+            if (model.empty()) {
+                ui_.project_bindings_changed = true;
+                if (audio_engine_.initialized() && !audio_engine_.reload_bindings(error))
+                    result["audio_warning"] = error;
+            } else {
+                ui_.model_bindings_changed = true;
+            }
+        }
+        succeed("Bindings",std::move(result));
         return;
     }
     case McpCommandType::editor_audio_preview: {
@@ -3605,6 +3702,11 @@ void EditorApplication::execute_mcp_command(
         }
         PunctualLight candidate_light{};
         apply_light_patch(candidate_light, command);
+        if (command.node_kind == SceneNodeKind::point_light && candidate_light.cast_shadows &&
+            scene_.point_shadow_count() >= max_point_shadow_cubes) {
+            fail("point shadow atlas capacity exhausted");
+            return;
+        }
         if (local_light && !valid_punctual_light(
                 candidate_light,
                 command.node_kind == SceneNodeKind::spot_light
@@ -3708,16 +3810,27 @@ void EditorApplication::execute_mcp_command(
             fail("photometric fields can patch only point and spot lights");
             return;
         }
-        if (node->get().kind == SceneNodeKind::point_light &&
-            (command.edit_mask & spot_edit_mask) != 0U) {
+        const auto kind = (command.edit_mask & McpCommand::edit_light_cone) == 0U ? node->get().kind :
+            command.use_cone ? SceneNodeKind::spot_light : SceneNodeKind::point_light;
+        if (kind == SceneNodeKind::point_light && (command.edit_mask & spot_edit_mask) != 0U) {
             fail("point lights reject spot cone fields");
             return;
         }
         PunctualLight candidate_light = node->get().light;
         apply_light_patch(candidate_light, command);
+        if (kind == SceneNodeKind::point_light && candidate_light.cast_shadows &&
+            (node->get().kind != kind || !node->get().light.cast_shadows)) {
+            LightEmitter emitter;
+            const auto* data = node->get().component(light_emitter_type);
+            if ((data && !read_light_emitter(*data,emitter)) ||
+                scene_.point_shadow_count()+emitter.count() > max_point_shadow_cubes) {
+                fail("not enough point shadow cubes for all samples");
+                return;
+            }
+        }
         if (local_light && !valid_punctual_light(
                 candidate_light,
-                node->get().kind == SceneNodeKind::spot_light
+                kind == SceneNodeKind::spot_light
                     ? PunctualLightType::spot
                     : PunctualLightType::point)) {
             fail("merged local light patch violates the photometric/cone contract");
@@ -3728,7 +3841,7 @@ void EditorApplication::execute_mcp_command(
         const bool name_changed =
             (command.edit_mask & McpCommand::edit_name) != 0U &&
             current.name != command.name.data();
-        const bool light_changed = local_light && candidate_light != current.light;
+        const bool light_changed = local_light && (candidate_light != current.light || kind != current.kind);
         const bool content_changed =
             ((command.edit_mask & McpCommand::edit_visible) != 0U &&
              current.visible != command.enabled) ||
@@ -3820,6 +3933,7 @@ void EditorApplication::execute_mcp_command(
             value.material.subsurface_strength = command.material.subsurface_strength;
         }
         if (local_light) {
+            value.kind = kind;
             value.light = candidate_light;
         }
         if (content_changed) {
@@ -3964,7 +4078,7 @@ void EditorApplication::execute_mcp_command(
         if (!ui_.queue_import_external(
                 path_from_utf8(command.text.data()),
                 path_from_utf8(command.secondary_text.data()),
-                error)) {
+                error, command.image_usage)) {
             fail(std::move(error));
             return;
         }
@@ -4375,6 +4489,7 @@ void EditorApplication::execute_mcp_command(
     case McpCommandType::window_set_mouse_capture:
     case McpCommandType::input_key:
     case McpCommandType::input_mouse_move:
+    case McpCommandType::input_mouse_wheel:
     case McpCommandType::input_mouse_button:
     case McpCommandType::input_release_all:
         fail("runtime-only MCP command is unavailable in the editor profile");

@@ -57,11 +57,13 @@ The Inspector shows the selection count and edits the active node's transform, r
 
 ## Import and place assets
 
-In Edit mode, open **File → Import assets** (**Ctrl+I**), or drag files into Assets. The editor imports FBX, OBJ, glTF, GLB, DAE, PLY, STL and 3DS models, PNG, JPEG, TGA, HDR, BMP, DDS and EXR images, and WAV, OGG and FLAC audio. Import into a writable source project. Each file in a batch publishes to its own directory under `assets/`. Give the import a fresh name when the destination exists.
+In Edit mode, open **File → Import assets** (**Ctrl+I**), or drag files into Assets. The editor imports FBX, OBJ, glTF, GLB, DAE, PLY, STL and 3DS models, PNG, JPEG, TGA, HDR, BMP, DDS and EXR images, and WAV, OGG, FLAC and MP3 audio. Import into a writable source project. Each file in a batch publishes to its own directory under `assets/`. Give the import a fresh name when the destination exists.
 
 A model package contains a `.naneasset.json` manifest, a `.nanemesh` file, submesh ranges, separate material manifests and referenced textures. The static import path bakes source transforms. Use the character and animation pipeline for skinned content. The content guide specifies axes, units, socket names, layout and animation manifests. [Content pipeline](CONTENT_PIPELINE_CONTRACT.md)
 
-Select the cooked model or prefab and choose **Add to Scene**, double-click it, or drag it into Scene View. Model placement centers the model on the ground near the camera with an explicit transform. A prefab instance gets new node UUIDs. Edit PBR factors in **Material Editor** and use Save or Revert. The `shoe_contact_sound` material field accepts a project-relative WAV, OGG, FLAC or `.naneaudio.json` asset. A triangle-mesh collider can distinguish surfaces inside the same model.
+Select the cooked model or prefab and choose **Add to Scene**, double-click it, or drag it into Scene View. Model placement centers the model on the ground near the camera with an explicit transform. A prefab instance gets new node UUIDs. Edit PBR factors in **Material Editor** and use Save or Revert. **Contact properties** stores project-defined typed fields. A triangle-mesh collider can distinguish surfaces inside the same model. Older materials with `shoe_contact_sound` load that entry as a named audio property.
+
+Use **Inspector → Bindings** for [project settings, model slots and component definitions](PROJECT_BINDINGS.md). Change clip assignments and events under **Animation**, and use **Object → Add Component** for individual overrides. Project and model catalogs have their own Save buttons. Components on objects are saved with the scene.
 
 ## Block out a level
 

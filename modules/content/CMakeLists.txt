@@ -12,6 +12,7 @@ target_sources(nane_engine PRIVATE
     meshlets.cpp
     png_encoder.cpp
     skeletal_animation.cpp
+    animation_controller.cpp
     motion_matching.cpp
 )
 

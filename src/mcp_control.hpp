@@ -2,7 +2,9 @@
 
 #include "cli_options.hpp"
 #include "cooked_model_asset.hpp"
+#include "cooked_texture_asset.hpp"
 #include "hair_rendering.hpp"
+#include "input_actions.hpp"
 #include "navigation.hpp"
 #include "scene_document.hpp"
 
@@ -56,6 +58,7 @@ enum class McpCommandType : std::uint8_t {
     window_set_mouse_capture,
     input_key,
     input_mouse_move,
+    input_mouse_wheel,
     input_mouse_button,
     input_release_all,
     editor_get_state,
@@ -80,6 +83,11 @@ enum class McpCommandType : std::uint8_t {
     editor_remove_reverb_zone,
     editor_audio_set_bus,
     editor_audio_preview,
+    editor_bindings_get,
+    editor_bindings_open,
+    editor_bindings_set,
+    editor_bindings_reload,
+    editor_component_set,
     editor_prefab_save,
     editor_prefab_instantiate,
     editor_prefab_unpack,
@@ -96,6 +104,7 @@ enum class McpCommandType : std::uint8_t {
     editor_import_asset,
     editor_get_material,
     editor_set_material_tessellation,
+    editor_set_material_shader,
     editor_create_flat_ground,
     editor_scatter_model,
     editor_set_animator,
@@ -123,31 +132,7 @@ enum class McpCommandType : std::uint8_t {
     team_open,
 };
 
-enum class McpInputKey : std::uint8_t {
-    w,
-    a,
-    s,
-    d,
-    shift,
-    space,
-    e,
-    control,
-    q,
-    escape,
-    v,
-    f,
-    r,
-    p,
-    digit_1,
-    digit_2,
-    digit_3,
-    f6,
-    f7,
-    f8,
-    arrow_up,
-    arrow_down,
-    f4,
-};
+using McpInputKey = InputKey;
 
 enum class McpInputAction : std::uint8_t {
     down,
@@ -314,6 +299,9 @@ struct McpCommand {
     static constexpr std::uint32_t edit_light_gi = 1U << 19U;
     static constexpr std::uint32_t edit_spot_shadow = 1U << 20U;
     static constexpr std::uint32_t edit_spot_scattering = 1U << 21U;
+    static constexpr std::uint32_t edit_light_cone = 1U << 22U;
+    static constexpr std::uint32_t edit_light_night = 1U << 23U;
+    bool use_cone = false;
 
     std::uint64_t token = 0;
     McpCommandType type = McpCommandType::debug_get_state;
@@ -383,6 +371,8 @@ struct McpCommand {
     SceneTransform transform{};
     PbrMaterial material{};
     MaterialTessellation tessellation{};
+    CookedTextureSemantic image_usage = CookedTextureSemantic::unspecified;
+    float shader_parameter = 1.F;
     PunctualLight light{};
     std::array<char, max_scene_node_name_bytes + 1U> name{};
     std::array<char, text_capacity> text{};

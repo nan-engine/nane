@@ -4,6 +4,7 @@
 #include "fly_camera.hpp"
 #include "png_encoder.hpp"
 #include "renderer.hpp"
+#include "light_emitter.hpp"
 #include "fatal.hpp"
 #include "scene_document.hpp"
 #include "skeletal_animation.hpp"
@@ -1413,7 +1414,11 @@ void run() {
                     "surface lights share the scene buffer without consuming shadow slots");
             render_frames(3U);
             mixed.front().scattering=.1F;
-            require(!renderer.set_runtime_lights(mixed,1.F),"surface lights reject volumetric scattering");
+            mixed.front().position = point.front().position;
+            require(renderer.set_runtime_lights(mixed,1.F),"volume need not reserve a shadow cube");
+            render_frames(3U);
+            mixed.front().scattering = 1.1F;
+            require(!renderer.set_runtime_lights(mixed,1.F),"reject invalid volume without dropping the batch");
             std::fill(mixed.begin(),mixed.end(),point.front());
             require(!renderer.set_runtime_lights(mixed,1.F) && renderer.local_light_count()==authored_count+mixed.size(),
                     "shadow overflow preserves mixed batch");
@@ -1438,6 +1443,61 @@ void run() {
             }
             require(renderer.set_depth_prepass(initial,false),"restore depth mode");
             require(renderer.set_runtime_lights({},1.F),"clear point shadow atlas");
+            const auto source=cutout.create_node("Emitter",nane::SceneNodeKind::point_light);
+            auto& lamp=cutout.node(source)->get();
+            lamp.light.cast_shadows=true;
+            lamp.transform.translation={0,1,-2};
+            require(cutout.set_component(source,nane::light_emitter_type,
+                    {{"shape",1},{"columns",2},{"width",.5F},{"shadow_near",.05F},{"initial_gain",0.F},{"profile",27}}),"set shadowed line");
+            const auto with_points=cutout.build_render_view(cubes_glass,models_glass,lights_glass);
+            require(renderer.update_editor_scene(with_points,temp_assets.path(),sync_err),"load authored points: "+sync_err);
+            require(renderer.local_light_count()==authored_count+2,"one binding controls two point samples");
+            require(lights_glass.back().initial_gain==0.F && lights_glass.back().gpu.profile_id()==27
+                    && renderer.set_runtime_light_gain(source,1.F),"start dark and enable the original rated intensity");
+            render_frames(3);
+            mixed.assign(nane::max_point_shadow_cubes-1,point.front());
+            require(!renderer.set_runtime_lights(mixed,1.F),"authored points reserve two cube slots");
+            std::array<nane::RuntimeEmitter,2> batch{};
+            batch[0].type = nane::PunctualLightType::spot;
+            batch[0].world[3] = {0.F,.5F,-1.F,1.F};
+            batch[0].light.cast_shadows = true;
+            batch[0].emitter.density = .01F;
+            batch[1].world[3] = {1.F,.5F,-2.F,1.F};
+            batch[1].emitter = {.shape=nane::LightEmitter::Shape::rectangle, .columns=2, .rows=2};
+            batch[1].light.cast_shadows = true;
+            require(renderer.set_runtime_emitters(batch) && renderer.local_light_count()==authored_count+7,
+                    "spot and sampled area batch shares authored atlas");
+            render_frames(3U);
+            std::swap(batch[0],batch[1]);
+            batch[1].light.outer_cone_degrees = 50;
+            require(renderer.set_runtime_emitters(batch), "reorder mixed batch and edit cone");
+            render_frames(3U);
+            batch[1].light.inner_cone_degrees = 60;
+            require(!renderer.set_runtime_emitters(batch) && renderer.local_light_count()==authored_count+7,
+                    "invalid last cone preserves all lights");
+            batch[1].light.inner_cone_degrees = 10;
+            batch[0].emitter.rows = nane::max_point_shadow_cubes;
+            require(!renderer.set_runtime_emitters(batch), "mixed batch cannot exceed atlas");
+            batch[0].light.cast_shadows = false;
+            require(renderer.set_runtime_emitters(batch), "large unshadowed emitter needs no cube slots");
+            render_frames(3U);
+            require(renderer.set_runtime_lights(point,1.F),"share atlas with runtime light");
+            render_frames(3);
+            require(renderer.set_runtime_light_gain(source,0.F) && !renderer.set_runtime_light_gain(source,-1.F) &&
+                    !renderer.set_runtime_light_gain({},1.F), "independent runtime switch for an authored emitter");
+            render_frames(3);
+            require(renderer.set_runtime_light_gain(source,.5F),"dim all samples of one emitter");
+            renderer.reset_runtime_light_gains();
+            require(renderer.set_runtime_transform(source,make_rows({1.F,1.F,-2.F})),"move all point samples");
+            render_frames(3);
+            require(renderer.set_runtime_lights({},1.F),"preserve authored points after runtime removal");
+            render_frames(3);
+            require(cutout.remove_component(source,nane::light_emitter_type),"collapse emitter to one point");
+            const auto one=cutout.build_render_view(cubes_glass,models_glass,lights_glass);
+            require(renderer.update_editor_scene(one,temp_assets.path(),sync_err),"refresh cube slots: "+sync_err);
+            require(renderer.set_runtime_lights(mixed,1.F),"reuse released cube slot at atlas capacity");
+            require(renderer.set_runtime_lights({},1.F),"drop transient batch before next scenario");
+            render_frames(3);
         }
     }
 

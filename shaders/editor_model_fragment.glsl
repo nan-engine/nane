@@ -114,11 +114,20 @@ struct BatchMaterial {
     vec3 emissiveFactor;
     float normalXYEncoding;
     float runtimeEmission;
+#ifdef NANE_PROJECT_MATERIALS
+    float programId;
+    float programParameter;
+#endif
 };
 layout(set=3,binding=5,std430) readonly buffer MaterialRecords { vec4 records[]; };
 BatchMaterial batchMaterial() {
     uint base = materialSlot >> 8u;
+#ifdef NANE_PROJECT_MATERIALS
+    return BatchMaterial(records[base].rgb,records[base].w,records[base+5u].x,
+                         records[base+5u].z,records[base+5u].w);
+#else
     return BatchMaterial(records[base].rgb,records[base].w,records[base+5u].x);
+#endif
 }
 #define materialEmission batchMaterial()
 #else
@@ -130,7 +139,16 @@ layout(set = 1, binding = 5, std140) uniform MaterialEmission
 #ifdef NANE_PROJECT_SURFACE
     float surfaceLayer;
 #endif
+#ifdef NANE_PROJECT_MATERIALS
+    layout(offset = 88) float programId;
+    float programParameter;
+#endif
 } materialEmission;
+#endif
+
+#ifdef NANE_PROJECT_MATERIALS
+#include "project_material_api.glsl"
+#include "nane_material_programs.glsl"
 #endif
 
 vec3 safeNormalize(vec3 value, vec3 fallback)
@@ -523,6 +541,11 @@ void main()
     vec3 clampedBaseColor = clamp(baseColor.rgb * tintRoughness.rgb, vec3(0.0), vec3(1.0));
     vec3 shadedColor = clampedBaseColor;
     vec3 surfaceMaterialParameters = inMaterialParameters.xyz;
+#ifdef NANE_PROJECT_MATERIALS
+    vec3 programEmission = vec3(0.0);
+    float programOpacity = 1.0;
+    float programEmissionScale = 1.0;
+#endif
 #ifdef NANE_PROJECT_SURFACE
     float surfaceExposure = 1.0;
 #endif
@@ -551,6 +574,20 @@ void main()
                 dWorldDx.xz, dWorldDy.xz, rawUvDx, rawUvDy, geomNormal,
                 clampedBaseColor, surfaceNormal, surfaceMaterialParameters.y, normVar);
 #endif
+        }
+#endif
+#ifdef NANE_PROJECT_MATERIALS
+        if (materialEmission.programId > 0.0) {
+            NaneMaterial m = NaneMaterial(inWorldPosition, materialSampleUv, uvDx, uvDy,
+                clampedBaseColor, surfaceNormal, surfaceMaterialParameters.y, surfaceMaterialParameters.x,
+                surfaceMaterialParameters.z, vec3(0.0), 1.0, 1.0, materialEmission.programParameter);
+            naneShadeMaterial(uint(materialEmission.programId), m);
+            clampedBaseColor = clamp(m.baseColor, vec3(0.0), vec3(1.0));
+            surfaceNormal = safeNormalize(m.normal, surfaceNormal);
+            surfaceMaterialParameters = clamp(vec3(m.metallic, m.roughness, m.occlusion), 0.0, 1.0);
+            programEmission = clamp(m.emission, vec3(0.0), vec3(65504.0));
+            programOpacity = clamp(m.opacity, 0.0, 1.0);
+            programEmissionScale = clamp(m.emissionScale, 0.0, 65504.0);
         }
 #endif
         if (opaqueSkinClass == 0u && (pushConstants.padding & 256u) != 0u) {
@@ -627,6 +664,9 @@ void main()
             emittedRadiance *= uintBitsToFloat(lighting.localLightCounts.w);
     }
 
+#ifdef NANE_PROJECT_MATERIALS
+    emittedRadiance = min(vec3(65504.0), emittedRadiance * programEmissionScale + programEmission);
+#endif
 #ifdef NANE_TRANSPARENT_PASS
     const float lodPresence = lodKeep(inLodToken, uvec2(gl_FragCoord.xy)) ? 1.0 : 0.0;
     const float rawOpacity = clamp(baseColor.a, 0.0, 1.0);
@@ -672,6 +712,10 @@ void main()
     float surfaceOpacity = projectSurfaceOpacity(materialEmission.surfaceLayer, surfaceExposure);
     premulRgb *= surfaceOpacity;
     effectiveAlpha *= surfaceOpacity;
+#endif
+#ifdef NANE_PROJECT_MATERIALS
+    premulRgb *= programOpacity;
+    effectiveAlpha *= programOpacity;
 #endif
 #ifdef NANE_SSS_OUTPUT
     outColor = vec4(0.0, 0.0, 0.0, effectiveAlpha);

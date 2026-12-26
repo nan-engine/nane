@@ -736,6 +736,10 @@ import_image(
 
     const std::filesystem::path metadata_relative =
         context.asset_slug + ".nanetexture.json";
+    const auto usage = std::ranges::find(texture_usages, context.options.image_usage, &TextureUsage::semantic);
+    if (usage == texture_usages.end())
+        return make_unexpected_asset_import_error(make_error(
+            AssetImportErrorCode::invalid_asset_data, "Unknown standalone texture usage.", source));
     Json metadata{
         {"schema", asset_schema},
         {"version", asset_schema_version},
@@ -744,17 +748,44 @@ import_image(
         {"source", source_relative.generic_string()},
         {"source_format", lowercase_extension(source).substr(1U)},
         {"origin", "imported"},
-        {"usage", "unspecified"},
-        {"color_space", "unspecified"},
+        {"usage", usage->token},
+        {"color_space", usage->color_space()},
         {"decode", "deferred"},
     };
     const auto written = write_texture_metadata(context, metadata_relative, source_relative, metadata);
     if (!written) {
         return make_unexpected_asset_import_error(written.error());
     }
+    // An explicitly typed map must already be usable in a material slot.
+    // KTX2 is checked by write_texture_metadata, even for an untyped import.
+    if (usage->semantic != CookedTextureSemantic::unspecified && lowercase_extension(source) != ".ktx2") {
+        const auto texture = load_cooked_texture_asset(context.staging_directory, metadata_relative);
+        if (!texture) return make_unexpected_asset_import_error(make_error(
+            AssetImportErrorCode::invalid_asset_data, texture.error().message, source));
+    }
     record_file(context, ImportedAssetKind::texture, metadata_relative);
     context.result.primary_asset =
         context.result_prefix / metadata_relative;
+    return commit_import(context);
+}
+
+[[nodiscard]] AssetImportOutcome<AssetImportResult>
+import_animation(const std::filesystem::path& source, ImportContext context) {
+    const std::filesystem::path relative = context.asset_slug + ".naneanim";
+    const auto staged = context.staging_directory / relative;
+    const auto copied = copy_source_file(context,source,staged);
+    if (!copied) return make_unexpected_asset_import_error(copied.error());
+    // Check the exact bytes that will be published. Rig compatibility is
+    // validated separately when the user assigns this clip to a model.
+    AnimationClip clip;
+    std::string error;
+    if (!load_cooked_anim_file(staged,clip,error) || clip.tracks.empty()) {
+        return make_unexpected_asset_import_error(make_error(
+            AssetImportErrorCode::invalid_asset_data,
+            error.empty() ? "The clip has no animation tracks." : std::move(error), source));
+    }
+    record_file(context,ImportedAssetKind::animation,relative);
+    context.result.primary_asset = context.result_prefix / relative;
     return commit_import(context);
 }
 
@@ -840,15 +871,15 @@ struct ImportedTextureReference {
 [[nodiscard]] std::string texture_semantic_name(
     const aiTextureType type) {
     switch (type) {
-    case aiTextureType_BASE_COLOR: return "base_color";
+    case aiTextureType_BASE_COLOR:
     case aiTextureType_DIFFUSE: return "base_color";
-    case aiTextureType_NORMALS: return "normal";
+    case aiTextureType_NORMALS:
     case aiTextureType_NORMAL_CAMERA: return "normal";
     case aiTextureType_METALNESS: return "metallic";
     case aiTextureType_DIFFUSE_ROUGHNESS: return "roughness";
     case aiTextureType_GLTF_METALLIC_ROUGHNESS: return "metallic_roughness";
     case aiTextureType_AMBIENT_OCCLUSION: return "ambient_occlusion";
-    case aiTextureType_EMISSIVE: return "emissive";
+    case aiTextureType_EMISSIVE:
     case aiTextureType_EMISSION_COLOR: return "emissive";
     default: return "data";
     }
@@ -970,8 +1001,8 @@ copy_obj_material_libraries(
             snapshot_source));
     }
 
-    constexpr std::size_t maximum_obj_line_bytes = 64U * 1024U;
-    std::array<char, maximum_obj_line_bytes + 1U> line{};
+    constexpr std::size_t maximum_obj_line_bytes = std::size_t{64} * 1024;
+    std::vector<char> line(maximum_obj_line_bytes + 1U);
     std::unordered_set<std::string> copied_dependencies;
     bool material_library_declared = false;
     bool material_library_missing = false;
@@ -1892,31 +1923,6 @@ void collect_rig_nodes_dfs(
     }
 }
 
-[[nodiscard]] bool string_contains_ci(
-    const std::string_view haystack,
-    const std::string_view needle) noexcept {
-    if (needle.empty() || haystack.size() < needle.size()) {
-        return false;
-    }
-    for (std::size_t i = 0U; i + needle.size() <= haystack.size(); ++i) {
-        bool match = true;
-        for (std::size_t j = 0U; j < needle.size(); ++j) {
-            const char a = static_cast<char>(
-                std::tolower(static_cast<unsigned char>(haystack[i + j])));
-            const char b = static_cast<char>(
-                std::tolower(static_cast<unsigned char>(needle[j])));
-            if (a != b) {
-                match = false;
-                break;
-            }
-        }
-        if (match) {
-            return true;
-        }
-    }
-    return false;
-}
-
 [[nodiscard]] AssetImportOutcome<void>
 write_mesh_binary(
     const std::filesystem::path& path,
@@ -2623,25 +2629,6 @@ import_model(
                         clip.tracks.push_back(std::move(track));
                     }
                 }
-                if ((string_contains_ci(clip.name, "walk") ||
-                     string_contains_ci(clip.name, "run")) &&
-                    clip.duration_seconds >= 0.2F) {
-                    clip.events.push_back(AnimationEventDef{
-                        .time_seconds = clip.duration_seconds * 0.15F,
-                        .kind = AnimationEventKind::footstep,
-                        .name = "footstep",
-                        .payload = "left",
-                        .float_param = 1.0F,
-                    });
-                    clip.events.push_back(AnimationEventDef{
-                        .time_seconds = clip.duration_seconds * 0.65F,
-                        .kind = AnimationEventKind::footstep,
-                        .name = "footstep",
-                        .payload = "right",
-                        .float_param = 1.0F,
-                    });
-                }
-
                 const std::filesystem::path anim_rel =
                     anim_dir / (slug + ".naneanim");
                 std::string anim_err;
@@ -2831,7 +2818,8 @@ import_model(
     if (skeleton_relative.has_value()) {
         metadata["skeleton"] = skeleton_relative->generic_string();
     }
-    if (!animations_metadata.empty()) {
+    const bool exported_clips = !animations_metadata.empty();
+    if (exported_clips) {
         metadata["animations"] = std::move(animations_metadata);
     }
     const auto metadata_written = write_json_file(
@@ -2843,7 +2831,7 @@ import_model(
     context.result.primary_asset =
         context.result_prefix / metadata_relative;
 
-    if (source_has_animations && animations_metadata.empty()) {
+    if (source_has_animations && !exported_clips) {
         context.result.warnings.push_back(
             "Animations remain in the copied source, but no normalized "
             "runtime clips were exported.");
@@ -2909,6 +2897,7 @@ AssetSourceKind classify_asset_source(
         extension == ".dds" || extension == ".ktx2" || extension == ".exr") {
         return AssetSourceKind::image;
     }
+    if (extension == ".naneanim") return AssetSourceKind::animation;
     if (extension == ".wav") {
         return AssetSourceKind::audio_wav;
     }
@@ -2917,6 +2906,9 @@ AssetSourceKind classify_asset_source(
     }
     if (extension == ".flac") {
         return AssetSourceKind::audio_flac;
+    }
+    if (extension == ".mp3") {
+        return AssetSourceKind::audio_mp3;
     }
     return AssetSourceKind::unsupported;
 }
@@ -2937,19 +2929,26 @@ import_asset(
         return make_unexpected_asset_import_error(make_error(
             AssetImportErrorCode::unsupported_format,
             "Supported import formats are FBX, OBJ, glTF, GLB, DAE, PLY, "
-            "STL, 3DS, PNG, JPEG, TGA, HDR, BMP, DDS, EXR, WAV, OGG, and FLAC.",
+            "STL, 3DS, .naneanim, PNG, JPEG, TGA, HDR, BMP, DDS, KTX2, EXR, WAV, OGG, FLAC, and MP3.",
             source));
+    }
+    if (source_kind != AssetSourceKind::image && options.image_usage != CookedTextureSemantic::unspecified) {
+        return make_unexpected_asset_import_error(make_error(
+            AssetImportErrorCode::invalid_asset_data, "Image usage is only valid for images.", source));
     }
     auto context = prepare_import(source, options, source_kind);
     if (!context) {
         return make_unexpected_asset_import_error(context.error());
     }
+    if (source_kind == AssetSourceKind::animation)
+        return import_animation(source,std::move(*context));
     if (source_kind == AssetSourceKind::image) {
         return import_image(source, std::move(*context));
     }
     if (source_kind == AssetSourceKind::audio_wav ||
         source_kind == AssetSourceKind::audio_ogg ||
-        source_kind == AssetSourceKind::audio_flac) {
+        source_kind == AssetSourceKind::audio_flac ||
+        source_kind == AssetSourceKind::audio_mp3) {
         return import_audio(source, std::move(*context));
     }
     return import_model(source, std::move(*context));

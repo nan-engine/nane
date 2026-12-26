@@ -87,7 +87,7 @@ struct SpotShadowRequests {
             if (!(cosine >= .35F && cosine <= .9999F)) continue;
             projections[count] = {i, l.position_range, std::sqrt(1.F-cosine*cosine) / cosine};
             candidates[count++] = {glm::vec3(l.position_range), l.position_range.w,
-                                   l.color_intensity.w, params.w == -2.F, params.z > .5F};
+                                   l.color_intensity.w, params.w == -2.F, params.z > .5F, l.profile_id()};
         }
         if (!count) return;
         const SpotShadowView view{eye, forward, night, std::span(candidates).first(count)};

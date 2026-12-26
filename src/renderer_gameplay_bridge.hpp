@@ -168,6 +168,15 @@ namespace nane {
         .snow_mesh_distance_m = +[](const void* const ctx) noexcept -> float {
             return static_cast<const Renderer*>(ctx)->visibility_settings().snow_mesh_distance_m;
         },
+        .set_runtime_light_gain = +[](void* ctx, SceneNodeId id, float gain) noexcept {
+            return static_cast<Renderer*>(ctx)->set_runtime_light_gain(id, gain);
+        },
+        .reset_runtime_light_gains = +[](void* ctx) noexcept {
+            static_cast<Renderer*>(ctx)->reset_runtime_light_gains();
+        },
+        .set_runtime_emitters = +[](void* ctx, std::span<const RuntimeEmitter> lights, float scale) noexcept {
+            return static_cast<Renderer*>(ctx)->set_runtime_emitters(lights, scale);
+        },
     };
 #else
     (void)renderer;

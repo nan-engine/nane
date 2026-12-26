@@ -96,11 +96,20 @@ struct AudioEngineTelemetry {
     bool gameplay_paused = false;
 };
 
+// The host selects audio bindings before the mixer starts. Empty roles keep
+// the SDK recordings. Each audio slot under the prefix contributes one take.
+struct WeatherRecordingSlots {
+    std::string light_rain;
+    std::string heavy_rain;
+    std::string thunder_prefix;
+};
+
 struct AudioEngineOptions {
     std::filesystem::path asset_root{};
     std::uint32_t sample_rate = default_audio_sample_rate;
     std::size_t maximum_resident_pcm_bytes = 64ULL * 1024ULL * 1024ULL;
     bool enable_hardware_output = true;
+    WeatherRecordingSlots weather_recordings{};
 };
 
 // Pure math helpers exposed for deterministic unit verification.
@@ -169,8 +178,10 @@ public:
     void stop_gameplay_audio(float fade_out_seconds = 0.03F) noexcept;
     void stop_all_audio() noexcept;
 
-    // Plays a cooked .naneaudio.json, raw .wav/.ogg/.flac, or .nanecue.json inside
+    // Plays a cooked .naneaudio.json, raw .wav/.ogg/.flac/.mp3, or .nanecue.json inside
     // asset_root.
+    // Explicit editor operation. Active voices retain their decoded resources.
+    [[nodiscard]] bool reload_bindings(std::string& error);
     [[nodiscard]] AudioVoiceHandle play_asset(
         std::string_view relative_asset_path,
         const AudioPlayParams& params,

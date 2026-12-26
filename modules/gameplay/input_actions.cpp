@@ -1,5 +1,6 @@
 #include "input_actions.hpp"
 
+#include <glm/common.hpp>
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
@@ -102,6 +103,7 @@ constexpr std::array<KeyTokenEntry, input_key_count> key_tokens{{
     {InputKey::mouse_middle, "mouse_middle"},
     {InputKey::mouse_x1, "mouse_x1"},
     {InputKey::mouse_x2, "mouse_x2"},
+    {InputKey::caps_lock, "caps_lock"},
 }};
 
 struct GamepadTokenEntry {
@@ -729,6 +731,7 @@ void InputActionSystem::set_key_down(
         return;
     }
     if (down) {
+        pending_key_presses_[idx] = true;
         last_pressed_key_ = key;
     }
     keys_down_[idx] = down;
@@ -758,6 +761,7 @@ void InputActionSystem::pulse_key(const InputKey key) noexcept {
     }
     last_pressed_key_ = key;
     keys_pulsed_[idx] = true;
+    pending_key_presses_[idx] = true;
 }
 
 void InputActionSystem::add_mouse_delta(
@@ -771,6 +775,11 @@ void InputActionSystem::add_mouse_delta(
     }
 }
 
+void InputActionSystem::add_mouse_wheel(const glm::vec2 delta) noexcept {
+    if (!std::isfinite(delta.x) || !std::isfinite(delta.y)) return;
+    pending_wheel_ = glm::clamp(pending_wheel_ + delta, -1'000'000.0F, 1'000'000.0F);
+}
+
 void InputActionSystem::set_synthetic_gamepad(
     std::optional<GamepadState> state) noexcept {
     synthetic_gamepad_ = state;
@@ -778,6 +787,7 @@ void InputActionSystem::set_synthetic_gamepad(
 
 void InputActionSystem::release_all() noexcept {
     keys_down_.fill(false);
+    pending_key_presses_.reset();
     keys_pulsed_.fill(false);
     pending_pressed_.fill(false);
     pending_released_.fill(false);
@@ -786,6 +796,7 @@ void InputActionSystem::release_all() noexcept {
     }
     pending_mouse_dx_ = 0.0F;
     pending_mouse_dy_ = 0.0F;
+    pending_wheel_ = glm::vec2(0.0F);
     last_pressed_key_ = InputKey::none;
     last_pressed_gamepad_button_ = GamepadButton::none;
     clear_action_latches();
@@ -793,6 +804,7 @@ void InputActionSystem::release_all() noexcept {
 }
 
 void InputActionSystem::clear_action_latches() noexcept {
+    key_presses_.reset();
     action_down_.fill(false);
     action_pressed_.fill(false);
     action_released_.fill(false);
@@ -800,6 +812,7 @@ void InputActionSystem::clear_action_latches() noexcept {
     move_axis_ = {0.0F, 0.0F};
     secondary_axis_ = {0.0F, 0.0F};
     look_delta_ = {0.0F, 0.0F};
+    mouse_wheel_ = glm::vec2(0.0F);
     ui_nav_step_ = {0.0F, 0.0F};
     ui_repeat_timer_ = 0.0F;
     ui_stick_latched_x_ = false;
@@ -955,6 +968,8 @@ void InputActionSystem::begin_frame(const float delta_seconds) noexcept {
     }
     pending_mouse_dx_ = 0.0F;
     pending_mouse_dy_ = 0.0F;
+    key_presses_ = std::exchange(pending_key_presses_, {});
+    mouse_wheel_ = std::exchange(pending_wheel_, glm::vec2(0.0F));
 
     ui_nav_step_ = {0.0F, 0.0F};
     if (context_ == InputContext::ui) {

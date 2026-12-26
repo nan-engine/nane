@@ -1,6 +1,7 @@
 #include "editor_ui.hpp"
 #include "editor_panels.hpp"
 #include "editor_components.hpp"
+#include "editor_animation_controller.hpp"
 #ifdef NANE_TEAM_UI
 #include "drop.hpp"
 #endif
@@ -104,6 +105,7 @@ struct AssetImportUiState {
     std::filesystem::path generated_scene;
 
     std::vector<std::filesystem::path> sources{};
+    std::array<CookedTextureSemantic, maximum_import_sources> usages{};
     std::filesystem::path destination_directory{};
     std::vector<Completion> completions{};
     std::array<char, maximum_import_path_bytes> source_path{};
@@ -144,7 +146,10 @@ struct MaterialEditorUiState {
     std::filesystem::path relative_path{};
     std::filesystem::path absolute_path{};
     std::array<char, 256U> name{};
-    std::array<char, max_audio_path_bytes + 1U> shoe_contact_sound{};
+    nlohmann::json contact = nlohmann::json::object();
+    std::string shader;
+    float shader_parameter = 1.F;
+    bool reload_on_save{};
     PbrMaterial material{};
     MaterialTessellation tessellation{};
     MaterialAlphaMode alpha_mode = MaterialAlphaMode::opaque;
@@ -202,6 +207,8 @@ struct MaterialEditorUiState {
         .displacement_texture = state.has_displacement_texture
             ? state.document["textures"]["displacement"].get<std::string>()
             : std::string{},
+        .shader = state.shader,
+        .shader_parameter = state.shader_parameter,
         .material = state.material,
         .tessellation = state.tessellation,
         .coverage = compute_material_coverage(state),
@@ -373,6 +380,7 @@ public:
     struct Batch {
         std::vector<std::filesystem::path> sources{};
         ImportAssetOptions options{};
+        std::vector<CookedTextureSemantic> usages{};
         std::optional<OpenLevelSettings> open_level{};
     };
 
@@ -544,8 +552,9 @@ private:
                     completion.error = AssetImportError{.message=std::move(error)};
                 batch_completions.push_back(std::move(completion));
             }
-            for (const std::filesystem::path& source :
-                 batch.sources) {
+            for (std::size_t i = 0; i < batch.sources.size(); ++i) {
+                const auto& source = batch.sources[i];
+                if (i < batch.usages.size()) batch.options.image_usage = batch.usages[i];
                 if (stop_token.stop_requested()) {
                     break;
                 }
@@ -991,11 +1000,9 @@ bool edit_water_surface(OceanSettings& water, WaterKind kind, float sea_state) {
             error = "Material name exceeds 255 UTF-8 bytes.";
             return false;
         }
-        const auto shoe_sound = document.value("shoe_contact_sound", std::string{});
-        if (shoe_sound.size() >= state.shoe_contact_sound.size() || shoe_sound.find('\0') != std::string::npos) {
-            error = "Invalid shoe contact audio path.";
-            return false;
-        }
+        ContactProperties properties;
+        nlohmann::json contact;
+        if (!read_contact_properties(document,properties,error,&contact)) return false;
         const nlohmann::json& pbr = document["pbr"];
         if (!pbr.contains("base_color") ||
             !pbr["base_color"].is_array() ||
@@ -1192,8 +1199,17 @@ bool edit_water_surface(OceanSettings& water, WaterKind kind, float sea_state) {
             packed_ao = document["occlusion_in_metallic_roughness"].get<bool>();
         }
 
-        state.shoe_contact_sound.fill('\0');
-        std::memcpy(state.shoe_contact_sound.data(), shoe_sound.data(), shoe_sound.size());
+        if ((document.contains("project_shader") && !document["project_shader"].is_string()) ||
+            (document.contains("shader_parameter") && (!document["shader_parameter"].is_number() ||
+             !(std::abs(document["shader_parameter"].get<double>())<=1.e6)))) {
+            error = "Expected a shader slot name and finite parameter in [-1000000,1000000].";
+            return false;
+        }
+        state.shader = document.value("project_shader",std::string{});
+        state.shader_parameter = document.value("shader_parameter",1.F);
+        state.reload_on_save = false;
+        state.contact = std::move(contact);
+        document.erase("shoe_contact_sound");
         state.name.fill('\0');
         std::memcpy(state.name.data(), name.data(), name.size());
         state.document = std::move(document);
@@ -1433,7 +1449,7 @@ write_exclusive_material_file(
 }
 
 [[nodiscard]] bool save_material_document(
-    MaterialEditorUiState& state,
+    const Renderer& renderer, bool& invalidate_cache, MaterialEditorUiState& state,
     const std::filesystem::path& asset_root,
     std::string& error) {
     error.clear();
@@ -1491,19 +1507,55 @@ write_exclusive_material_file(
             return std::round(static_cast<double>(value) * precision) /
                 precision;
         };
-        const std::string_view shoe_sound(state.shoe_contact_sound.data());
-        if (shoe_sound.empty()) {
-            state.document.erase("shoe_contact_sound");
-        } else if (shoe_sound.ends_with(".nanecue.json")) {
-            SoundCueAsset cue;
-            if (!load_sound_cue_file(asset_root, shoe_sound, cue, error)) return false;
-            state.document["shoe_contact_sound"] = shoe_sound;
+        if (state.shader.empty()) {
+            state.document.erase("project_shader");
+            state.document.erase("shader_parameter");
         } else {
-            std::filesystem::path resolved, relative;
-            std::string display_name;
-            bool stream = false;
-            if (!resolve_sandboxed_audio_file(asset_root, shoe_sound, resolved, relative, display_name, stream, error)) return false;
-            state.document["shoe_contact_sound"] = shoe_sound;
+            if ((material.model != MaterialModel::standard && material.model != MaterialModel::subsurface) ||
+                state.document.contains("landscape") || !(std::abs(state.shader_parameter)<=1.e6F)) {
+                error = "Project shaders require standard or subsurface model materials and a finite parameter.";
+                return false;
+            }
+            ProjectBindings bindings;
+            if (!bindings.load(asset_root,{},error)) return false;
+            const auto* program = bindings.slot(state.shader,"shader");
+            if (!program) {
+                error = "Unknown project shader slot: " + state.shader;
+                return false;
+            }
+            if (!renderer.has_material_program(program->get<std::uint16_t>())) {
+                error = "Missing compiled shader '" + state.shader + "'. Compile materials and reopen the project.";
+                return false;
+            }
+            state.document["project_shader"] = state.shader;
+            state.document["shader_parameter"] = state.shader_parameter;
+        }
+        if (state.contact.empty()) state.document.erase("contact");
+        else state.document["contact"] = state.contact;
+        ContactProperties properties;
+        if (!read_contact_properties(state.document,properties,error)) return false;
+        ProjectBindings catalog;
+        bool loaded = false;
+        for (const auto& field : properties.fields) {
+            const auto* source = std::get_if<ContactAudio>(&field.value);
+            if (!source) continue;
+            std::string_view path(source->path);
+            if (path.starts_with('@')) {
+                if (!loaded && !catalog.load(asset_root,{},error)) return false;
+                loaded = true;
+                path = catalog.text(path.substr(1),"audio");
+                if (path.empty()) { error = "Unknown audio slot on contact " + field.key; return false; }
+            }
+            if (path.ends_with(".nanecue.json")) {
+                SoundCueAsset cue;
+                if (!load_sound_cue_file(asset_root,path,cue,error)) return false;
+            } else {
+                std::filesystem::path resolved, relative;
+                std::string display_name;
+                bool stream = false;
+                if (!resolve_sandboxed_audio_file(asset_root,path,resolved,relative,display_name,stream,error))
+                    return false;
+            }
         }
         state.document["name"] = std::string(name);
         state.document["alpha_mode"] = std::string(to_token(state.alpha_mode));
@@ -1606,6 +1658,7 @@ write_exclusive_material_file(
             return false;
         }
         state.material = material;
+        invalidate_cache |= std::exchange(state.reload_on_save,false);
         state.dirty = false;
         state.error.clear();
         state.status =
@@ -1876,6 +1929,10 @@ void EditorUi::initialize(
                 asset_root->path, asset_error_)) {
             asset_import_enabled_ =
                 asset_root->project_owned;
+            if (asset_import_enabled_) {
+                binding_editor_ = std::make_unique<BindingEditor>();
+                binding_editor_->open(asset_browser_.root());
+            }
             scene_path_ =
                 asset_browser_.root() /
                 asset_root->startup_scene_relative_path;
@@ -1984,6 +2041,7 @@ void EditorUi::shutdown() noexcept {
     sequencer_ui_.reset();
     navigation_ui_.reset();
     audio_input_ui_.reset();
+    binding_editor_.reset();
     material_editor_.reset();
     external_drop_.reset();
     import_ui_.reset();
@@ -2185,6 +2243,10 @@ void EditorUi::process_event(const SDL_Event& event) {
                     input_actions_->set_key_down(
                         mapped, event.type == SDL_EVENT_KEY_DOWN);
                 }
+            } else if (event.type == SDL_EVENT_MOUSE_WHEEL &&
+                       ((game_mouse_window_id_ != 0U && event.wheel.windowID == game_mouse_window_id_) ||
+                        (allow_unfocused_ui_input && play_mouse_pos_px_.x >= 0.0F && play_mouse_pos_px_.y >= 0.0F))) {
+                input_actions_->add_mouse_wheel(mouse_wheel_from_sdl(event.wheel));
             } else if (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                        event.type == SDL_EVENT_MOUSE_BUTTON_UP) {
                 const InputKey mapped =
@@ -2789,6 +2851,11 @@ void EditorUi::build_workspace(
     build_import_window();
     build_import_results();
     build_material_editor();
+    if (binding_editor_) {
+        model_bindings_changed |= binding_editor_->model_window(renderer, audio_engine_,
+            selected_asset_ ? &*selected_asset_ : nullptr,
+            play_state_ == EditorPlayState::edit && !sequencer_preview_active());
+    }
     build_audio_input_panel();
     build_animation_gameplay_panel(scene, renderer);
     build_ui_localization_panel(scene, renderer);
@@ -3915,6 +3982,12 @@ void EditorUi::build_inspector(
             EditorIcon::cube,
             "Nothing selected",
             "Choose an object in Scene Hierarchy");
+        if (binding_editor_ && ImGui::CollapsingHeader("Project bindings")) {
+            ImGui::BeginDisabled(play_state_ != EditorPlayState::edit || preview_locked);
+            const auto* asset = selected_asset_ ? &*selected_asset_ : nullptr;
+            project_bindings_changed |= binding_editor_->draw(renderer,audio_engine_,asset,{});
+            ImGui::EndDisabled();
+        }
         ImGui::End();
         return;
     }
@@ -3952,7 +4025,7 @@ void EditorUi::build_inspector(
     if (reserved_by) ImGui::TextDisabled("Branch reserved by %s. See Window > Participants.", reserved_by);
     // Keep the selected category when picking another object. Each category
     // uses the same change snapshot and undo transaction as the full inspector.
-    enum class Page { object, physics, audio, animation, game, navigation };
+    enum class Page { object, physics, audio, animation, game, navigation, bindings };
     Page page = Page::object;
     if (ImGui::BeginTabBar("##Components", ImGuiTabBarFlags_FittingPolicyScroll)) {
         const auto tab = [&](const char* name, Page value) {
@@ -3966,6 +4039,7 @@ void EditorUi::build_inspector(
         tab("Audio", Page::audio);
         if (node.kind == SceneNodeKind::model || scene.has_animator(selected_node_))
             tab("Animation", Page::animation);
+        if (binding_editor_) tab("Bindings", Page::bindings);
         tab("Gameplay", Page::game);
         tab("Nav & AI", Page::navigation);
         ImGui::EndTabBar();
@@ -4083,7 +4157,17 @@ void EditorUi::build_inspector(
         ui_kit_.end_property_grid();
     }
 
-    if (object_page) changed |= editor_components::draw(scene,selected_node_,node);
+    if (object_page) changed |= editor_components::draw(scene,selected_node_,node,binding_editor_.get());
+    if (binding_editor_) {
+        const auto* asset = selected_asset_ ? &*selected_asset_ : nullptr;
+        const bool model = node.kind == SceneNodeKind::model && !node.asset_path.empty();
+        if (model && (page == Page::animation || page == Page::bindings) &&
+            ImGui::CollapsingHeader("Model slots - animations and materials",
+                page == Page::bindings ? ImGuiTreeNodeFlags_DefaultOpen : 0))
+            model_bindings_changed |= binding_editor_->draw(renderer,audio_engine_,asset,node.asset_path);
+        if (page == Page::bindings && (!model || ImGui::CollapsingHeader("Project bindings")))
+            project_bindings_changed |= binding_editor_->draw(renderer,audio_engine_,asset,{});
+    }
     const bool scatter_group = node.kind == SceneNodeKind::vegetation_layer || node.kind == SceneNodeKind::vegetation_preset;
     if (object_page && (node.kind == SceneNodeKind::folder || node.kind == SceneNodeKind::model || scatter_group)) {
         ui_kit_.section_header(EditorIcon::cube, "Level of detail");
@@ -4319,22 +4403,36 @@ void EditorUi::build_inspector(
             changed |= ImGui::Checkbox("##LightAffectGI", &node.light.voxel_gi);
             if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
                 ImGui::SetTooltip("Direct light stays on. SVOGI adds reflected light when Voxel indirect lighting is enabled in Renderer.");
+            ui_kit_.property_row("Distribution");
+            bool spot = node.kind == SceneNodeKind::spot_light;
+            if (ImGui::Checkbox("Use cone##SpotDistribution", &spot)) {
+                node.kind = spot ? SceneNodeKind::spot_light : SceneNodeKind::point_light;
+                changed = true;
+            }
+            ui_kit_.property_row("Scattering");
+            int scattering = node.light.scattering_percent;
+            if (ImGui::DragInt("##SpotScattering", &scattering, 1.F, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
+                node.light.scattering_percent = static_cast<std::uint8_t>(scattering);
+                changed = true;
+            }
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                ImGui::SetTooltip("Light scattered by the weather volume. Zero leaves surface lighting unchanged.");
             ui_kit_.property_row("Night only");
             changed |= ImGui::Checkbox("##LightNightOnly", &node.light.night_only);
+            ui_kit_.property_row("Cast shadows");
+            const bool shadow_changed = ImGui::Checkbox("##LightCastShadows", &node.light.cast_shadows);
+            if ((shadow_changed || node_before_edit.kind != node.kind) && !spot && node.light.cast_shadows &&
+                scene.point_shadow_count() > max_point_shadow_cubes) {
+                node.kind = node_before_edit.kind;
+                node.light.cast_shadows = node_before_edit.light.cast_shadows;
+                asset_error_ = "Not enough point shadow cubes for all samples.";
+            } else changed |= shadow_changed;
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) {
+                if (spot) ImGui::SetTooltip("Dynamic shadows along the spot axis (outer cone 0.82 to 69.5 degrees). "
+                                            "A project selector can override which lights are active.");
+                else ImGui::SetTooltip("Omnidirectional shadows. Each sample uses one cube from the shared atlas.");
+            }
             if (node.kind == SceneNodeKind::spot_light) {
-                ui_kit_.property_row("Cast shadows");
-                changed |= ImGui::Checkbox("##SpotCastShadows", &node.light.cast_shadows);
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-                    ImGui::SetTooltip("Dynamic shadows along the spot axis (outer cone 0.82 to 69.5 degrees). "
-                                      "A project selector can override which lights are active.");
-                ui_kit_.property_row("Scattering");
-                int scattering = node.light.scattering_percent;
-                if (ImGui::DragInt("##SpotScattering", &scattering, 1.F, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
-                    node.light.scattering_percent = static_cast<std::uint8_t>(scattering);
-                    changed = true;
-                }
-                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-                    ImGui::SetTooltip("Light scattered by the weather volume. Zero leaves surface lighting unchanged.");
                 ui_kit_.property_row("Inner cone");
                 changed |= ImGui::DragFloat(
                     "##SpotInner", &node.light.inner_cone_degrees, 0.1F,
@@ -4651,7 +4749,7 @@ void EditorUi::build_inspector(
                     edited_src.asset_path.size());
                 if (ImGui::InputTextWithHint(
                         "##AudioSrcAsset",
-                        "audio/clip.naneaudio.json or .nanecue.json",
+                        "Audio file, cue or @slot",
                         path_buf.data(),
                         path_buf.size())) {
                     const std::string_view candidate(path_buf.data());
@@ -4690,6 +4788,10 @@ void EditorUi::build_inspector(
                             src_changed = true;
                         }
                     }
+                }
+                if (binding_editor_) {
+                    ui_kit_.property_row("Project slot");
+                    if (binding_editor_->choose_audio(edited_src)) src_changed = true;
                 }
                 if (audio_engine_ != nullptr &&
                     !edited_src.path_view().empty()) {
@@ -5245,6 +5347,11 @@ void EditorUi::build_inspector(
                 ui_kit_.end_property_grid();
             }
 
+            if (!remove_anim_requested && edited_anim.mode == AnimatorBlendMode::state_machine &&
+                editor_animation::draw(node,clips)) {
+                changed = true;
+                if (edit_animator_preview_) edit_animator_preview_->invalidate_controller(selected_node_);
+            }
             if (remove_anim_requested) {
                 if (inspector_edit_snapshot_) {
                     push_undo_snapshot(std::move(*inspector_edit_snapshot_));
@@ -8603,6 +8710,12 @@ void EditorUi::build_assets(
                     show_team(team::Action::asset);
                 }
 #endif
+                if (binding_editor_ && entry.kind == AssetEntryKind::model &&
+                    entry.relative_display.ends_with(".naneasset.json") &&
+                    ImGui::MenuItem("Edit model slots...", nullptr, false,
+                        play_state_ == EditorPlayState::edit && !sequencer_preview_active())) {
+                    binding_editor_->open_model(entry.relative_display,asset_error_);
+                }
                 if (entry.kind == AssetEntryKind::material &&
                     ImGui::MenuItem("Open in Material Editor")) {
                     open_material_editor(entry.relative_path);
@@ -9552,16 +9665,12 @@ bool EditorUi::add_model_asset_to_scene(
             emitter_name = relative_path.substr(
                 sep == std::string_view::npos ? 0U : sep + 1U);
         }
-        for (const std::string_view suffix : {
-                 std::string_view{".naneaudio.json"},
-                 std::string_view{".nanecue.json"},
-                 std::string_view{".wav"},
-                 std::string_view{".ogg"},
-                 std::string_view{".flac"}}) {
-            if (emitter_name.ends_with(suffix)) {
-                emitter_name.remove_suffix(suffix.size());
-                break;
-            }
+        if (emitter_name.ends_with(".naneaudio.json")) {
+            emitter_name.remove_suffix(std::string_view{".naneaudio.json"}.size());
+        } else if (emitter_name.ends_with(".nanecue.json")) {
+            emitter_name.remove_suffix(std::string_view{".nanecue.json"}.size());
+        } else {
+            emitter_name.remove_suffix(raw_audio_extension(emitter_name).size());
         }
         if (emitter_name.empty() ||
             emitter_name.size() > max_scene_node_name_bytes) {
@@ -9802,6 +9911,7 @@ void EditorUi::queue_import_sources(
         import_ui_->status.clear();
     }
     import_ui_->sources = std::move(sources);
+    import_ui_->usages.fill(CookedTextureSemantic::unspecified);
     import_ui_->destination_directory =
         asset_browser_.current_directory();
     import_ui_->source_path.fill('\0');
@@ -9835,7 +9945,7 @@ void EditorUi::build_import_window() {
     ui_kit_.panel_header(
         EditorIcon::import_asset,
         "IMPORT ASSETS",
-        "FBX, OBJ, glTF/GLB, DAE, PLY, STL, 3DS, images and audio (.wav/.ogg/.flac)");
+        "FBX, OBJ, glTF/GLB, DAE, PLY, STL, 3DS, clips (.naneanim), images and audio (.wav/.ogg/.flac/.mp3)");
     ui_kit_.badge(
         path_to_utf8(
             import_ui_->destination_directory).c_str(),
@@ -9868,6 +9978,7 @@ void EditorUi::build_import_window() {
                     return existing == source;
                 });
             if (!duplicate) {
+                import_ui_->usages.at(import_ui_->sources.size()) = CookedTextureSemantic::unspecified;
                 import_ui_->sources.push_back(source);
             }
             import_ui_->source_path.fill('\0');
@@ -9901,10 +10012,25 @@ void EditorUi::build_import_window() {
         if (ImGui::SmallButton("Remove")) {
             remove_source = index;
         }
+        if (classify_asset_source(source) == AssetSourceKind::image) {
+            auto& usage = import_ui_->usages.at(index);
+            const auto selected = std::ranges::find(texture_usages,usage,&TextureUsage::semantic);
+            ImGui::SetNextItemWidth(340.F);
+            if (ImGui::BeginCombo("Image usage",selected == texture_usages.end() ? "" : selected->label)) {
+                for (const auto& option : texture_usages) {
+                    if (ImGui::Selectable(option.label,option.semantic == usage)) usage = option.semantic;
+                }
+                ImGui::EndCombo();
+            }
+            if (usage == CookedTextureSemantic::unspecified)
+                ImGui::TextDisabled("Choose a usage to bind this image to a material.");
+        }
         ImGui::PopID();
     }
     ImGui::EndChild();
     if (remove_source) {
+        for (auto i = *remove_source + 1; i < import_ui_->sources.size(); ++i)
+            import_ui_->usages.at(i-1) = import_ui_->usages.at(i);
         import_ui_->sources.erase(
             import_ui_->sources.begin() +
             static_cast<std::ptrdiff_t>(*remove_source));
@@ -9938,6 +10064,8 @@ void EditorUi::build_import_window() {
                         import_ui_->destination_directory,
                 },
         };
+        batch.usages.assign(import_ui_->usages.begin(),
+            import_ui_->usages.begin() + static_cast<std::ptrdiff_t>(batch.sources.size()));
         if (import_worker_->submit(std::move(batch))) {
             import_ui_->status =
                 "Import queued. Source parsing runs outside "
@@ -10103,9 +10231,10 @@ bool EditorUi::inspect_material(
     return true;
 }
 
-bool EditorUi::set_material_tessellation(
+bool EditorUi::edit_material(
     const std::filesystem::path& relative_path,
-    MaterialTessellation tessellation,
+    std::optional<MaterialTessellation> spom,
+    std::string_view shader, float parameter,
     MaterialEditorSnapshot& snapshot,
     std::string& error) {
     if (play_state_ != EditorPlayState::edit) {
@@ -10117,7 +10246,8 @@ bool EditorUi::set_material_tessellation(
         error = "The material has unsaved edits in Material Editor.";
         return false;
     }
-    if (tessellation.enabled_flag > 1U ||
+    const auto tessellation = spom.value_or(MaterialTessellation{});
+    if (spom && (tessellation.enabled_flag > 1U ||
         tessellation.up_facing_only > 1U ||
         tessellation.max_steps < 4U || tessellation.max_steps > 64U ||
         !std::isfinite(tessellation.displacement_scale) ||
@@ -10137,7 +10267,7 @@ bool EditorUi::set_material_tessellation(
         tessellation.normal_threshold > 1.0F ||
         !std::isfinite(tessellation.uv_edge_fade) ||
         tessellation.uv_edge_fade < 0.0F ||
-        tessellation.uv_edge_fade > 0.5F) {
+        tessellation.uv_edge_fade > 0.5F)) {
         error = "SPOM material settings are outside the supported ranges.";
         return false;
     }
@@ -10147,13 +10277,19 @@ bool EditorUi::set_material_tessellation(
             asset_browser_.root(), relative_path, state, error)) {
         return false;
     }
-    if (!state.has_displacement_texture) {
-        error = "SPOM requires a displacement texture.";
-        return false;
+    if (spom) {
+        if (!state.has_displacement_texture) {
+            error = "SPOM requires a displacement texture.";
+            return false;
+        }
+        state.tessellation = tessellation;
+    } else {
+        state.shader = shader;
+        state.shader_parameter = shader.empty() ? 1.F : parameter;
+        state.reload_on_save = true;
     }
-    state.tessellation = tessellation;
     state.dirty = true;
-    if (!save_material_document(state, asset_browser_.root(), error)) {
+    if (!save_material_document(*renderer_,model_bindings_changed,state, asset_browser_.root(), error)) {
         return false;
     }
     snapshot = make_material_snapshot(state);
@@ -10235,9 +10371,6 @@ void EditorUi::build_material_editor() {
                     0.0F,
                     1.0F,
                     "%.2f");
-                ui_kit_.property_row("Shoe contact sound");
-                changed |= ImGui::InputTextWithHint("##ShoeContactSound", "audio/steps.wav",
-                    material_editor_->shoe_contact_sound.data(), material_editor_->shoe_contact_sound.size());
                 ui_kit_.property_row("IOR");
                 changed |= ImGui::DragFloat(
                     "##MaterialIor", &material_editor_->material.ior, 0.01F,
@@ -10364,6 +10497,14 @@ void EditorUi::build_material_editor() {
                     "##MaterialPackedAo", &material_editor_->packed_ao);
                 ui_kit_.end_property_grid();
             }
+            if (binding_editor_) {
+                const auto* asset = selected_asset_ && selected_asset_->kind != AssetEntryKind::directory ?
+                    &*selected_asset_ : nullptr;
+                bool resources = binding_editor_->choose_shader(material_editor_->shader,material_editor_->shader_parameter);
+                resources |= binding_editor_->draw_contacts(material_editor_->contact,asset);
+                material_editor_->reload_on_save |= resources;
+                changed |= resources;
+            }
             ui_kit_.section_header(
                 EditorIcon::environment,
                 "Silhouette Parallax Occlusion Mapping (SPOM)");
@@ -10446,7 +10587,7 @@ void EditorUi::build_material_editor() {
                     "Save",
                     EditorButtonStyle::primary)) {
                 std::string error;
-                if (!save_material_document(
+                if (!save_material_document(*renderer_,model_bindings_changed,
                         *material_editor_,
                         asset_browser_.root(),
                         error)) {
@@ -10545,7 +10686,7 @@ void EditorUi::build_material_editor() {
             "The material has unsaved changes.");
         if (ImGui::Button("Save and close")) {
             std::string error;
-            if (save_material_document(
+            if (save_material_document(*renderer_,model_bindings_changed,
                     *material_editor_,
                     asset_browser_.root(),
                     error)) {
@@ -14477,7 +14618,7 @@ void EditorUi::process_file_commands(
             if (material_editor_ != nullptr &&
                 material_editor_->dirty) {
                 std::string error;
-                material_saved = save_material_document(
+                material_saved = save_material_document(*renderer_,model_bindings_changed,
                     *material_editor_,
                     asset_browser_.root(),
                     error);
@@ -14646,7 +14787,8 @@ bool EditorUi::save_scene_external(
 bool EditorUi::queue_import_external(
     const std::filesystem::path& source,
     const std::filesystem::path& destination_directory,
-    std::string& error) {
+    std::string& error,
+    const CookedTextureSemantic image_usage) {
     error.clear();
     if (play_state_ != EditorPlayState::edit) {
         error = "Asset import is available only in Edit mode.";
@@ -14664,11 +14806,16 @@ bool EditorUi::queue_import_external(
         error = "The source format is not supported by the asset importer.";
         return false;
     }
+    if (image_usage != CookedTextureSemantic::unspecified && classify_asset_source(source) != AssetSourceKind::image) {
+        error = "Image usage requires a standalone image.";
+        return false;
+    }
     AssetImportWorker::Batch batch{
         .sources = {source},
         .options = ImportAssetOptions{
             .asset_root = asset_browser_.root(),
             .destination_directory = destination_directory,
+            .image_usage = image_usage,
         },
     };
     if (!import_worker_->submit(std::move(batch))) {
@@ -14965,6 +15112,7 @@ GameplayFrameInput EditorUi::gameplay_input(
                 .mouse_left_down = left_down,
                 .mouse_left_pressed = left_pressed,
                 .display_fps = play_display_fps_,
+                .mouse_wheel = input_actions_->mouse_wheel(),
             };
         }
         if (game_mouse_window_id_ == 0U &&
@@ -14992,6 +15140,7 @@ GameplayFrameInput EditorUi::gameplay_input(
             .mouse_left_down = left_down,
             .mouse_left_pressed = left_pressed,
             .display_fps = play_display_fps_,
+            .mouse_wheel = input_actions_->mouse_wheel(),
         };
     }
     return GameplayFrameInput{

@@ -1,4 +1,5 @@
 #include "asset_browser.hpp"
+#include "silent_audio_fixture.hpp"
 #include "asset_pak.hpp"
 #include "audio_engine.hpp"
 #include "cli_options.hpp"
@@ -10,6 +11,9 @@
 #include "icon_system.hpp"
 #include "ocean_shader.hpp"
 #include "surface_shader.hpp"
+#include "project_shaders.hpp"
+#include "project_bindings.hpp"
+#include "light_emitter.hpp"
 #include "png_encoder.hpp"
 #include "prefab_io.hpp"
 #include "project_system.hpp"
@@ -573,6 +577,7 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     // Game modules construct paths at runtime; no JSON references this clip.
     const auto audio_path = project / "assets/audio/from_code.wav";
     std::filesystem::create_directories(audio_path.parent_path());
+    REQUIRE(nane::test::write_silent_mp3(project / "assets/audio/raw.MP3"));
     {
         std::ofstream wav(audio_path, std::ios::binary);
         const auto u32 = [&](const std::uint32_t value) {
@@ -617,6 +622,35 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     const auto surfaces = std::filesystem::path("assets/shaders/custom");
     for (const auto variant : nane::surface_shader_files)
         write_bytes_file(project / surfaces / variant, read_binary_file(*bin / "shaders" / variant));
+    const auto stages = project / "assets/shaders/stages.json";
+    const auto custom = project / "assets/shaders/local/volume.frag.spv";
+    const auto binding = R"({"version":1,"stages":{"point_volume.frag.spv":"local/volume.frag.spv"}})";
+    write_text_file(stages, binding);
+    nane::ProjectShaderStages table;
+    std::vector<std::uint16_t> programs;
+    const auto load = [&] { return nane::load_project_shaders(stages.parent_path(), *bin / "shaders", table, error, programs); };
+    REQUIRE(!load());
+    write_bytes_file(custom, read_binary_file(*bin / "shaders/cube.vert.spv"));
+    REQUIRE(!load());
+    REQUIRE(!nane::ship_project(project, destination, shipped, error));
+    REQUIRE(!std::filesystem::exists(destination));
+    write_bytes_file(custom, read_binary_file(*bin / "shaders/point_volume.frag.spv"));
+    REQUIRE_MSG(load(), error);
+    REQUIRE(table.at("point_volume.frag.spv") == "local/volume.frag.spv");
+    for (const auto* invalid : {
+        R"({"version":1,"stages":{},"programs":[1,1]})",
+        R"({"version":1,"stages":{},"programs":[3]})",
+        R"({"version":1,"version":1,"stages":{"point_volume.frag.spv":"local/volume.frag.spv"}})",
+        R"({"version":1,"stages":{},"stages":{"point_volume.frag.spv":"local/volume.frag.spv"}})",
+        R"({"version":1,"stages":{"point_volume.frag.spv":"../outside.frag.spv"}})",
+        R"({"version":1,"stages":{"bogus.frag.spv":"local/volume.frag.spv"}})",
+        R"({"version":1,"stages":{"cube.vert.spv":"local/volume.frag.spv"}})",
+        R"({"version":1,"stages":{"point_volume.frag.spv":"bad","point_volume.frag.spv":"local/volume.frag.spv"}})"}) {
+        write_text_file(stages, invalid);
+        REQUIRE(!load());
+        REQUIRE(table.at("point_volume.frag.spv") == "local/volume.frag.spv");
+    }
+    write_text_file(stages, binding);
     const auto vertex = project / surfaces / "snow_terrain.vert.spv";
     write_bytes_file(vertex, read_binary_file(*bin / "shaders/editor_model.frag.spv"));
     REQUIRE(!nane::ship_project(project, destination, shipped, error));
@@ -640,9 +674,25 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
         REQUIRE(!std::filesystem::exists(destination));
     }
     write_text_file(ship_files, R"({"files":["world/map.bin","config/mask.pgm"]})");
+    const auto floor_path = project / "assets/starter/flat_plane/materials/grid_floor.nanematerial.json";
+    auto floor_doc = nlohmann::json::parse(read_binary_file(floor_path));
+    floor_doc["project_shader"] = "sample.finish";
+    floor_doc["shader_parameter"] = .25;
+    write_text_file(floor_path, floor_doc.dump());
+    write_text_file(project / "assets/config/bindings.json",
+        R"({"version":1,"slots":{"sample.finish":{"type":"shader","value":17},)"
+        R"("sample.primary":{"type":"audio","value":"audio/from_code.wav"}}})");
+    REQUIRE(!nane::ship_project(project, destination, shipped, error));
+    REQUIRE_MSG(error.find("Missing compiled project shader 17") != std::string::npos, error);
+    REQUIRE(!std::filesystem::exists(destination));
+    auto compiled = nlohmann::json::parse(binding);
+    compiled["programs"] = {17};
+    write_text_file(stages, compiled.dump());
     REQUIRE_MSG(nane::ship_project(project, destination, shipped, error), error);
     for (const auto* file : {"assets/world/map.bin", "assets/config/mask.pgm"})
         REQUIRE(read_binary_file(project / file) == read_binary_file(destination / file));
+    REQUIRE(read_binary_file(destination / "assets/shaders/local/volume.frag.spv") == read_binary_file(custom));
+    REQUIRE(read_binary_file(destination / "assets/shaders/stages.json") == read_binary_file(stages));
     REQUIRE(!std::filesystem::exists(destination / "assets/world/unused.bin"));
     REQUIRE(!std::filesystem::exists(destination / "ship_files.json"));
     for (const auto variant : nane::surface_shader_files)
@@ -670,6 +720,8 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     REQUIRE_MSG(audio.initialize({.asset_root = destination / "assets",
         .enable_hardware_output = false}, error), error);
     REQUIRE_MSG(static_cast<bool>(audio.play_asset("audio/from_code.wav", {}, error)), error);
+    REQUIRE_MSG(static_cast<bool>(audio.play_asset("@sample.primary", {}, error)), error);
+    REQUIRE_MSG(static_cast<bool>(audio.play_asset("audio/raw.MP3", {}, error)), error);
     std::array<float, 2048U> mixed{};
     audio.render_frames_for_test(mixed);
     REQUIRE(std::ranges::any_of(mixed, [](float sample) { return sample > 0.01F || sample < -0.01F; }));
@@ -705,6 +757,8 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     const auto flat_plane = nane::load_cooked_model_asset(
         destination / "assets", "starter/flat_plane/flat_plane.naneasset.json");
     REQUIRE_MSG(static_cast<bool>(flat_plane), flat_plane ? "" : flat_plane.error().message);
+    REQUIRE(!flat_plane->materials.empty() && flat_plane->materials.front().shader_id == 17 &&
+            flat_plane->materials.front().shader_parameter == .25F);
     REQUIRE(flat_plane->prebaked_lods);
     REQUIRE(!flat_plane->generate_lods);
     REQUIRE(flat_plane->lods.empty());
@@ -911,6 +965,79 @@ void test_shipping_prebaked_lod_pruning_and_skinned_v1(const std::filesystem::pa
     });
     write_test_triangle_model(assets_dir, "props/hero_tree", "hero_tree", true, authored_lods);
     write_test_triangle_model(assets_dir, "chars/hero_rig", "hero_rig", false, nlohmann::json(), true);
+    const std::string rig_path = "chars/hero_rig/hero_rig.naneasset.json";
+    nane::ProjectBindings model, stale;
+    REQUIRE_MSG(model.load(assets_dir, rig_path, error),error);
+    REQUIRE_MSG(stale.load(assets_dir, rig_path, error),error);
+    const auto labels = model.model_slots();
+    REQUIRE(labels.available && labels.skinned && labels.clips.size() == 1 && labels.clips.front() == "idle");
+    nane::AnimationClip clip;
+    clip.name = "source";
+    clip.duration_seconds = 2.F;
+    auto& track = clip.tracks.emplace_back();
+    track.bone_name = "root";
+    track.translations.push_back({0.F,{1,2,3}});
+    REQUIRE_MSG(nane::write_cooked_anim_file(assets_dir / "alternate.naneanim",clip,error),error);
+    track.bone_name = "missing";
+    REQUIRE_MSG(nane::write_cooked_anim_file(assets_dir / "wrong.naneanim",clip,error),error);
+    auto draft = model.document();
+    draft["slots"]["idle"] = {{"type","animation"},{"value","alternate.naneanim"}};
+    draft["slots"]["new action"] = draft["slots"]["idle"];
+    draft["slots"]["idle"]["events"] = nlohmann::json::parse(R"([
+        {"phase":0.75,"name":"later","kind":"generic"},
+        {"phase":0.25,"name":"first","kind":"generic","value":0.6}])");
+    REQUIRE_MSG(model.save(draft,error),error);
+    const std::vector<std::string> effective_clips{"idle", "new action"};
+    REQUIRE(model.model_slots().clips == effective_clips);
+    REQUIRE(!stale.save(stale.document(),error));
+    auto bad_events = draft;
+    bad_events["slots"]["idle"]["events"][0]["phase"] = 1.1;
+    REQUIRE(!model.save(bad_events,error));
+    bad_events = draft;
+    auto& marker = bad_events["slots"]["idle"]["events"][0];
+    marker["kind"] = "sound_cue";
+    for (const auto* missing : {"@absent","audio/missing.wav"}) {
+        marker["payload"] = missing;
+        REQUIRE(!model.save(bad_events,error));
+        REQUIRE(error.find(missing) != std::string::npos);
+    }
+    draft["slots"]["idle"]["value"] = "wrong.naneanim";
+    REQUIRE(!model.save(draft,error));
+    REQUIRE(model.text("idle","animation") == "alternate.naneanim");
+    const auto bound = nane::load_cooked_model_asset(assets_dir,rig_path);
+    REQUIRE_MSG(bound && bound->animations.size()==2, bound ? "missing clip" : bound.error().message);
+    REQUIRE(bound->animations[0].duration_seconds == 2.F && bound->animations[1].name == "new action");
+
+    nane::ProjectBindings settings;
+    REQUIRE_MSG(settings.load(assets_dir,{},error),error);
+    auto schema = nlohmann::json::parse(R"({"version":1,"slots":{"gain":{"type":"float","value":0.5}},
+        "components":{"demo.field":{"label":"Field","kinds":["cube"],
+          "fields":{"distance":{"type":"float","value":12,"min":0,"max":50}}}}})");
+    write_text_file(assets_dir / "dynamic.blob","Runtime bytes");
+    write_text_file(assets_dir / "a.scene-data","Only on the scene instance");
+    write_text_file(assets_dir / "z.prefab-data","Only on a prefab instance");
+    schema["components"]["demo.file"] = {{"label","Source"},{"fields",{
+        {"bytes",{{"type","file"},{"value",""}}}}}};
+    schema["slots"]["custom"] = {{"type","file"},{"value","dynamic.blob"}};
+    REQUIRE_MSG(settings.save(schema,error),error);
+    auto invalid = schema;
+    invalid["components"]["demo.field"]["fields"]["distance"]["value"] = 51;
+    REQUIRE(!settings.save(invalid,error));
+    REQUIRE(*settings.field("demo.field","distance",nullptr)==12);
+    REQUIRE(!settings.slot("gain","audio"));
+    nlohmann::json instance{{"distance",20.F}};
+    REQUIRE(*settings.field("demo.field","distance",&instance)==20.F);
+    REQUIRE(settings.validate_instance("demo.field",instance,error));
+    instance["custom_plugin_data"] = "preserved";
+    REQUIRE(settings.validate_instance("demo.field",instance,error));
+    instance["distance"] = -1;
+    REQUIRE(!settings.validate_instance("demo.field",instance,error));
+    schema["animation_sets"]["character"] = {{"assets",{rig_path}},{"clips",{"idle","wave"}}};
+    REQUIRE_MSG(settings.save(schema,error),error);
+    schema["animation_sets"]["character"]["clips"].push_back("idle");
+    REQUIRE(!settings.save(schema,error));
+    for (const auto* bad : {"../m.wav", "drive:m.wav", "/m.wav", "folder//m.wav", "folder/./m.wav"})
+        REQUIRE(!nane::ProjectBindings::safe_path(bad));
 
     nane::SceneDocument scene;
     REQUIRE_MSG(nane::load_scene_file(assets_dir / "scenes/editor_scene.json", scene, error), error);
@@ -920,6 +1047,9 @@ void test_shipping_prebaked_lod_pruning_and_skinned_v1(const std::filesystem::pa
     const nane::SceneNodeId char_node = scene.create_node("Hero Rig", nane::SceneNodeKind::model);
     REQUIRE(static_cast<bool>(char_node));
     scene.node(char_node)->get().asset_path = "chars/hero_rig/hero_rig.naneasset.json";
+    REQUIRE(scene.set_component(char_node,"demo.file",{{"bytes","a.scene-data"}}));
+    REQUIRE(scene.set_component(char_node,"nane.animation",nlohmann::json::parse(R"({
+        "states":[{"name":"A","clip":"new action"}],"transitions":[]})")));
     REQUIRE_MSG(nane::save_scene_file(scene, assets_dir / "scenes/editor_scene.json", error), error);
 
     // Reference LOD2 in a prefab so it stays directly usable even though LOD1 is derivative-only.
@@ -927,6 +1057,7 @@ void test_shipping_prebaked_lod_pruning_and_skinned_v1(const std::filesystem::pa
     const nane::SceneNodeId lod2_node = prefab_doc.create_node("LOD2 Prop", nane::SceneNodeKind::model);
     REQUIRE(static_cast<bool>(lod2_node));
     prefab_doc.node(lod2_node)->get().asset_path = "props/hero_tree_lod2/hero_tree_lod2.naneasset.json";
+    REQUIRE(prefab_doc.set_component(lod2_node,"demo.file",{{"bytes","z.prefab-data"}}));
     REQUIRE_MSG(nane::save_prefab_file(
         prefab_doc, lod2_node, assets_dir, "prefabs/lod2_prop.naneprefab.json", error), error);
 
@@ -967,6 +1098,9 @@ void test_shipping_prebaked_lod_pruning_and_skinned_v1(const std::filesystem::pa
     REQUIRE(missing_lod1.error().code == nane::CookedModelLoadErrorCode::file_not_found);
 
     // Skinned models stay v1 with .naneskin and .naneanim on disk.
+    REQUIRE(std::filesystem::is_regular_file(shipped_assets / "dynamic.blob"));
+    REQUIRE(std::filesystem::is_regular_file(shipped_assets / "a.scene-data"));
+    REQUIRE(std::filesystem::is_regular_file(shipped_assets / "z.prefab-data"));
     REQUIRE(std::filesystem::is_regular_file(shipped_assets / "chars/hero_rig/rig.naneskin"));
     REQUIRE(std::filesystem::is_regular_file(shipped_assets / "chars/hero_rig/idle.naneanim"));
     REQUIRE(!std::filesystem::exists(shipped_assets / "chars/hero_rig/hero_rig.naneasset.json"));
@@ -976,9 +1110,74 @@ void test_shipping_prebaked_lod_pruning_and_skinned_v1(const std::filesystem::pa
     REQUIRE_MSG(static_cast<bool>(loaded_rig), loaded_rig ? "" : loaded_rig.error().message);
     REQUIRE(!loaded_rig->prebaked_lods);
     REQUIRE(loaded_rig->is_skinned());
-    REQUIRE(loaded_rig->animations.size() == 1U);
+    REQUIRE(loaded_rig->animations.size() == 2U);
+    REQUIRE(loaded_rig->animations[0].name == "idle" && loaded_rig->animations[0].duration_seconds == 2.F);
+    REQUIRE(loaded_rig->animations[1].name == "new action");
+    const auto& markers = loaded_rig->animations[0].events;
+    REQUIRE(markers.size()==2 && markers[0].name=="first" && markers[0].time_seconds==.5F &&
+            markers[1].time_seconds==1.5F && loaded_rig->animations[1].events.empty());
+    REQUIRE_MSG(settings.load(shipped_assets,{},error),error);
+    REQUIRE(*settings.slot("gain","float") == .5F);
 
     nane::invalidate_asset_pak_cache(shipped_assets);
+}
+
+void test_finite_emitters(const std::filesystem::path& temp) {
+    using namespace nane;
+    SceneDocument scene;
+    const auto id = scene.create_node("Source",SceneNodeKind::point_light);
+    auto& light = scene.node(id)->get().light;
+    light.scattering_percent = 25;
+    light.intensity_candela = 96.F;
+    for (const bool spot : {false,true}) for (const bool indirect : {false,true}) {
+        for (unsigned percent = 0; percent <= 100; ++percent) {
+            for (const auto profile : {0U, 1U, 1023U, 4095U}) {
+                GpuPunctualLight gpu;
+                gpu.direction_type.w = GpuPunctualLight::type_tag(spot,indirect,std::uint8_t(percent),profile);
+                gpu.color_intensity.w = 1.F;
+                REQUIRE(gpu.profile_id()==profile && gpu.contributes_to_voxel_gi()==indirect);
+                REQUIRE((gpu.direction_type.w>.5F)==spot);
+            }
+        }
+    }
+    REQUIRE(!scene.set_component(id,light_emitter_type,{{"profile",4096}}));
+    REQUIRE(!scene.set_component(id,light_emitter_type,{{"initial_gain",-1}}));
+    light.cast_shadows = true;
+    REQUIRE(!scene.set_component(id,light_emitter_type,{{"shape",1},{"columns",max_point_shadow_cubes+1}}));
+    const auto invalid = nlohmann::json{{"columns",maximum_local_lights},{"shape",2},{"rows",2}};
+    REQUIRE(!scene.set_component(id,light_emitter_type,invalid));
+    std::vector<SceneGpuInstance> cubes;
+    std::vector<SceneModelInstance> models;
+    std::vector<ScenePunctualLight> lights;
+    for (int shape = 1; shape <= 4; ++shape) {
+        REQUIRE(scene.set_component(id,light_emitter_type,{{"shape",shape},{"columns",4},{"rows",2},{"width",2}}));
+        const auto view = scene.build_render_view(cubes,models,lights);
+        REQUIRE(!view.local_lights_overflow);
+        REQUIRE(lights.size()==(shape==1 || shape==4 ? 4U : 8U));
+        REQUIRE(lights.size()==scene.local_light_count());
+        glm::vec3 centre{};
+        float sum = 0;
+        for (const auto& sample : lights) {
+            REQUIRE(sample.id==id);
+            REQUIRE(sample.gpu.direction_type.w==.1875F);
+            REQUIRE(sample.gpu.spot_scale_offset.w>0.F && sample.gpu.spot_scale_offset.x>0.F);
+            centre += glm::vec3(sample.gpu.position_range);
+            sum += sample.gpu.color_intensity.w;
+        }
+        REQUIRE(glm::length(centre)<.0001F && sum==96.F);
+    }
+    std::string error;
+    REQUIRE_MSG(save_scene_file(scene,temp / "emitter.json",error),error);
+    SceneDocument loaded;
+    REQUIRE_MSG(load_scene_file(temp / "emitter.json",loaded,error),error);
+    REQUIRE(loaded.local_light_count()==4 && loaded.point_shadow_count()==4);
+    const auto path = "prefabs/emitter.naneprefab.json";
+    REQUIRE_MSG(save_prefab_file(scene,id,temp,path,error),error);
+    PrefabInstantiateResult instance;
+    REQUIRE_MSG(instantiate_prefab_file(loaded,temp,path,{},instance,error),error);
+    REQUIRE(loaded.point_shadow_count()==8 && loaded.local_light_count()==8);
+    REQUIRE(scene.remove_component(id,light_emitter_type));
+    REQUIRE(scene.local_light_count()==1);
 }
 
 void test_project_bundle_and_icon_workflow(const std::filesystem::path& temp) {
@@ -1393,6 +1592,7 @@ int main() try {
     test_cli_project_option();
     run_with_temp_dir(test_icon_generation_conversion_and_pe_patching);
     run_with_temp_dir(test_project_bundle_and_icon_workflow);
+    run_with_temp_dir(test_finite_emitters);
     run_with_temp_dir(test_shipping_runtime_content_and_rollback);
     run_with_temp_dir(test_shipping_prebaked_lod_pruning_and_skinned_v1);
     run_with_temp_dir(test_cpp_module_project_and_manifest_round_trip);

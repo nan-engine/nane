@@ -150,6 +150,8 @@ constexpr const char* shadow_copy_suffix = ".so";
 
 } // namespace
 
+LoadedGameModule::LoadedGameModule() noexcept = default;
+
 LoadedGameModule::~LoadedGameModule() noexcept {
     unload(nullptr);
 }
@@ -168,6 +170,7 @@ LoadedGameModule::LoadedGameModule(LoadedGameModule&& other) noexcept
       api_(std::exchange(other.api_, nullptr)),
       instance_id_(std::exchange(other.instance_id_, 0U)),
       bound_session_(std::exchange(other.bound_session_, nullptr)),
+      host_behaviors_(std::move(other.host_behaviors_)),
       module_name_(std::move(other.module_name_)),
       source_path_(std::move(other.source_path_)),
       shadow_copy_path_(std::move(other.shadow_copy_path_)) {}
@@ -189,6 +192,7 @@ LoadedGameModule& LoadedGameModule::operator=(
         api_ = std::exchange(other.api_, nullptr);
         instance_id_ = std::exchange(other.instance_id_, 0U);
         bound_session_ = std::exchange(other.bound_session_, nullptr);
+        host_behaviors_ = std::move(other.host_behaviors_);
         module_name_ = std::move(other.module_name_);
         source_path_ = std::move(other.source_path_);
         shadow_copy_path_ = std::move(other.shadow_copy_path_);
@@ -215,6 +219,9 @@ bool LoadedGameModule::load(
         error = "Project game module failed to allocate a game instance.";
         return false;
     }
+    // Restore the host's handlers before unloading any code owning callbacks,
+    // including a game module whose configure_session fails halfway through.
+    host_behaviors_ = std::make_unique<GameplayBehaviorRegistry>(host.session->gameplay_world().behaviors());
     bound_session_ = host.session;
     std::array<char, 512> cfg_error_buf{};
     if (!api_->configure_session(instance_id_, host, cfg_error_buf.data(), cfg_error_buf.size())) {
@@ -468,7 +475,7 @@ bool LoadedGameModule::open(
 
 void LoadedGameModule::unload(GameplaySession* const session) noexcept {
     GameplaySession* const target_session =
-        session != nullptr ? session : bound_session_;
+        bound_session_ != nullptr ? bound_session_ : session;
     if (target_session != nullptr) {
         target_session->set_extension_callbacks({});
     }
@@ -480,6 +487,9 @@ void LoadedGameModule::unload(GameplaySession* const session) noexcept {
     if (api_ != nullptr && instance_id_ != 0U && api_->destroy_instance != nullptr) {
         api_->destroy_instance(instance_id_);
     }
+    if (target_session && host_behaviors_)
+        target_session->gameplay_world().behaviors() = std::move(*host_behaviors_);
+    host_behaviors_.reset();
     instance_id_ = 0U;
     api_ = nullptr;
     preview_ = nullptr;

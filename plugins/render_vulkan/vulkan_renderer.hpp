@@ -3,6 +3,7 @@
 #include "vegetation_wind.hpp"
 
 #include "snow_surface.hpp"
+#include "project_shaders.hpp"
 #include "scene_draw_capacity.hpp"
 
 #include "graphics_pipeline.hpp"
@@ -94,7 +95,8 @@ public:
                     std::uint32_t scene_draw_capacity = default_scene_draw_capacity,
                     MeshShaderMode mesh_shaders = MeshShaderMode::off,
                     const std::filesystem::path& surface_shader_directory = {},
-                    const std::optional<SolarDay>& solar_day = {});
+                    const std::optional<SolarDay>& solar_day = {},
+                    const std::filesystem::path& project_assets = {});
     void set_mesh_shader_drawing(bool enabled) noexcept { mesh_drawing_enabled_ = enabled; }
     [[nodiscard]] unsigned snow_grid_triangles() const noexcept { return snow_surface_.grid_triangles(); }
     [[nodiscard]] MeshShaderStats mesh_shader_stats() const noexcept {
@@ -123,6 +125,10 @@ public:
         return lighting_statistics_;
     }
     [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept;
+    [[nodiscard]] bool has_material_program(std::uint16_t program) const noexcept;
+    [[nodiscard]] bool set_runtime_light_gain(SceneNodeId id, float gain) noexcept;
+    void reset_runtime_light_gains() noexcept;
+    [[nodiscard]] bool set_runtime_emitters(std::span<const RuntimeEmitter> lights, float scale = 1.F) noexcept;
     [[nodiscard]] bool set_surface_data(SurfaceData map) noexcept;
     [[nodiscard]] bool set_entity_materials(EntityMaterialBatch batch);
     [[nodiscard]] bool set_snow_tile(SnowTile tile) noexcept;
@@ -1036,7 +1042,8 @@ private:
         const GpuTexture& emissive,
         const glm::vec4& emissive_factor,
         const GrassWindUniform& grass_wind,
-        std::string& error, std::array<glm::vec4, 2> impostor = {}, std::uint8_t layer = 0);
+        std::string& error, std::array<glm::vec4, 2> impostor = {}, std::uint8_t layer = 0,
+        std::uint16_t shader_id = 0, float shader_parameter = 1.F);
     [[nodiscard]] std::optional<std::uint32_t>
         find_or_load_editor_model(
             const std::filesystem::path& asset_root,
@@ -1287,7 +1294,13 @@ private:
     glm::uvec2 voxel_job_bounds_{};
     std::vector<Bounds> voxel_cluster_bounds_{};
     std::vector<GiJob> voxel_jobs_{}, voxel_batch_{};
-    struct LocalLightBinding { SceneNodeId id; std::size_t slot; };
+    struct LocalLightBinding {
+        SceneNodeId id;
+        std::size_t slot;
+        glm::vec2 offset;
+        float intensity;
+        float initial_gain;
+    };
     std::vector<LocalLightBinding> local_light_bindings_{};
     std::vector<GpuPunctualLight> local_lights_{};
     std::vector<GpuPunctualLight> local_lights_upload_{};
@@ -1295,6 +1308,20 @@ private:
     bool gi_local_dirty_ = true;
     bool gi_local_night_ = false;
     std::uint32_t runtime_shadow_count_ = 0;
+    // The compact point-only API has its own shader parameter layout. Mixed
+    // batches use the scene layout and participate in the same spot selection.
+    std::uint32_t compact_point_count_ = 0;
+    std::uint32_t compact_volume_count_ = 0;
+    bool runtime_spots_ = false;
+    bool authored_density_ = false;
+    bool runtime_density_ = false;
+    [[nodiscard]] bool scene_volumes_active() const noexcept {
+        return snow_active() || spot_impostors_active_ || authored_density_ || runtime_density_;
+    }
+    // Stable prefix in the cube atlas, independent of the transient batch.
+    // Scene light order stays intact for project selectors and node bindings.
+    std::array<std::uint32_t, max_point_shadow_cubes> point_cube_slots_{};
+    std::uint32_t authored_cube_count_ = 0;
     float runtime_emission_ = 0.F;
     std::vector<std::byte> surface_data_;
     std::vector<std::uint32_t> entity_material_words_{0U};
@@ -1366,6 +1393,9 @@ private:
     float studio_contact_radius_ = 0.F;
     std::filesystem::path ocean_shader_directory_{};
     std::filesystem::path surface_shader_directory_{};
+    ProjectShaderStages project_shaders_;
+    std::vector<std::uint16_t> material_programs_;
+    std::filesystem::path shader_root_;
     struct WaterPipelines {
         GraphicsPipeline* ocean{};
         GraphicsPipeline* inland{};

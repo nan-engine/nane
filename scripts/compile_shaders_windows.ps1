@@ -1,4 +1,4 @@
-param([switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly)
+param([switch]$LightVolumeOnly, [switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly)
 $ErrorActionPreference = "Stop"
 
 $rendererRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -37,7 +37,7 @@ $spirvOpt = Resolve-VulkanTool "spirv-opt.exe" -AllowMissing
 $spirvVal = Resolve-VulkanTool "spirv-val.exe" -AllowMissing
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
-if (!$SpomOnly -and !$ModelOnly -and !$WeatherOnly) {
+if (!$LightVolumeOnly -and !$SpomOnly -and !$ModelOnly -and !$WeatherOnly) {
     $dxc = Resolve-VulkanTool "dxc.exe"
     $tressfx = Join-Path $outputRoot 'tressfx.comp.spv'
     # DXC's Vulkan 1.2 target emits SPIR-V 1.5 as required by the engine.
@@ -56,6 +56,7 @@ function Compile-Shader {
         [string[]]$ExtraArguments = @()
     )
 
+    if ($LightVolumeOnly -and $Source -notin @("point_volume.vert","point_volume.frag")) { return }
     if ($TressFxOnly -and $Source -notin @('model_skinning.comp','tressfx.vert')) { return }
     if ($SpomOnly -and $Output -notlike '*spom*') { return }
     if ($WeatherOnly -and $Source -notin @('clouds.frag','fog.frag','scene_visibility.comp',

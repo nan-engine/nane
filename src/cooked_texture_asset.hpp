@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -38,6 +39,35 @@ enum class CookedTextureColorSpace : std::uint8_t {
     srgb,
     linear,
 };
+
+// The importer, editor, metadata reader and MCP all use the same channel names.
+struct TextureUsage {
+    CookedTextureSemantic semantic;
+    const char* token;
+    const char* label;
+    [[nodiscard]] constexpr const char* color_space() const noexcept {
+        if (semantic == CookedTextureSemantic::unspecified) return "unspecified";
+        return semantic == CookedTextureSemantic::base_color || semantic == CookedTextureSemantic::emissive ?
+               "srgb" : "linear";
+    }
+};
+inline constexpr std::array texture_usages{
+    TextureUsage{CookedTextureSemantic::base_color, "base_color", "Base color / landscape detail (sRGB)"},
+    TextureUsage{CookedTextureSemantic::emissive, "emissive", "Emission (sRGB)"},
+    TextureUsage{CookedTextureSemantic::normal, "normal", "Normal (linear)"},
+    TextureUsage{CookedTextureSemantic::metallic_roughness, "metallic_roughness", "Metallic and roughness (linear)"},
+    TextureUsage{CookedTextureSemantic::displacement, "displacement", "Displacement (linear)"},
+    TextureUsage{CookedTextureSemantic::metallic, "metallic", "Metallic (linear)"},
+    TextureUsage{CookedTextureSemantic::roughness, "roughness", "Roughness (linear)"},
+    TextureUsage{CookedTextureSemantic::ambient_occlusion, "ambient_occlusion", "Ambient occlusion (linear)"},
+    TextureUsage{CookedTextureSemantic::data, "data", "Other data (linear)"},
+    TextureUsage{CookedTextureSemantic::unspecified, "unspecified", "Unspecified"}
+};
+[[nodiscard]] constexpr std::optional<CookedTextureSemantic> parse_texture_usage(std::string_view token) noexcept {
+    for (const auto& item : texture_usages)
+        if (token == item.token) return item.semantic;
+    return std::nullopt;
+}
 
 enum class CookedTexturePixelFormat : std::uint8_t {
     rgba8_unorm,

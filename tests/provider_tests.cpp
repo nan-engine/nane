@@ -5,6 +5,7 @@
 #include "physics_simulation.hpp"
 #include "gameplay_session.hpp"
 #include "input_actions.hpp"
+#include "game_module_loader.hpp"
 #include "scene_document.hpp"
 
 #include <chrono>
@@ -157,6 +158,22 @@ int main(int argc, char** argv) try {
     }
     require(argc >= 3);
     Project fixture;
+    {
+        auto& registry = session.gameplay_world().behaviors();
+        require(registry.register_behavior("host.entry", {}));
+        GameModuleHostContext host{.project_root = &fixture.root, .asset_root = &fixture.root,
+                                   .scene = &scene, .session = &session};
+        std::string error;
+        LoadedGameModule module;
+        require(!module.load(argv[2],host,false,error) && error == "fixture configuration rejected");
+        require(registry.find("host.entry") && !registry.find("project.entry"));
+        host.input_actions = &input;
+        require(module.load(argv[2],host,false,error));
+        require(registry.find("project.entry") && !registry.find("host.entry"));
+        LoadedGameModule moved(std::move(module));
+        moved.unload();
+        require(registry.find("host.entry") && !registry.find("project.entry"));
+    }
     auto rejected = [&] {
         ProjectPluginHost host;
         try { host.load(fixture.root, frame, false); }
@@ -167,14 +184,50 @@ int main(int argc, char** argv) try {
     fixture.add("consumer", argv[2]);
     rejected();
     fixture.add("probe", argv[1]);
+    const auto catalog = fixture.root / "assets/config/bindings.json";
+    fs::create_directories(catalog.parent_path());
+    auto config = Json::parse(R"({"version":1,"slots":{},"components":{"probe.label":{
+        "label":"Label","fields":{"text":{"type":"text","value":"A"}}}}})");
     auto& consumer = fixture.packages["consumer"];
     consumer["dependencies"].push_back({{"id","probe"}, {"version","1.0.0"}});
     fixture.save();
     for (int i = 0; i < 3; ++i) {
         ProjectPluginHost host;
+        auto& value = config["components"]["probe.label"]["fields"]["text"]["value"];
+        value = "A";
+        write_json(catalog, config);
         host.load(fixture.root, frame, i == 0);
         const auto s = host.services();
-        require(s.at && s.at(s.context, 0) && s.at(s.context, 1) && !s.at(s.context, 2));
+        require(s.at && s.at(s.context, 0) && s.at(s.context, 1) && s.at(s.context, 2) && !s.at(s.context, 3));
+        const auto a = scene.create_node("a", SceneNodeKind::folder);
+        const auto b = scene.create_node("b", SceneNodeKind::folder);
+        const auto prefix = i ? "play/" : "preview/";
+        require(scene.set_component(a, "probe.label", Json::object()));
+        host.update(.1F, i ? ComponentPhase::play : ComponentPhase::edit);
+        require(scene.node(a)->get().name == (i ? "play/A" : "edit/A") && scene.node(b)->get().name == "b");
+        require(scene.set_component(b, "probe.label", {{"text","B"}}));
+        host.update(.1F, ComponentPhase::paused);
+        require(scene.node(b)->get().name == "b");
+        host.update(.1F);
+        require(scene.node(b)->get().name == std::string(prefix) + "B");
+        host.update(.1F);
+        host.update(.1F);
+        std::string error;
+        value = "C";
+        write_json(catalog, config);
+        require(host.reload_bindings(error));
+        host.update(.1F);
+        require(scene.node(a)->get().name == std::string(prefix) + "C");
+        require(scene.remove_component(b, "probe.label") && scene.rename_node(b, "untouched"));
+        require(scene.destroy_subtree(a));
+        const auto c = scene.create_node("c", SceneNodeKind::folder);
+        require(scene.set_component(c, "probe.label", Json::object()));
+        write_json(catalog, Json::object());
+        require(!host.reload_bindings(error) && !error.empty());
+        host.update(.1F);
+        require(scene.node(c)->get().name == std::string(prefix) + "C" && scene.node(b)->get().name == "untouched");
+        require(scene.destroy_subtree(b) && scene.destroy_subtree(c));
+        write_json(catalog, config);
         require(s.find && !s.find(s.context, NANE_PHYSICS_SERVICE, 2, 1) &&
                 !s.find(s.context, NANE_PHYSICS_SERVICE, 1, sizeof(NanePhysicsV1) + 1));
         PhysicsSimulation world(s);

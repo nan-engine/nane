@@ -39,11 +39,12 @@ glm::vec2 clustered_light_depth_range(
 }
 
 bool valid_punctual_light(const PunctualLight& light, const PunctualLightType type) noexcept {
+    if (type != PunctualLightType::point && type != PunctualLightType::spot) return false;
     const bool color_valid = std::isfinite(light.color.x) && std::isfinite(light.color.y) &&
                              std::isfinite(light.color.z) &&
                              glm::all(glm::greaterThanEqual(light.color, glm::vec3(0.0F))) &&
                              glm::all(glm::lessThanEqual(light.color, glm::vec3(1.0F)));
-    const bool shared_valid = color_valid && std::isfinite(light.intensity_candela) &&
+    const bool shared_valid = color_valid && light.scattering_percent <= 100 && std::isfinite(light.intensity_candela) &&
                               light.intensity_candela >= 0.0F &&
                               light.intensity_candela <= 1'000'000.0F &&
                               std::isfinite(light.range) && light.range >= 0.05F &&
@@ -52,7 +53,7 @@ bool valid_punctual_light(const PunctualLight& light, const PunctualLightType ty
     return std::isfinite(light.inner_cone_degrees) &&
            std::isfinite(light.outer_cone_degrees) && light.inner_cone_degrees >= 0.0F &&
            light.inner_cone_degrees < light.outer_cone_degrees &&
-           light.outer_cone_degrees <= 90.0F && light.scattering_percent <= 100;
+           light.outer_cone_degrees <= 90.0F;
 }
 
 float punctual_distance_attenuation(const float distance, const float range) noexcept {
@@ -104,13 +105,15 @@ bool make_gpu_punctual_light(
         scale = 1.0F / std::max(inner - outer, 0.001F);
         offset = -outer * scale;
     }
+    const bool cube = type == PunctualLightType::point && light.cast_shadows;
+    if (cube) scale = std::min(punctual_light_minimum_distance,light.range*.25F);
     GpuPunctualLight packed{
         .position_range = glm::vec4(0, 0, 0, light.range),
         .direction_type = glm::vec4(0, 0, 0, GpuPunctualLight::type_tag(
             type == PunctualLightType::spot, light.voxel_gi, light.scattering_percent)),
         .color_intensity = glm::vec4(light.color, light.intensity_candela),
         .spot_scale_offset = glm::vec4(scale, offset, light.night_only ? 1.0F : 0.0F,
-                                      type == PunctualLightType::spot && light.cast_shadows ? -2.F : 0.F),
+                                      cube ? 1.F : light.cast_shadows ? -2.F : 0.F),
     };
     if (!set_punctual_light_pose(packed, glm::vec3(world_transform[3]), -glm::vec3(world_transform[2]))) return false;
     output = packed;

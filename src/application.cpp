@@ -30,39 +30,6 @@ namespace {
 
 using Json = nlohmann::json;
 
-[[nodiscard]] std::optional<McpInputKey> input_key_from_sdl(
-    const SDL_Keycode key) noexcept {
-    using Key = McpInputKey;
-    switch (key) {
-    case SDLK_W: return Key::w;
-    case SDLK_A: return Key::a;
-    case SDLK_S: return Key::s;
-    case SDLK_D: return Key::d;
-    case SDLK_LSHIFT:
-    case SDLK_RSHIFT: return Key::shift;
-    case SDLK_SPACE: return Key::space;
-    case SDLK_E: return Key::e;
-    case SDLK_LCTRL:
-    case SDLK_RCTRL: return Key::control;
-    case SDLK_Q: return Key::q;
-    case SDLK_ESCAPE: return Key::escape;
-    case SDLK_V: return Key::v;
-    case SDLK_F: return Key::f;
-    case SDLK_R: return Key::r;
-    case SDLK_P: return Key::p;
-    case SDLK_1: return Key::digit_1;
-    case SDLK_2: return Key::digit_2;
-    case SDLK_3: return Key::digit_3;
-    case SDLK_F4: return Key::f4;
-    case SDLK_F6: return Key::f6;
-    case SDLK_F7: return Key::f7;
-    case SDLK_F8: return Key::f8;
-    case SDLK_UP: return Key::arrow_up;
-    case SDLK_DOWN: return Key::arrow_down;
-    default: return std::nullopt;
-    }
-}
-
 [[nodiscard]] std::size_t key_index(const McpInputKey key) noexcept {
     return static_cast<std::size_t>(key);
 }
@@ -216,7 +183,7 @@ void Application::initialize(const CliOptions& options) {
                              options.render_fixture != RenderFixture::subsurface_profiles,
                          lighting, options.render_fixture, options.model_vertex_format, ocean_shader_directory,
                          options.cluster_lod.value_or(project_cluster_lod) && options.visibility_backend != "cpu", scene_draw_capacity,
-                         options.mesh_shaders.value_or(project_mesh_shaders), surface_shader_directory, solar_day);
+                         options.mesh_shaders.value_or(project_mesh_shaders), surface_shader_directory, solar_day, scene_asset_root);
     std::string font_error;
     if (!configure_project_overlay_font(scene_asset_root, project_overlay_font_, gameplay_, renderer_, font_error)) {
         fatal(font_error);
@@ -269,10 +236,7 @@ void Application::initialize(const CliOptions& options) {
             }
             std::string audio_err;
             if (!options.no_audio && !audio_engine_.initialize(
-                    AudioEngineOptions{
-                        .asset_root = root->path,
-                        .enable_hardware_output = true,
-                    },
+                    FramePlugins::audio_options(root->path, true),
                     audio_err)) {
                 std::cerr << "Warning: failed to initialize audio engine: "
                           << audio_err << '\n';
@@ -1194,6 +1158,10 @@ void Application::process_event(const SDL_Event& event) {
         set_mouse_capture(false);
         return;
     }
+    if (event.type == SDL_EVENT_MOUSE_WHEEL) {
+        if (!options_.benchmark) input_actions_.add_mouse_wheel(mouse_wheel_from_sdl(event.wheel));
+        return;
+    }
     if (event.type == SDL_EVENT_MOUSE_MOTION) {
         if (mouse_captured_ && !options_.benchmark) {
             pending_mouse_delta_x_ += event.motion.xrel;
@@ -1261,13 +1229,10 @@ void Application::process_event(const SDL_Event& event) {
     if (event.type != SDL_EVENT_KEY_DOWN || event.key.repeat) {
         return;
     }
-    if (!options_.benchmark) {
-        const InputKey mapped = input_key_from_sdl_keycode(event.key.key);
-        if (mapped != InputKey::none) {
-            input_actions_.set_key_down(mapped, true);
-        }
+    const InputKey key = input_key_from_sdl_keycode(event.key.key);
+    if (!options_.benchmark && key != InputKey::none) {
+        input_actions_.set_key_down(key, true);
     }
-    const auto key = input_key_from_sdl(event.key.key);
     if (gameplay_.active() && !(project_keyboard_shortcuts_ && loaded_game_module_.is_loaded()) &&
         (event.key.key == SDLK_F9 || event.key.key == SDLK_F10)) {
         if (const auto root = find_runtime_asset_root(options_.project_path)) {
@@ -1280,8 +1245,8 @@ void Application::process_event(const SDL_Event& event) {
             std::cout << (ok ? "Game state updated: " + path.string() : error) << '\n';
         }
     }
-    if (key) {
-        handle_key_action(*key, true);
+    if (key != InputKey::none) {
+        handle_key_action(key, true);
     }
 }
 
@@ -1353,11 +1318,11 @@ void Application::handle_key_action(
         renderer_.adjust_anti_aliasing_quality(1);
         renderer_.reset_metrics();
         break;
-    case McpInputKey::arrow_up:
+    case McpInputKey::up:
         renderer_.adjust_load(1);
         renderer_.reset_metrics();
         break;
-    case McpInputKey::arrow_down:
+    case McpInputKey::down:
         renderer_.adjust_load(-1);
         renderer_.reset_metrics();
         break;
@@ -1370,37 +1335,10 @@ void Application::apply_mcp_key(
     const McpInputKey key,
     const McpInputAction action) {
     // Feed the same action system used by the physical keyboard and gamepad.
-    InputKey mapped = InputKey::none;
-    switch (key) {
-    case McpInputKey::w: mapped = InputKey::w; break;
-    case McpInputKey::s: mapped = InputKey::s; break;
-    case McpInputKey::a: mapped = InputKey::a; break;
-    case McpInputKey::d: mapped = InputKey::d; break;
-    case McpInputKey::e: mapped = InputKey::e; break;
-    case McpInputKey::space: mapped = InputKey::space; break;
-    case McpInputKey::shift: mapped = InputKey::left_shift; break;
-    case McpInputKey::p: mapped = InputKey::p; break;
-    case McpInputKey::escape: mapped = InputKey::escape; break;
-    case McpInputKey::r: mapped = InputKey::r; break;
-    case McpInputKey::f: mapped = InputKey::f; break;
-    case McpInputKey::q: mapped = InputKey::q; break;
-    case McpInputKey::control: mapped = InputKey::left_ctrl; break;
-    case McpInputKey::v: mapped = InputKey::v; break;
-    case McpInputKey::digit_1: mapped = InputKey::digit_1; break;
-    case McpInputKey::digit_2: mapped = InputKey::digit_2; break;
-    case McpInputKey::digit_3: mapped = InputKey::digit_3; break;
-    case McpInputKey::f6: mapped = InputKey::f6; break;
-    case McpInputKey::f7: mapped = InputKey::f7; break;
-    case McpInputKey::f8: mapped = InputKey::f8; break;
-    case McpInputKey::arrow_up: mapped = InputKey::up; break;
-    case McpInputKey::arrow_down: mapped = InputKey::down; break;
-    default: break;
-    }
-    if (mapped != InputKey::none) {
-        if (action == McpInputAction::press) input_actions_.pulse_key(mapped);
-        else input_actions_.set_key_down(mapped, action == McpInputAction::down);
-    }
     const std::size_t index = key_index(key);
+    if (key == InputKey::none || index >= input_key_count) return;
+    if (action == McpInputAction::press) input_actions_.pulse_key(key);
+    else input_actions_.set_key_down(key, action == McpInputAction::down);
     if (action == McpInputAction::up) {
         mcp_keys_down_.reset(index);
         mcp_keys_pressed_.reset(index);
@@ -1520,13 +1458,14 @@ void Application::update_camera(const float delta_seconds) {
         mcp_key_active(McpInputKey::space) ||
         mcp_key_active(McpInputKey::e);
     input.down = input.down ||
-        mcp_key_active(McpInputKey::control) ||
+        mcp_key_active(McpInputKey::left_ctrl) || mcp_key_active(McpInputKey::right_ctrl) ||
         mcp_key_active(McpInputKey::q);
-    input.boost =
-        input.boost || mcp_key_active(McpInputKey::shift);
+    const bool mcp_shift = mcp_key_active(McpInputKey::left_shift) ||
+                           mcp_key_active(McpInputKey::right_shift);
+    input.boost = input.boost || mcp_shift;
     character_jump =
         character_jump || mcp_key_active(McpInputKey::space);
-    character_run = character_run || mcp_key_active(McpInputKey::shift);
+    character_run = character_run || mcp_shift;
     character_interact =
         character_interact || mcp_key_active(McpInputKey::e);
     input.mouse_delta_x += pending_mcp_mouse_delta_x_;
@@ -1576,6 +1515,7 @@ void Application::update_camera(const float delta_seconds) {
             .mouse_left_pressed = std::exchange(mouse_left_pressed_, false),
             .display_fps = static_cast<float>(
                 renderer_.metrics_snapshot(false).one_second_average_fps),
+            .mouse_wheel = input_actions_.mouse_wheel(),
         },
         delta_seconds,
         scene_,
@@ -2439,6 +2379,11 @@ void Application::execute_mcp_command(const McpCommand& command) {
                 {"scope", "engine-local"},
             });
         return;
+    case McpCommandType::input_mouse_wheel:
+        input_actions_.add_mouse_wheel({command.mouse_delta_x, command.mouse_delta_y});
+        succeed("engine-local mouse wheel injected", Json{
+            {"delta_x", command.mouse_delta_x}, {"delta_y", command.mouse_delta_y}, {"scope", "engine-local"}});
+        return;
     case McpCommandType::input_mouse_move:
         pending_mcp_mouse_delta_x_ = std::clamp(
             pending_mcp_mouse_delta_x_ + command.mouse_delta_x,
@@ -2515,6 +2460,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
     case McpCommandType::editor_list_assets:
     case McpCommandType::editor_import_asset:
     case McpCommandType::editor_get_material:
+    case McpCommandType::editor_set_material_shader:
     case McpCommandType::editor_set_material_tessellation:
     case McpCommandType::editor_create_flat_ground:
     case McpCommandType::editor_place_white_box:
@@ -2530,6 +2476,11 @@ void Application::execute_mcp_command(const McpCommand& command) {
     case McpCommandType::editor_set_reverb_zone:
     case McpCommandType::editor_remove_reverb_zone:
     case McpCommandType::editor_audio_set_bus:
+    case McpCommandType::editor_bindings_get:
+    case McpCommandType::editor_bindings_open:
+    case McpCommandType::editor_bindings_set:
+    case McpCommandType::editor_bindings_reload:
+    case McpCommandType::editor_component_set:
     case McpCommandType::editor_audio_preview:
     case McpCommandType::editor_prefab_save:
     case McpCommandType::editor_prefab_instantiate:

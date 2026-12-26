@@ -1,6 +1,7 @@
 #pragma once
 #include "model_lod_limits.hpp"
 #include "grass_wind.hpp"
+#include "contact_properties.hpp"
 
 #include "pbr_material.hpp"
 #include "skeletal_animation.hpp"
@@ -89,7 +90,7 @@ struct CookedModelMaterial {
     std::filesystem::path relative_path{};
     std::string name{};
     PbrMaterial factors{};
-    std::string shoe_contact_sound{}; // Audio path relative to the project asset root.
+    ContactProperties contact{};
     std::optional<std::filesystem::path> base_color_texture{};
     std::optional<std::filesystem::path> normal_texture{};
     // Linear glTF packing: G roughness, B metallic; optional R occlusion.
@@ -109,6 +110,8 @@ struct CookedModelMaterial {
     // Matches the per-draw fragment push constant without changing instance ABI.
     std::uint32_t coverage = 0U;
     std::uint8_t surface_layer{}; // Opaque project material tag. Zero bypasses the extension.
+    std::uint16_t shader_id{};
+    float shader_parameter = 1.F;
 };
 
 struct CookedModelLodReference {
@@ -134,7 +137,7 @@ struct CookedModelCollision {
     std::vector<std::array<float, 3U>> triangle_positions{};
     std::vector<std::uint32_t> triangle_indices{};
     bool authored_in_metadata = false;
-    std::vector<std::string> material_shoe_sounds{};
+    std::vector<ContactProperties> material_contacts{};
     std::vector<std::uint32_t> triangle_materials{};
 };
 

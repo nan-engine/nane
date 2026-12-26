@@ -6,6 +6,11 @@
 
 namespace nane {
 
+[[nodiscard]] inline glm::vec2 mouse_wheel_from_sdl(const SDL_MouseWheelEvent& event) noexcept {
+    const glm::vec2 delta{event.x, event.y};
+    return event.direction == SDL_MOUSEWHEEL_FLIPPED ? -delta : delta;
+}
+
 [[nodiscard]] inline InputKey input_key_from_sdl_keycode(
     const SDL_Keycode key) noexcept {
     switch (key) {
@@ -17,6 +22,7 @@ namespace nane {
     case SDLK_F: return InputKey::f;
     case SDLK_G: return InputKey::g;
     case SDLK_H: return InputKey::h;
+    case SDLK_CAPSLOCK: return InputKey::caps_lock;
     case SDLK_I: return InputKey::i;
     case SDLK_J: return InputKey::j;
     case SDLK_K: return InputKey::k;

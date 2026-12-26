@@ -3,6 +3,7 @@
 #include "asset_browser.hpp"
 #include "audio_engine.hpp"
 #include "cooked_model_asset.hpp"
+#include "cooked_texture_asset.hpp"
 #include <nane/ui_kit.hpp>
 #include "editor_workspace.hpp"
 #include "fly_camera.hpp"
@@ -48,6 +49,7 @@ class EditorAgents;
 class AssetImportWorker;
 struct AssetImportUiState;
 struct ExternalAssetDropState;
+class BindingEditor;
 struct MaterialEditorUiState;
 struct AudioInputUiState;
 struct SequencerEditorUiState;
@@ -110,6 +112,8 @@ struct MaterialEditorSnapshot {
     std::string relative_path{};
     std::string name{};
     std::string displacement_texture{};
+    std::string shader{};
+    float shader_parameter = 1.F;
     PbrMaterial material{};
     MaterialTessellation tessellation{};
     std::optional<std::uint32_t> coverage{};
@@ -119,6 +123,9 @@ class EditorUi final {
 public:
     EditorUi();
     NaneServices project_services{};
+    bool model_bindings_changed = false;
+    bool project_bindings_changed = false;
+    [[nodiscard]] BindingEditor* binding_editor() noexcept { return binding_editor_.get(); }
 #ifdef NANE_TEAM_UI
     team::Host team_ui;
     void show_team(team::Action action) noexcept {
@@ -301,7 +308,8 @@ public:
     [[nodiscard]] bool queue_import_external(
         const std::filesystem::path& source,
         const std::filesystem::path& destination_directory,
-        std::string& error);
+        std::string& error,
+        CookedTextureSemantic image_usage = CookedTextureSemantic::unspecified);
     [[nodiscard]] bool asset_import_pending() const noexcept {
         return import_activity_pending();
     }
@@ -326,9 +334,10 @@ public:
         const std::filesystem::path& relative_path,
         MaterialEditorSnapshot& snapshot,
         std::string& error) const;
-    [[nodiscard]] bool set_material_tessellation(
+    [[nodiscard]] bool edit_material(
         const std::filesystem::path& relative_path,
-        MaterialTessellation tessellation,
+        std::optional<MaterialTessellation> spom,
+        std::string_view shader, float parameter,
         MaterialEditorSnapshot& snapshot,
         std::string& error);
 
@@ -635,6 +644,7 @@ private:
     std::unique_ptr<AssetImportWorker> import_worker_;
     std::unique_ptr<AssetImportUiState> import_ui_;
     std::unique_ptr<ExternalAssetDropState> external_drop_;
+    std::unique_ptr<BindingEditor> binding_editor_;
     std::unique_ptr<MaterialEditorUiState> material_editor_;
     std::unique_ptr<AudioInputUiState> audio_input_ui_;
     std::unique_ptr<SequencerEditorUiState> sequencer_ui_;

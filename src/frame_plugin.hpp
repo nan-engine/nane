@@ -7,6 +7,8 @@ class InputActionSystem;
 class Renderer;
 class SceneDocument;
 
+enum class ComponentPhase { edit, play, paused };
+
 struct FramePluginServices {
     SceneDocument& scene;
     GameplaySession& gameplay;

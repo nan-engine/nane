@@ -1,4 +1,5 @@
 #include "asset_browser.hpp"
+#include "scene_components.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -320,8 +321,7 @@ AssetEntryKind AssetBrowser::classify(
         return AssetEntryKind::animation;
     }
     if (filename.ends_with(".naneaudio.json") ||
-        extension == ".wav" || extension == ".ogg" ||
-        extension == ".flac") {
+        !raw_audio_extension(extension).empty()) {
         return AssetEntryKind::audio;
     }
     if (filename.ends_with(".naneasset.json") ||

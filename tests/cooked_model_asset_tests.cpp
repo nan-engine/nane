@@ -1,4 +1,6 @@
 #include "cooked_model_asset.hpp"
+#include "project_bindings.hpp"
+#include "png_encoder.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -270,6 +272,8 @@ struct Fixture {
                 {"kind", "material"},
                 {"name", "Painted"},
                 {"shoe_contact_sound", "audio/wood.wav"},
+                {"contact", {{"grip", {{"type","float"},{"value",0.75}}},
+                             {"impact", {{"type","audio"},{"value","@audio.primary"}}}}},
                 {"pbr",
                  {
                      {"base_color", {0.2F, 0.4F, 0.8F, 0.75F}},
@@ -330,6 +334,52 @@ int main() {
                    nane::SubsurfaceProfile::none &&
                loaded->materials[0].factors.subsurface_strength == 0.0F,
            "legacy cooked materials preserve default optical and subsurface values");
+    {
+        auto other = create_fixture(asset_root,"replacement");
+        nane::ProjectBindings bindings;
+        std::string message;
+        auto alt = other.material;
+        alt["pbr"]["roughness"] = .76;
+        expect(write_json(asset_root / "other.nanematerial.json",alt) &&
+               write_json(asset_root / "other.nanetexture.json",Json::object()),"binding inputs");
+        expect(bindings.load(asset_root,other.metadata_relative.generic_string(),message),"model slots load");
+        auto settings = bindings.document();
+        settings["slots"]["skin"] = {{"type","material"},{"index",0},{"value","other.nanematerial.json"}};
+        settings["slots"]["paint"] = {{"type","texture"},{"index",0},{"channel","base_color"},
+                                      {"value","other.nanetexture.json"}};
+        expect(!bindings.save(settings,message),"invalid texture data preserves the last working model");
+        const auto png = nane::encode_png_rgba(std::array<std::uint8_t,4>{255, 64, 0, 255}, 1, 1);
+        const Json texture{{"schema","nane.asset"},{"version",1},{"kind","texture"},{"name","Alt"},
+            {"source","alt.png"},{"origin","embedded"},{"usage","base_color"},{"color_space","srgb"},{"decode","deferred"}};
+        expect(png && write_bytes(asset_root / "alt.png",std::as_bytes(std::span{png.bytes})) &&
+               write_json(asset_root / "other.nanetexture.json",texture), "bound texture pixels");
+        settings["slots"]["paint"]["channel"] = "normal";
+        expect(!bindings.save(settings,message),"wrong texture semantic is rejected before saving");
+        settings["slots"]["paint"]["channel"] = "base_color";
+        expect(bindings.save(settings,message),"valid changes commit");
+        auto bound = nane::load_cooked_model_asset(asset_root,other.metadata_relative);
+        expect(bound && bound->materials[0].base_color_texture=="other.nanetexture.json" &&
+               bound->materials[0].factors.roughness==.76F,"actual material and texture resolved from slots");
+        auto package = create_fixture(asset_root,"external");
+        package.material["textures"]["base_color"] = "other.nanetexture.json";
+        expect(write_json(package.material_absolute,package.material) &&
+               write_json(asset_root / "external/other.nanetexture.json",texture) &&
+               write_bytes(asset_root / "external/alt.png",std::as_bytes(std::span{png.bytes})),
+               "another model's material package");
+        auto cross = settings;
+        cross["slots"].erase("paint");
+        cross["slots"]["skin"]["value"] = "external/materials/0_painted.nanematerial.json";
+        expect(bindings.save(cross,message),"material from another package");
+        bound = nane::load_cooked_model_asset(asset_root,other.metadata_relative);
+        expect(bound && bound->materials[0].base_color_texture=="external/other.nanetexture.json",
+               "texture references follow the material package");
+        settings["slots"]["paint"]["index"] = 1;
+        expect(!bindings.save(settings,message),"bad material index does not overwrite valid slots");
+        settings["slots"].clear();
+        expect(bindings.save(settings,message),"reset material changes");
+        bound = nane::load_cooked_model_asset(asset_root,other.metadata_relative);
+        expect(bound && bound->materials[0].factors.roughness == .25F,"reset restores the source material");
+    }
     Fixture impostor = create_fixture(asset_root, "impostor");
     auto& proxy = impostor.metadata["spherical_impostor"];
     proxy = {{"atlas","textures/color.json"},{"center",{0,1,0}},{"half_extents",{1,1,1}}};
@@ -576,6 +626,28 @@ int main() {
     expect(has_error(nane::load_cooked_model_asset(asset_root, packed.metadata_relative),
                      CookedModelLoadErrorCode::invalid_material),
            "packed texture rejects non-string reference");
+    {
+        const auto folder=asset_root / "programs";
+        std::filesystem::create_directories(folder);
+        Fixture program = create_fixture(folder,"program");
+        program.material["project_shader"]="sample.porcelain";
+        program.material["shader_parameter"]=.375;
+        expect(write_json(program.material_absolute,program.material) &&
+               has_error(nane::load_cooked_model_asset(folder,program.metadata_relative),
+                         CookedModelLoadErrorCode::invalid_material),"unregistered material program rejected");
+        nane::ProjectBindings catalog;
+        std::string shader_error;
+        expect(catalog.load(folder,{},shader_error),"load project shaders");
+        auto settings=catalog.document();
+        settings["slots"]["sample.porcelain"]={{"type","shader"},{"value",370}};
+        expect(catalog.save(settings,shader_error),"register project shader");
+        const auto shader_model=nane::load_cooked_model_asset(folder,program.metadata_relative);
+        expect(shader_model && shader_model->materials[0].shader_id==370 &&
+               shader_model->materials[0].shader_parameter==.375F &&
+               shader_model->materials[0].surface_layer==0,"material resolves names to separate GPU programs");
+        settings["slots"]["sample.duplicate"]=settings["slots"]["sample.porcelain"];
+        expect(!catalog.save(settings,shader_error),"reject duplicate shader numbers");
+    }
     Fixture emitting = create_fixture(asset_root, "emitting");
     emitting.material["pbr"]["emissive"] = {24.0, 8.0, 0.5};
     emitting.material["textures"]["emissive"] = "light.nanetexture.json";
@@ -765,7 +837,13 @@ int main() {
         expect(
             loaded->materials.size() == 1U &&
                 loaded->materials[0U].name == "Painted" &&
-                loaded->collision.material_shoe_sounds == std::vector<std::string>{"audio/wood.wav"} &&
+                loaded->collision.material_contacts.size()==1 &&
+                loaded->collision.material_contacts.front().get<nane::ContactAudio>("shoe_contact_sound") &&
+                loaded->collision.material_contacts.front().get<nane::ContactAudio>("shoe_contact_sound")->path=="audio/wood.wav" &&
+                loaded->collision.material_contacts.front().get<nane::ContactAudio>("impact") &&
+                loaded->collision.material_contacts.front().get<nane::ContactAudio>("impact")->path=="@audio.primary" &&
+                loaded->collision.material_contacts.front().get<float>("grip") &&
+                *loaded->collision.material_contacts.front().get<float>("grip")==.75F &&
                 loaded->collision.triangle_materials == std::vector<std::uint32_t>{0U} &&
                 std::abs(
                     loaded->materials[0U].factors.metallic -

@@ -1028,7 +1028,8 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
                           const bool enable_authored_scene, const LightingSettings lighting,
                           const RenderFixture fixture, const ModelVertexFormat model_vertices,
                           const std::filesystem::path& ocean_shader_directory, bool cluster_lod, std::uint32_t scene_draw_capacity, MeshShaderMode mesh_shaders,
-                          const std::filesystem::path& surface_shader_directory, const std::optional<SolarDay>& solar_day) {
+                          const std::filesystem::path& surface_shader_directory, const std::optional<SolarDay>& solar_day,
+                          const std::filesystem::path& project_assets) {
     first_present_pending_ = true;
     const auto enabled = [](const char* name) {
         const auto value = SDL_getenv(name);
@@ -1047,6 +1048,13 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     fixed_tressfx_step_ = fixed_hair && std::string_view(fixed_hair) == "1";
     const char* hair_profile = SDL_getenv("NANE_PROFILE_HAIR");
     profile_hair_ = hair_profile && std::string_view(hair_profile) == "1";
+    shader_root_ = project_assets.empty() ? std::filesystem::path{} : project_assets / "shaders";
+    const auto stock = resolve_engine_shader_path(sdl_base_directory(), "cube.vert.spv").parent_path();
+    std::string shader_error;
+    if (!load_project_shaders(shader_root_, stock, project_shaders_, shader_error, material_programs_,
+                              !surface_shader_directory.empty())) fatal(shader_error);
+    for (const auto& [stage, file] : project_shaders_)
+        std::clog << "Project shader " << stage << " -> " << file << '\n';
     surface_shader_directory_ = surface_shader_directory;
     if (!surface_shader_directory_.empty())
         std::clog << "Project surface shaders: " << surface_shader_directory_ << '\n';
@@ -1887,7 +1895,8 @@ VulkanRenderer::create_editor_material_descriptor(
     const GpuTexture& emissive,
     const glm::vec4& emissive_factor,
     const GrassWindUniform& grass_wind,
-    std::string& error, std::array<glm::vec4, 2> impostor, std::uint8_t layer) {
+    std::string& error, std::array<glm::vec4, 2> impostor, std::uint8_t layer,
+    std::uint16_t shader_id, float shader_parameter) {
     if (editor_material_descriptor_pool_ == VK_NULL_HANDLE ||
         editor_material_descriptor_set_layout_ == VK_NULL_HANDLE) {
         error = "Editor material descriptors are not initialized.";
@@ -1911,7 +1920,8 @@ VulkanRenderer::create_editor_material_descriptor(
     const glm::vec4 material_factors{glm::vec3(emissive_factor),
         emissive_factor.w > 0.F ? emissive_factor.w : normal_xy_encoding};
     const std::array record{material_factors, grass_wind.wave, grass_wind.response, impostor[0], impostor[1],
-                            glm::vec4(emissive_factor.w < 0.F ? 1.F : 0.F, static_cast<float>(layer), 0.F, 0.F)};
+                            glm::vec4(emissive_factor.w < 0.F ? 1.F : 0.F, static_cast<float>(layer),
+                                      static_cast<float>(shader_id), shader_parameter)};
     editor_material_emissive_factors_.write(std::as_bytes(std::span{record}), factor_offset);
     const VkDescriptorBufferInfo emission_info{
         .buffer = editor_material_emissive_factors_.handle(),
@@ -3334,6 +3344,13 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         return std::nullopt;
     }
     const CookedModelAsset &model = *prepared.model;
+    for (const auto& material : model.materials) {
+        if (!has_material_program(material.shader_id)) {
+            error = "Missing project shader " + std::to_string(material.shader_id) +
+                    " for " + material.name + ". Compile project materials and reopen the project.";
+            return std::nullopt;
+        }
+    }
     if (model.vertices.empty() ||
         model.indices.empty() ||
         model.submeshes.empty()) {
@@ -3652,7 +3669,8 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                 base_color, normal, metallic_roughness, displacement,
                 auxiliary_texture ? editor_texture_assets_[*auxiliary_texture].texture
                     : editor_default_base_color_texture_,
-                auxiliary_factors, wind, error, impostor_uniform, material ? material->surface_layer : 0);
+                auxiliary_factors, wind, error, impostor_uniform, material ? material->surface_layer : 0,
+                material ? material->shader_id : 0, material ? material->shader_parameter : 1.F);
         if (!descriptor) {
             if (material_index > 0U) {
                 const std::uint32_t allocated_count =
@@ -3687,7 +3705,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         default_bindings[material_index] = !base_color_index && !normal_index &&
             !metallic_roughness_index && !displacement_index && !auxiliary_texture &&
             auxiliary_factors == glm::vec4(0.F) && wind.wave == glm::vec4(0.F) &&
-            wind.response == glm::vec4(0.F) && (!material || material->surface_layer == 0) &&
+            wind.response == glm::vec4(0.F) && (!material || (material->surface_layer == 0 && material->shader_id == 0)) &&
             impostor_uniform == std::array<glm::vec4, 2>{};
     }
 
@@ -4279,6 +4297,18 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         error = "Scene exceeds the bounded 4096 local-light capacity.";
         return false;
     }
+    if (std::ranges::any_of(view.local_lights, [](const auto& l) {
+            return !(l.initial_gain >= 0.F && l.initial_gain <= 1.F);
+        })) {
+        error = "Invalid initial light gain.";
+        return false;
+    }
+    if (std::ranges::count_if(view.local_lights,[](const ScenePunctualLight& light) {
+            return light.gpu.spot_scale_offset.w > 0.F;
+        }) > max_point_shadow_cubes) {
+        error = "Scene point shadows exceed the cube atlas capacity.";
+        return false;
+    }
     if (view.effects.size() > max_scene_effects || (!view.effects.empty() && !fog_supported_)) {
         error = "VFX requires sampled scene depth and at most 256 visible emitters and projectors.";
         return false;
@@ -4335,15 +4365,26 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     gi_local_dirty_ = true;
     runtime_light_count_ = 0;
     runtime_shadow_count_ = 0;
+    compact_point_count_ = compact_volume_count_ = 0;
+    runtime_spots_ = authored_density_ = runtime_density_ = false;
     runtime_emission_ = 0.F;
     (void)set_surface_data({});
     point_shadow_valid_.fill(false);
     local_light_bindings_.clear();
     has_shadow_spots_ = false;
+    authored_cube_count_ = 0;
     for (const ScenePunctualLight& light : view.local_lights) {
         has_shadow_spots_ |= light.gpu.direction_type.w > .5F;
-        if (light.id) local_light_bindings_.push_back({light.id, local_lights_.size()});
-        local_lights_.push_back(light.gpu);
+        const float flags = light.gpu.spot_scale_offset.z;
+        authored_density_ |= flags != std::floor(flags);
+        if (light.id) local_light_bindings_.push_back({light.id, local_lights_.size(), light.offset,
+                                                       light.gpu.color_intensity.w, light.initial_gain});
+        auto& gpu = local_lights_.emplace_back(light.gpu);
+        gpu.color_intensity.w *= light.initial_gain;
+        if (gpu.spot_scale_offset.w > 0.F) {
+            point_cube_slots_[authored_cube_count_] = static_cast<std::uint32_t>(local_lights_.size()-1);
+            gpu.spot_scale_offset.w = float(++authored_cube_count_);
+        }
     }
     std::ranges::sort(local_light_bindings_, {}, [](const LocalLightBinding& b) { return b.id.index; });
     ++local_light_revision_;
@@ -7286,8 +7327,10 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
     };
     if (first) begin();
 #if NANE_EDITOR_ENABLED
-    const auto count = lighting_uniforms_.local_light_counts.z ? runtime_shadow_count_ : 0U;
-    const auto first_point = local_lights_.size() - runtime_light_count_;
+    const auto count = lighting_uniforms_.local_light_counts.x ? authored_cube_count_ + runtime_shadow_count_ : 0U;
+    const auto point = [&](std::uint32_t cube) -> const GpuPunctualLight& {
+        return local_lights_[point_cube_slots_[cube]];
+    };
     if (count && point_shadow_pipeline_ && editor_scene_instances_.size() == scene_metadata_.size()) {
         const ViewFrustum camera(frame.rendered_view_projection);
         // A skinned model in the editor can be in bind pose for thousands of
@@ -7300,7 +7343,7 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
             bool complete = true;
             for (std::uint32_t i = 0; i < count; ++i) {
                 if (point_shadow_valid_[i]) continue;
-                const auto& sphere = local_lights_[first_point + i].position_range;
+                const auto& sphere = point(i).position_range;
                 if (camera.intersects(Bounds{glm::vec3(sphere), glm::vec3(sphere.w)})) {
                     complete = false;
                     break;
@@ -7351,7 +7394,7 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
         VkBuffer last_vertex{}, last_index{};
         VkDescriptorSet last_material{};
         for (std::uint32_t i = 0; i < count; ++i) {
-            const auto& light = local_lights_[first_point + i];
+            const auto& light = point(i);
             const glm::vec3 eye(light.position_range);
             const float radius = light.position_range.w;
             const auto in_range = [&](const auto& caster) {
@@ -9283,7 +9326,10 @@ ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) cons
          (std::ranges::find(precipitation_shader_files, path.string()) != precipitation_shader_files.end() &&
           std::filesystem::is_regular_file(surface_shader_directory_ / path)) ||
          std::ranges::find(surface_shader_files, path.string()) != surface_shader_files.end());
-    const auto full_path = project_surface ? surface_shader_directory_ / path :
+    const auto override_stage = project_shaders_.find(path.filename().string());
+    const bool replacement = override_stage != project_shaders_.end();
+    const auto full_path = replacement ? shader_root_ / override_stage->second :
+        project_surface ? surface_shader_directory_ / path :
         path.is_absolute() ? path : resolve_engine_shader_path(sdl_base_directory(), path);
     const bool project_ocean = !ocean_shader_directory_.empty() && path.parent_path() == ocean_shader_directory_;
 
@@ -9294,7 +9340,7 @@ ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) cons
     }
     const auto byte_count = input.tellg();
     if (byte_count <= 0 || (byte_count % 4) != 0 ||
-        ((project_surface || project_ocean) && byte_count > 16 * 1024 * 1024)) {
+        ((replacement || project_surface || project_ocean) && byte_count > 16 * 1024 * 1024)) {
         fatal("Invalid SPIR-V byte count.");
     }
     std::vector<std::uint32_t> words(
@@ -9303,6 +9349,14 @@ ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) cons
     input.read(
         reinterpret_cast<char*>(words.data()),
         static_cast<std::streamsize>(byte_count));
+    if (!input) fatal("Unable to read SPIR-V shader.");
+    if (replacement) {
+        const auto model = shader_stage_model(override_stage->first);
+        if (!model || !has_shader_entry(words,*model)) {
+            std::cerr << "Invalid project shader: " << full_path << '\n';
+            fatal("Project shader has no matching main entry point.");
+        }
+    }
     if (project_surface && !has_shader_main(words, path.stem().extension() == ".vert", path.stem().extension() == ".comp")) {
         std::cerr << "Invalid project surface shader: " << full_path << '\n';
         fatal("Project surface shader has no matching main entry point.");
@@ -9311,10 +9365,6 @@ ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) cons
         std::cerr << "Invalid project ocean shader: " << full_path << '\n';
         fatal("Ocean shader needs a SPIR-V fragment entry point named main.");
     }
-    if (!input) {
-        fatal("Unable to read SPIR-V shader.");
-    }
-
     const VkShaderModuleCreateInfo info{
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = words.size() * sizeof(std::uint32_t),
@@ -14113,9 +14163,9 @@ void VulkanRenderer::record_commands(
     // point_volume.vert reads the light buffer backwards. Skip the entire
     // surface-only suffix. Cull authored volumes by view, never by scene order.
     const auto counts = lighting_uniforms_.local_light_counts;
-    const auto shadowed = counts.z ? runtime_shadow_count_ : 0U;
+    const auto compact_volumes = counts.z ? compact_volume_count_ : 0U;
     const auto volume_count = fog_supported_ && mode_ == RunMode::scene
-        ? shadowed + (snow_active() || spot_impostors_active_ ? counts.x - counts.z : 0U) : 0U;
+        ? compact_volumes + (scene_volumes_active() ? counts.x - counts.z : 0U) : 0U;
     const bool sample_scene_depth = volume_count != 0U || clouds_active() || rain_active() || snow_active() || fog_active() || lens_active || scene_effects_active || weighted_transparency;
     const bool motion_blur_active =
         motion_blur_mode_actual() != MotionBlurMode::off;
@@ -14902,7 +14952,7 @@ void VulkanRenderer::record_commands(
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, snow_pipeline_, {}, false, 3, 1, true);
         if (volume_count != 0U) {
             record_depth_effect(command_buffer, aa_resources, current_render_extent_,
-                point_volume_pipeline_, {}, false, 6, volume_count, true, counts.z - shadowed);
+                point_volume_pipeline_, {}, false, 6, volume_count, true, counts.z - compact_volumes);
         }
         if (indirect_snow) {
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, indirect_snow_pipeline_, {}, false, 3, 1, true);

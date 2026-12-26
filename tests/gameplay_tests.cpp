@@ -749,7 +749,12 @@ int main() {
             }
         }
 
-        mesh_collision.material_shoe_sounds = {"audio/wood.wav", "audio/metal.wav"};
+        for (const auto* material : {"wood","metal"}) {
+            auto& properties = mesh_collision.material_contacts.emplace_back();
+            properties.fields.push_back({"sound",nane::ContactAudio{"audio/" + std::string(material) + ".wav"}});
+            properties.fields.push_back({"surface",std::string(material)});
+            properties.fields.push_back({"enabled",true});
+        }
         const nane::ModelCollisionProvider provider{
             .context = &mesh_collision,
             .query = [](const void* const ctx,
@@ -865,9 +870,19 @@ int main() {
 
         for (float x : {19.1F, 20.9F}) {
             const auto hit = world.raycast({x, 5.F, .12F}, {0,-1,0}, 8.F, 1U);
-            expect(hit && world.shoe_contact_sound(*hit) == (x < 20.F ? "audio/wood.wav" : "audio/metal.wav"),
-                "surface audio follows the hit triangle through BVH reordering");
+            const auto* sound = hit ? world.contact_value<nane::ContactAudio>(*hit,"sound") : nullptr;
+            const auto* surface = hit ? world.contact_value<std::string>(*hit,"surface") : nullptr;
+            expect(sound && sound->path == (x < 20.F ? "audio/wood.wav" : "audio/metal.wav") &&
+                   surface && *surface == (x < 20.F ? "wood" : "metal") &&
+                   !world.contact_value<float>(*hit,"surface") && !world.contact_value<bool>(*hit,"absent"),
+                "typed contact properties follow the hit triangle through BVH reordering");
         }
+        const auto hull = world.raycast({45.F,5.F,.12F},{0,-1,0},8.F);
+        const auto* common = hull ? world.contact_value<bool>(*hull,"enabled") : nullptr;
+        expect(hull && hull->node_id==solid_hull && common && *common &&
+               !world.contact_value<nane::ContactAudio>(*hull,"sound") &&
+               !world.contact_value<std::string>(*hull,"surface"),
+               "a hull exposes only matching typed properties shared by every material");
         // 1. BVH + chunk_bvh raycast, layer filtering, ignored_node, trigger filtering, and max_distance:
         const auto layer1_hit = world.raycast(
             {20.0F, 10.0F, 0.0F}, {0.0F, -1.0F, 0.0F}, 20.0F, 1U, false);

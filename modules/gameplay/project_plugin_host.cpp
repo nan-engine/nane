@@ -1,5 +1,6 @@
 #include "project_plugin_host.hpp"
 #include "project_plugins.hpp"
+#include "runtime_component.hpp"
 #include "runtime_assets.hpp"
 #define NANE_PLUGIN_HOST
 #include "nane_plugin.h"
@@ -26,10 +27,19 @@ void plugin_log(const char* message) noexcept {
 } // namespace
 
 struct ProjectPluginHost::State {
+    static constexpr std::string_view prefix = NANE_RUNTIME_COMPONENT_PREFIX;
+    struct Component {
+        std::string_view type;
+        std::reference_wrapper<const RuntimeComponentV1> handler;
+        std::vector<SceneNodeId> nodes{};
+        std::uint64_t scene{}, content{}, structure{};
+        ComponentPhase phase{};
+    };
     struct Loaded {
         Library library;
         NanePluginV1 api;
         std::span<const NaneService> tables{}; // immutable storage in library
+        std::vector<Component> components{};
     };
     State() = default;
     State(const State&) = delete;
@@ -39,6 +49,16 @@ struct ProjectPluginHost::State {
     NanePluginHost host{};
     NanePluginHostV2 host_v2{};
     std::vector<Loaded> loaded;
+    std::filesystem::path component_assets;
+    ProjectBindings bindings;
+
+    bool reload(std::string& error) {
+        if (component_assets.empty()) return true;
+        if (!bindings.load(component_assets, {}, error)) return false;
+        for (auto& plugin : loaded)
+            for (auto& component : plugin.components) component.scene = 0;
+        return true;
+    }
 
     static const NaneService* at(const void* context, uint32_t index) noexcept {
         if (!context) return nullptr;
@@ -68,6 +88,16 @@ struct ProjectPluginHost::State {
             const auto& s = tables[i];
             if (!s.name || !*s.name || std::strlen(s.name) > 128 || !s.table || !s.bytes || !s.version)
                 throw std::runtime_error(id + ": invalid service descriptor");
+            if (const std::string_view name{s.name}; name.starts_with(prefix)) {
+                const auto type = name.substr(prefix.size());
+                if (type.empty() || type.find_first_not_of(
+                        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") != type.npos ||
+                    s.version != 1 || s.bytes < sizeof(RuntimeComponentV1))
+                    throw std::runtime_error(id + ": invalid runtime component descriptor");
+                const auto& handler = *static_cast<const RuntimeComponentV1*>(s.table);
+                if (handler.abi_stamp != nane_current_module_abi_stamp() || !handler.update)
+                    throw std::runtime_error(id + ": runtime component requires matching SDK and callback");
+            }
             if (find(this, s.name, s.version, 0))
                 throw std::runtime_error(id + ": another plugin already provides " + s.name);
             for (size_t j = 0; j < i; ++j)
@@ -122,6 +152,14 @@ void ProjectPluginHost::load(const std::filesystem::path& root, FramePluginServi
             next->loaded.push_back({std::move(lib),
                 {api->id, api->version, nullptr, api->before_update, api->after_render, api->stop},
                 {api->services, api->service_count}});
+            auto& owner = next->loaded.back();
+            for (const auto& s : owner.tables) {
+                const std::string_view name{s.name};
+                if (!name.starts_with(State::prefix)) continue;
+                next->component_assets = root / "assets";
+                owner.components.push_back({name.substr(State::prefix.size()),
+                    std::cref(*static_cast<const RuntimeComponentV1*>(s.table))});
+            }
             continue;
         }
         const auto query = std::bit_cast<decltype(&nane_plugin_v1)>(GetProcAddress(lib.get(), "nane_plugin_v1"));
@@ -132,6 +170,8 @@ void ProjectPluginHost::load(const std::filesystem::path& root, FramePluginServi
         if (api->start && !api->start(&next->host)) throw std::runtime_error(id + ": startup failed");
         next->loaded.push_back({std::move(lib), *api});
     }
+    std::string error;
+    if (!next->reload(error)) throw std::runtime_error(error);
     state_ = std::move(next);
 }
 
@@ -139,10 +179,32 @@ NaneServices ProjectPluginHost::services() const noexcept {
     return state_ ? state_->host_v2.services : NaneServices{};
 }
 
-void ProjectPluginHost::update(float seconds) const noexcept {
-    if (state_)
-        for (const auto& plugin : state_->loaded)
-            if (const auto callback = plugin.api.before_update) callback(seconds);
+bool ProjectPluginHost::reload_bindings(std::string& error) {
+    error.clear();
+    return !state_ || state_->reload(error);
+}
+
+void ProjectPluginHost::update(float seconds, ComponentPhase phase) {
+    if (!state_) return;
+    auto& services = *static_cast<FramePluginServices*>(state_->host.frame_services);
+    const auto& scene = services.scene;
+    for (auto& plugin : state_->loaded) {
+        if (const auto callback = plugin.api.before_update) callback(seconds);
+        for (auto& c : plugin.components) {
+            const bool changed = c.scene != scene.instance_id() || c.content != scene.content_revision() ||
+                                 c.structure != scene.structure_revision() || c.phase != phase;
+            if (changed) {
+                scene.collect_component_nodes(c.type, c.nodes);
+                c.scene = scene.instance_id();
+                c.content = scene.content_revision();
+                c.structure = scene.structure_revision();
+                c.phase = phase;
+            }
+            const auto& handler = c.handler.get();
+            handler.update(handler.context, {services, state_->bindings, c.type, c.nodes, seconds,
+                                             phase, state_->host.editor != 0, changed});
+        }
+    }
 }
 
 void ProjectPluginHost::render(const PluginFrame& frame) const noexcept {

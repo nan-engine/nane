@@ -1,4 +1,8 @@
 #include "cooked_model_asset.hpp"
+#include "project_bindings.hpp"
+#include "cooked_texture_asset.hpp"
+#include <map>
+#include <set>
 #include "material_spom_json.hpp"
 #include "native_asset_path.hpp"
 #include "motion_matching.hpp"
@@ -580,7 +584,8 @@ parse_material(
     const std::filesystem::path& material_relative,
     const CookedModelLoadOptions& options,
     std::uintmax_t& total_material_bytes,
-    CookedModelMaterial& output) {
+    CookedModelMaterial& output,
+    const Json& texture_slots, ProjectBindings& programs) {
     std::vector<std::uint8_t> material_bytes;
     std::filesystem::path material_normalized;
     std::filesystem::path material_diag_path;
@@ -761,12 +766,15 @@ parse_material(
          &asset_directory,
          &options,
          &material_diag_path,
+         &texture_slots,
          &textures](
             const std::string_view semantic,
             std::optional<std::filesystem::path>& destination)
             -> std::optional<CookedModelLoadError> {
-            const auto found = textures->find(semantic);
-            if (found == textures->end()) {
+            const bool bound = texture_slots.contains(semantic);
+            const auto& source = bound ? texture_slots : *textures;
+            const auto found = source.find(semantic);
+            if (found == source.end()) {
                 destination.reset();
                 return std::nullopt;
             }
@@ -807,7 +815,7 @@ parse_material(
                 };
             }
             const std::filesystem::path relative =
-                (asset_directory / authored).lexically_normal();
+                bound ? authored : (asset_directory / authored).lexically_normal();
             std::filesystem::path resolved_relative = relative;
             if (!asset_pak_contains(
                     canonical_root, path_to_generic_utf8(relative))) {
@@ -1032,14 +1040,11 @@ parse_material(
         wind.enabled = true;
         coverage |= material_grass_wind_bit;
     }
-    std::string shoe_sound;
-    if (metadata.contains("shoe_contact_sound")) {
-        if (!json_string(metadata, "shoe_contact_sound", options.maximum_reference_bytes, shoe_sound) ||
-            !valid_audio_asset_reference(shoe_sound) || shoe_sound.empty() || shoe_sound.find('\0') != std::string::npos) {
-            return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
-                .message = "shoe_contact_sound must be a relative audio asset path.", .path = material_diag_path};
-        }
-    }
+    ContactProperties contact;
+    std::string contact_error;
+    if (!read_contact_properties(metadata,contact,contact_error))
+        return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
+            .message = std::move(contact_error), .path = material_diag_path};
     std::uint8_t surface_layer{};
     if (const auto layer = metadata.find("surface_layer"); layer != metadata.end()) {
         if (!layer->is_number_integer() || *layer < 0 || *layer > 255 ||
@@ -1049,11 +1054,31 @@ parse_material(
                 .path = material_diag_path};
         surface_layer = layer->get<std::uint8_t>();
     }
+    std::uint16_t shader_id{};
+    float shader_parameter = 1.F;
+    if (const auto program = metadata.find("project_shader"); program != metadata.end()) {
+        if (!program->is_string() || (factors.model != MaterialModel::standard &&
+            factors.model != MaterialModel::subsurface) || landscape_detail ||
+            (metadata.contains("shader_parameter") &&
+             !json_float_in_range(metadata, "shader_parameter", -1.e6F, 1.e6F, shader_parameter)))
+            return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
+                .message = "Invalid project shader, material model or shader parameter.", .path = material_diag_path};
+        std::string error;
+        if (programs.document().empty() && !programs.load(canonical_root, {}, error))
+            return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
+                .message = std::move(error), .path = material_diag_path};
+        const auto& key = program->get_ref<const std::string&>();
+        const auto* binding = programs.slot(key,"shader");
+        if (!binding)
+            return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
+                .message = "Unknown material shader slot: " + key, .path = material_diag_path};
+        shader_id = binding->get<std::uint16_t>();
+    }
     output = CookedModelMaterial{
         .relative_path = std::move(material_normalized),
         .name = std::move(name),
         .factors = factors,
-        .shoe_contact_sound = std::move(shoe_sound),
+        .contact = std::move(contact),
         .base_color_texture = std::move(base_color_texture),
         .normal_texture = std::move(normal_texture),
         .metallic_roughness_texture = std::move(metallic_roughness_texture),
@@ -1066,6 +1091,8 @@ parse_material(
         .tessellation = tessellation,
         .coverage = coverage,
         .surface_layer = surface_layer,
+        .shader_id = shader_id,
+        .shader_parameter = shader_parameter,
     };
     return std::nullopt;
 }
@@ -1415,7 +1442,7 @@ bool read_impostor_card(const Json& node, const std::filesystem::path& package,
         }
         return true;
     }
-    if (v.size()%4 || v.size()>4*max_impostor_strips || (*mode==ImpostorGeometry::quad && v.size()!=4)) return false;
+    if (v.size()%4 || v.size()>std::size_t{4}*max_impostor_strips || (*mode==ImpostorGeometry::quad && v.size()!=4)) return false;
     if (*mode == ImpostorGeometry::horizontal_strips &&
         (!geometry.contains("strip_count") || geometry["strip_count"]!=v.size()/4)) return false;
     for (std::size_t i=0; i<v.size(); i+=4) {
@@ -1440,8 +1467,8 @@ void build_triangle_collision_proxy(
     asset.collision.triangle_positions.clear();
     asset.collision.triangle_indices.clear();
     asset.collision.triangle_indices.reserve(target_triangles * 3U);
-    if (std::ranges::any_of(asset.materials, [](const auto& m) { return !m.shoe_contact_sound.empty(); })) {
-        for (const auto& m : asset.materials) asset.collision.material_shoe_sounds.push_back(m.shoe_contact_sound);
+    if (std::ranges::any_of(asset.materials, [](const auto& m) { return !m.contact.empty(); })) {
+        for (const auto& m : asset.materials) asset.collision.material_contacts.push_back(m.contact);
         auto& slots = asset.collision.triangle_materials;
         slots.reserve(target_triangles);
         std::size_t group = 0;
@@ -1694,11 +1721,11 @@ CookedModelLoadResult load_cooked_model_asset(
     return load_model_with_morphs(asset_root, model_metadata_relative_path, options, morphs);
 }
 
-CookedModelLoadResult load_model_with_morphs(
+static CookedModelLoadResult load_bound_model(
     const std::filesystem::path& asset_root,
     const std::filesystem::path& model_metadata_relative_path,
     const CookedModelLoadOptions& options,
-    std::vector<std::uint8_t>& morphs) {
+    std::vector<std::uint8_t>& morphs, const Json* candidate) {
     morphs.clear();
     std::filesystem::path canonical_root;
     if (auto error = validate_asset_root(
@@ -1909,6 +1936,38 @@ CookedModelLoadResult load_model_with_morphs(
     }
     const std::filesystem::path asset_directory =
         model_relative.parent_path();
+    // Keep the original material references for mesh/submesh integrity checks.
+    // Bindings are separate project files, so reimporting a model preserves them.
+    struct Overrides {
+        std::filesystem::path material;
+        Json textures = Json::object();
+    };
+    ProjectBindings programs;
+    std::map<std::size_t, Overrides> overrides;
+    std::map<std::string, Json, std::less<>> clips;
+    const auto model_key = path_to_generic_utf8(model_relative);
+    const auto bindings_file = ProjectBindings::file(model_key);
+    std::error_code binding_ec;
+    if (candidate || (!bindings_file.empty() && std::filesystem::exists(canonical_root / bindings_file, binding_ec))) {
+        ProjectBindings bindings;
+        std::string diagnostic;
+        if (!candidate && !bindings.load(canonical_root, model_key, diagnostic))
+            return fail(CookedModelLoadErrorCode::invalid_json, std::move(diagnostic), bindings_file);
+        const auto& document = candidate ? *candidate : bindings.document();
+        for (const auto& [name, value] : document.at("slots").items()) {
+            const auto& path = value.at("value").get_ref<const std::string&>();
+            if (value.at("type") == "animation") {
+                clips.emplace(name, value);
+                continue;
+            }
+            const auto index = value.at("index").get<std::size_t>();
+            if (index >= materials_json->size())
+                return fail(CookedModelLoadErrorCode::invalid_material, "Material slot outside model.", bindings_file);
+            if (value.at("type") == "material") overrides[index].material = path_from_utf8(path);
+            else overrides[index].textures[value.at("channel").get<std::string>()] = path;
+        }
+    }
+    if (binding_ec) return fail(CookedModelLoadErrorCode::invalid_path, binding_ec.message(), bindings_file);
     std::uintmax_t total_material_bytes = 0U;
     std::unordered_set<std::string> material_references;
     asset.materials.reserve(materials_json->size());
@@ -1953,13 +2012,24 @@ CookedModelLoadResult load_model_with_morphs(
                 relative);
         }
         CookedModelMaterial material;
+        const auto slot = overrides.find(asset.materials.size());
+        const bool replace = slot != overrides.end() && !slot->second.material.empty();
+        const Json empty;
+        // An imported material resolves its textures in its own package.
+        // Explicit per-channel slots always use project-root relative names.
+        auto texture_root = asset_directory;
+        if (replace) {
+            texture_root = slot->second.material.parent_path();
+            if (texture_root.filename() == "materials") texture_root = texture_root.parent_path();
+        }
         if (auto error = parse_material(
                 canonical_root,
-                asset_directory,
-                relative,
+                texture_root,
+                replace ? slot->second.material : relative,
                 options,
                 total_material_bytes,
-                material)) {
+                material,
+                slot == overrides.end() ? empty : slot->second.textures, programs)) {
             return CookedModelLoadResult(std::move(*error));
         }
         asset.materials.push_back(std::move(material));
@@ -2416,6 +2486,28 @@ CookedModelLoadResult load_model_with_morphs(
         if (used!=dynamic)
             return fail(CookedModelLoadErrorCode::invalid_mesh, "Unbound TressFX strip.", model_diag_path);
     }
+    if (!clips.empty()) {
+        if (asset.skeleton.empty())
+            return fail(CookedModelLoadErrorCode::invalid_mesh, "Animation slots require a skeleton.", bindings_file);
+        if (!metadata.contains("animations")) metadata["animations"] = Json::array();
+        auto& entries = metadata.at("animations");
+        if (!entries.is_array())
+            return fail(CookedModelLoadErrorCode::invalid_json, "Invalid animations list.", model_diag_path);
+        std::set<std::string, std::less<>> replaced;
+        for (auto& entry : entries) {
+            const auto name = entry.find("name");
+            if (name == entry.end() || !name->is_string()) continue;
+            const auto& id = name->get_ref<const std::string&>();
+            const auto clip = clips.find(id);
+            if (clip == clips.end()) continue;
+            if (!replaced.insert(id).second)
+                return fail(CookedModelLoadErrorCode::invalid_json, "Ambiguous clip slot: " + id, bindings_file);
+            entry["path"] = clip->second.at("value");
+            entry.erase("duration_seconds");
+        }
+        for (const auto& [id, spec] : clips)
+            if (!replaced.contains(id)) entries.push_back({{"name", id}, {"path", spec.at("value")}});
+    }
     if (const auto anims_it = metadata.find("animations"); anims_it != metadata.end()) {
         if (!anims_it->is_array()) {
             return fail(
@@ -2443,7 +2535,8 @@ CookedModelLoadResult load_model_with_morphs(
                     "Animation clip name must be a non-empty string.",
                     model_diag_path);
             }
-            const std::filesystem::path authored_anim_ref(anim_ref);
+            const bool bound = clips.contains(clip_name);
+            const auto authored_anim_ref = path_from_utf8(anim_ref);
             if (path_escapes_root(authored_anim_ref)) {
                 return fail(
                     CookedModelLoadErrorCode::invalid_path,
@@ -2451,7 +2544,7 @@ CookedModelLoadResult load_model_with_morphs(
                     authored_anim_ref);
             }
             const std::filesystem::path anim_relative =
-                (asset_directory / authored_anim_ref).lexically_normal();
+                bound ? authored_anim_ref : (asset_directory / authored_anim_ref).lexically_normal();
             ResolvedAssetFile anim_file;
             if (auto error = resolve_asset_file(canonical_root, anim_relative, anim_file)) {
                 return CookedModelLoadResult(std::move(*error));
@@ -2474,7 +2567,36 @@ CookedModelLoadResult load_model_with_morphs(
                 clip.name = clip_name;
             }
             if (!asset.skeleton.empty()) {
+                // Never silently fall back to the source rig's numerical indices
+                // for a named bone that does not exist on the destination.
+                if (bound) {
+                    if (clip.tracks.empty())
+                        return fail(CookedModelLoadErrorCode::invalid_mesh, "Empty animation slot.", anim_file.relative);
+                    for (auto& track : clip.tracks)
+                        if (!track.bone_name.empty()) track.bone_index = -1;
+                }
                 bind_clip_to_skeleton(clip, asset.skeleton);
+                if (bound && std::ranges::any_of(clip.tracks, [](const auto& track){ return track.bone_index < 0; }))
+                    return fail(CookedModelLoadErrorCode::invalid_mesh,
+                                "Animation slot does not match model skeleton: " + clip_name, anim_file.relative);
+            }
+            if (bound && clips.at(clip_name).contains("events")) {
+                // Normalized markers follow a replacement take's duration. The
+                // original binary and its events are never rewritten.
+                clip.events.clear();
+                for (const auto& marker : clips.at(clip_name).at("events")) {
+                    AnimationEventDef event;
+                    event.time_seconds = marker.at("phase").get<float>() * clip.duration_seconds;
+                    event.name = marker.at("name").get<std::string>();
+                    event.payload = marker.value("payload",std::string{});
+                    event.float_param = marker.value("value",1.F);
+                    if (!parse_animation_event_kind(marker.at("kind").get_ref<const std::string&>(),event.kind))
+                        return fail(CookedModelLoadErrorCode::invalid_json,"Invalid event kind.",bindings_file);
+                    clip.events.emplace_back(std::move(event));
+                }
+                std::stable_sort(clip.events.begin(),clip.events.end(),[](const auto& a,const auto& b) {
+                    return a.time_seconds < b.time_seconds;
+                });
             }
             if (const auto mm = anim_entry.find("motion_matching"); mm != anim_entry.end()) {
                 std::optional<MotionIntent> in_place;
@@ -2550,6 +2672,101 @@ CookedModelLoadResult load_model_with_morphs(
         });
     }
     return CookedModelLoadResult(std::move(asset));
+}
+
+CookedModelLoadResult load_model_with_morphs(
+    const std::filesystem::path& asset_root,
+    const std::filesystem::path& model_metadata_relative_path,
+    const CookedModelLoadOptions& options,
+    std::vector<std::uint8_t>& morphs) {
+    return load_bound_model(asset_root, model_metadata_relative_path, options, morphs, nullptr);
+}
+
+ProjectBindings::ModelSlots ProjectBindings::model_slots() const {
+    // An editor path. Reading the bounded manifest on open avoids decoding
+    // geometry, textures or animation tracks just to label the picker.
+    if (root_.empty() || model_.empty()) return {};
+    const CookedModelLoadOptions limits;
+    std::vector<std::uint8_t> bytes;
+    std::filesystem::path relative, path;
+    if (read_asset_bytes_pak_or_disk(root_,path_from_utf8(model_),limits.maximum_model_metadata_bytes,
+                                     ".naneasset.json",false,"model metadata",bytes,relative,path)) return {};
+    Json doc;
+    if (parse_json(bytes,path,doc) || !validate_common_metadata(doc,"model")) return {};
+    const auto materials = doc.find("materials");
+    if (materials == doc.end() || !materials->is_array() || materials->size()>limits.maximum_materials) return {};
+    ModelSlots result;
+    auto& labels = result.materials;
+    labels.reserve(materials->size());
+    for (const auto& material : *materials) {
+        if (!material.is_string()) return {};
+        const auto& file = material.get_ref<const std::string&>();
+        if (file.size()>limits.maximum_reference_bytes) return {};
+        labels.push_back(std::to_string(labels.size()) + "  " + file);
+    }
+    std::set<std::string_view, std::less<>> embedded;
+    if (const auto clips = doc.find("animations"); clips != doc.end()) {
+        if (!clips->is_array()) return {};
+        for (const auto& clip : *clips) {
+            const auto name = clip.find("name");
+            if (name != clip.end() && name->is_string()) {
+                const auto& value = name->get_ref<const std::string&>();
+                if (!value.empty() && value.size()<=127 && value.find(char{})==value.npos) {
+                    result.clips.push_back(value);
+                    embedded.insert(value);
+                }
+            }
+        }
+    }
+    result.skinned = doc.contains("skeleton") && doc.at("skeleton").is_string();
+    // Match the runtime order even before a model has a scene instance.
+    // An override replaces the named take in place. New names follow it.
+    if (result.skinned && document_.contains("slots")) {
+        for (const auto& item : document_.at("slots").items()) {
+            if (item.value().at("type") == "animation" && !embedded.contains(item.key()))
+                result.clips.push_back(item.key());
+        }
+    }
+    result.available = true;
+    return result;
+}
+
+bool ProjectBindings::validate_model(const Json& candidate, std::string& error) const {
+    std::vector<std::uint8_t> morphs;
+    const auto result = load_bound_model(root_, path_from_utf8(model_), {}, morphs, &candidate);
+    if (!result) { error = result.error().message; return false; }
+    // Validate on an explicit save, before retiring the live model. The
+    // normal asynchronous asset preparation path still decodes only once.
+    using Semantic = CookedTextureSemantic;
+    using Space = CookedTextureColorSpace;
+    std::set<std::pair<std::filesystem::path, Semantic>> checked;
+    const auto& slots = candidate.at("slots");
+    for (auto it = slots.cbegin(); it != slots.cend(); ++it) {
+        const auto& slot = it.value();
+        if (slot.at("type") == "animation") continue;
+        const auto& mat = result->materials.at(slot.at("index").get<std::size_t>());
+        const bool all = slot.at("type") == "material";
+        const std::string_view channel = all ? std::string_view{} :
+            std::string_view{slot.at("channel").get_ref<const std::string&>()};
+        const auto check = [&](std::string_view key, const std::optional<std::filesystem::path>& path,
+                               Semantic semantic, Space space) {
+            if (!all && channel != key) return true;
+            if (!path || !checked.emplace(*path, semantic).second) return true;
+            const auto texture = load_cooked_texture_asset(root_, *path);
+            if (texture && texture->semantic == semantic && texture->color_space == space) return true;
+            error = it.key() + " / " + std::string(key) + " / " + path_to_generic_utf8(*path) + ": " +
+                (texture ? "Texture usage or color space does not match the channel." : texture.error().message);
+            return false;
+        };
+        if (!check("base_color", mat.base_color_texture, Semantic::base_color, Space::srgb) ||
+            !check("normal", mat.normal_texture, Semantic::normal, Space::linear) ||
+            !check("metallic_roughness", mat.metallic_roughness_texture, Semantic::metallic_roughness, Space::linear) ||
+            !check("displacement", mat.displacement_texture, Semantic::displacement, Space::linear) ||
+            !check("emissive", mat.emissive_texture, Semantic::emissive, Space::srgb) ||
+            !check("landscape_detail", mat.landscape_detail_texture, Semantic::base_color, Space::srgb))
+            return false;
+    }
+    return true;
 }
 
 bool serialize_prebaked_nanemesh(

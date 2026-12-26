@@ -1,4 +1,6 @@
 #include "audio_engine.hpp"
+#include "animation_controller.hpp"
+#include <nlohmann/json.hpp>
 #include "collision.hpp"
 #include "editor_scene_tools.hpp"
 #include "gameplay_framework.hpp"
@@ -147,7 +149,7 @@ void expect(const bool condition, const char* const description) {
 
     clip.events.push_back(AnimationEventDef{
         .time_seconds = 0.25F,
-        .kind = AnimationEventKind::footstep,
+        .kind = AnimationEventKind::legacy_audio,
         .name = "step_l",
         .payload = "left",
         .float_param = 0.8F,
@@ -415,7 +417,7 @@ void test_cooked_binary_io(const std::filesystem::path& dir) {
             close_to(loaded_clip.duration_seconds, 1.0F) &&
             loaded_clip.tracks.size() == walk.tracks.size() &&
             loaded_clip.events.size() == 2U &&
-            loaded_clip.events[0].kind == AnimationEventKind::footstep &&
+            loaded_clip.events[0].kind == AnimationEventKind::legacy_audio &&
             loaded_clip.events[1].kind == AnimationEventKind::hitbox_begin,
         ".naneanim round-trip preserves tracks and animation events");
 
@@ -517,14 +519,40 @@ void test_skeletal_math_blending_fsm_and_ik() {
         "evaluate_blend_space_2d performs inverse-distance multi-clip blend");
 
     AnimationStateMachine fsm{};
-    build_default_locomotion_fsm(clips, fsm);
+    auto controller = nlohmann::json::parse(R"({
+        "initial":"closed","states":[{"name":"closed","clip":"idle"},
+            {"name":"opening","samples":[{"clip":"walk","x":0},{"clip":"wave","x":2}]}],
+        "transitions":[{"from":"closed","to":"opening","axis":"x","op":">","value":1,"fade":0.25},
+                       {"from":"opening","to":"closed","exit":0.5}]})");
+    std::string graph_error;
+    expect(build_animation_controller(controller,clips,fsm,graph_error),"project controller resolves named clips");
+    auto planar = controller;
+    auto& points = planar["states"][1]["samples"];
+    points[0]["y"]=0;
+    points[1]["y"]=1;
+    points[1]["rate"]=1.5;
+    AnimationStateMachine space;
+    expect(build_animation_controller(planar,clips,space,graph_error) &&
+           space.states[1].kind==AnimStateSourceKind::blend_space_2d &&
+           space.states[1].blend_2d.sample_count==2, "named controller reads 2D blend samples");
+    points[1].erase("y");
+    expect(!build_animation_controller(planar,clips,space,graph_error),
+           "reject mixed dimensions in a blend space");
+    auto renamed = clips;
+    renamed[0].name = "door_57";
+    expect(!build_animation_controller(controller,renamed,fsm,graph_error) && fsm.state_count==2,
+           "unresolved clip leaves last valid machine intact");
+    controller["states"][0]["clip"] = "door_57";
+    expect(build_animation_controller(controller,renamed,fsm,graph_error),"arbitrary clip names work");
+    controller["transitions"][0]["axis"]="unknown";
+    expect(!build_animation_controller(controller,renamed,fsm,graph_error),"invalid transition input rejected");
     AnimationStateMachineInstance fsm_inst{};
     fsm_inst.reset(fsm);
     std::array<const AnimationEventDef*, 8U> events{};
     std::size_t ev_count = 0U;
     fsm_inst.evaluate(fsm, skel, clips, 0.1F, scratch_a, scratch_b, blended, events, &ev_count);
     const std::int32_t initial_state = fsm_inst.current_state;
-    fsm_inst.set_float(fsm, "speed", 2.0F);
+    fsm_inst.set_float(fsm, "x", 2.0F);
     fsm_inst.evaluate(fsm, skel, clips, 0.30F, scratch_a, scratch_b, blended, events, &ev_count);
     expect(
         fsm_inst.current_state != initial_state,
@@ -903,6 +931,30 @@ void test_animator_runtime_integration() {
     runtime.update(0.0F, doc, nullptr, nullptr, provider);
     expect(rt->motion_player.clip_index == 1 && close_to(rt->current_time, saved_time),
            "restore resumes the saved motion phase");
+    anim.mode = AnimatorBlendMode::state_machine;
+    anim.param_x = 5.F;
+    anim.param_y = 3.F;
+    expect(doc.set_animator(hero,anim),"switch to state machine without role assumptions");
+    runtime.update(.02F,doc,nullptr,nullptr,provider);
+    expect(rt->fsm.state_count==1 && rt->fsm.states[0].clip_index==1,
+           "absent graph plays only the primary clip");
+    auto graph = nlohmann::json::parse(R"({"states":[{"name":"off","clip":"idle"},{"name":"on","clip":"walk"}],
+        "transitions":[{"from":"off","to":"on","axis":"y","op":">","value":1}]})");
+    expect(doc.set_component(hero,animation_controller_type,graph),"attach arbitrary project graph");
+    runtime.update(.02F,doc,nullptr,nullptr,provider);
+    expect(rt->fsm_instance.current_state==1 && rt->fsm.state_count==2,"actor reacts to explicit y rule");
+    const auto previous = doc.node(hero)->get().project_components;
+    graph["transitions"][0]["value"] = 5.F;
+    expect(doc.set_component(hero,animation_controller_type,graph),"replace graph in place");
+    runtime.update(.02F,doc,nullptr,nullptr,provider);
+    expect(rt->fsm_instance.current_state==0,"replacement graph replaces old conditions");
+    doc.node(hero)->get().project_components = previous;
+    doc.mark_content_changed();
+    runtime.update(.02F,doc,nullptr,nullptr,provider);
+    expect(rt->fsm_instance.current_state==1,"undo restores graph without an explicit cache flush");
+    expect(doc.remove_component(hero,animation_controller_type),"remove graph in place");
+    runtime.update(.02F,doc,nullptr,nullptr,provider);
+    expect(rt->fsm.state_count==1 && rt->fsm.states[0].clip_index==1,"removing graph restores primary clip");
     reg.pose_removed = false;
     expect(doc.remove_animator(hero), "removed hero AnimatorComponent");
     runtime.update(0.016F, doc, nullptr, nullptr, provider, nullptr, {}, true, nullptr);

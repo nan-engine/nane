@@ -1,4 +1,6 @@
 #include "world_surface.hpp"
+#include "skeletal_animation.hpp"
+#include "silent_audio_fixture.hpp"
 #include "open_level.hpp"
 #include "png_encoder.hpp"
 #include "scene_io.hpp"
@@ -411,6 +413,54 @@ int main() {
             "image metadata records deferred decode");
     }
 
+    {
+        const std::array<std::uint8_t,32> pixels{};
+        const auto png = nane::encode_png_gray16(pixels,4,4);
+        for (const auto& option : nane::texture_usages) {
+            if (option.semantic == nane::CookedTextureSemantic::unspecified) continue;
+            const auto filename = source_root / (std::string("texture_") + option.token + ".png");
+            expect(png && write_binary(filename,std::as_bytes(std::span(png.bytes))),"typed texture source");
+            auto typed = options;
+            typed.image_usage = option.semantic;
+            const auto asset = nane::import_asset(filename,typed);
+            expect(bool(asset), "typed texture imports from a standalone PNG");
+            if (!asset) continue;
+            const auto texture = nane::load_cooked_texture_asset(asset_root,asset->primary_asset);
+            const bool srgb = option.semantic == nane::CookedTextureSemantic::base_color ||
+                              option.semantic == nane::CookedTextureSemantic::emissive;
+            expect(texture && texture->semantic == option.semantic &&
+                   texture->color_space == (srgb ? nane::CookedTextureColorSpace::srgb :
+                                                   nane::CookedTextureColorSpace::linear),
+                   "typed import preserves usage and selects its color space");
+        }
+        const auto bad = source_root / "invalid_map.png";
+        expect(write_text(bad,image_payload),"broken texture source");
+        auto typed = options;
+        typed.image_usage = nane::CookedTextureSemantic::normal;
+        const auto invalid = nane::import_asset(bad,typed);
+        expect(!invalid && !std::filesystem::exists(import_root / "invalid_map") &&
+               !has_staging_directory(import_root),"failed typed texture import rolls back");
+    }
+    {
+        nane::AnimationClip clip;
+        clip.name = "pose";
+        clip.duration_seconds = 1.F;
+        auto& track = clip.tracks.emplace_back();
+        track.bone_name = "root";
+        track.translations.push_back({0.F,{.25F,0.F,0.F}});
+        std::string error;
+        const auto source = source_root / "take.naneanim";
+        expect(nane::write_cooked_anim_file(source,clip,error),"write a standalone motion clip");
+        const auto imported = nane::import_asset(source,options);
+        expect(imported && imported->primary_asset == "imported/take/take.naneanim" &&
+               result_has_kind(*imported,ImportedAssetKind::animation) &&
+               read_bytes(source)==read_bytes(asset_root / imported->primary_asset),
+               "import standalone animation without changing the take");
+        const auto bad = source_root / "bad.naneanim";
+        expect(write_text(bad,"invalid"),"invalid animation fixture");
+        expect(!nane::import_asset(bad,options) && !std::filesystem::exists(import_root / "bad") &&
+               !has_staging_directory(import_root),"invalid clip is rejected without publishing");
+    }
     const auto duplicate_image =
         nane::import_asset(image_source, options);
     expect(
@@ -663,6 +713,20 @@ int main() {
                 }) == 2,
         "glTF with a sandboxed external buffer imports transactionally");
 
+    {
+        // Shared with the editor test. One joint, three weighted vertices and two translation keys.
+        const auto source = std::filesystem::path(NANE_TEST_FIXTURES) / "rig.gltf";
+        const auto imported = nane::import_asset(source, options);
+        expect(imported && imported->warnings.empty() &&
+               result_has_kind(*imported, ImportedAssetKind::skeleton) &&
+               result_has_kind(*imported, ImportedAssetKind::animation),
+               "rig with an exported clip has no missing-animation warning");
+        if (imported) {
+            const auto model = read_json(asset_root / imported->primary_asset);
+            expect(model.contains("animations") && model.at("animations").size() == 1 &&
+                   model.at("animations")[0].at("name") == "Lift", "exported clip name survives import");
+        }
+    }
     {
         using Json = nlohmann::json;
         auto optical = Json::parse(gltf_text);
@@ -1253,6 +1317,12 @@ int main() {
             }
         }
 
+        const auto mp3_source = source_root / "silence.MP3";
+        expect(nane::test::write_silent_mp3(mp3_source), "write silent MP3 source");
+        const auto mp3_import = nane::import_asset(mp3_source, options);
+        expect(mp3_import && mp3_import->source_kind == nane::AssetSourceKind::audio_mp3 &&
+            result_has_kind(*mp3_import, nane::ImportedAssetKind::audio) &&
+            result_has_kind(*mp3_import, nane::ImportedAssetKind::source), "import MP3 audio");
         const auto bad_wav = source_root / "corrupt_tone.wav";
         expect(
             write_text(bad_wav, "NOT_A_WAV_HEADER"),

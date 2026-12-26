@@ -1,5 +1,7 @@
 #pragma once
 
+#include "cooked_texture_asset.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -24,6 +26,8 @@ enum class AssetSourceKind : std::uint8_t {
     audio_wav,
     audio_ogg,
     audio_flac,
+    audio_mp3,
+    animation,
 };
 
 enum class ImportedAssetKind : std::uint8_t {
@@ -137,7 +141,7 @@ struct ImportedAssetFile {
 
 struct AssetImportResult {
     AssetSourceKind source_kind = AssetSourceKind::unsupported;
-    // Primary model or texture metadata, relative to the asset root.
+    // Primary metadata or standalone clip, relative to the asset root.
     std::filesystem::path primary_asset{};
     std::vector<ImportedAssetFile> files{};
     std::vector<std::string> warnings{};
@@ -159,6 +163,8 @@ struct ImportAssetOptions {
     std::uint32_t maximum_model_meshes = 100'000U;
     std::uint32_t maximum_materials = 100'000U;
     std::uint32_t maximum_textures = 100'000U;
+    // Standalone images only. The importer of a model derives each usage from its material.
+    CookedTextureSemantic image_usage = CookedTextureSemantic::unspecified;
 };
 
 [[nodiscard]] std::string sanitize_imported_asset_slug(

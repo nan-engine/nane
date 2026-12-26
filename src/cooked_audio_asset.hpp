@@ -44,14 +44,14 @@ struct CookedAudioAsset {
     std::vector<float> samples{};
 };
 
-// Inspects a raw .wav, .ogg, or .flac file header/stream without decoding the
+// Inspects a raw .wav, .ogg, .flac, or .mp3 file header/stream without decoding the
 // full PCM payload into memory.
 [[nodiscard]] bool inspect_audio_source_file(
     const std::filesystem::path& source_file,
     AudioSourceFormatInfo& out_info,
     std::string& error);
 
-// Resolves either a cooked .naneaudio.json manifest or a direct .wav/.ogg/.flac
+// Resolves either a cooked .naneaudio.json manifest or a direct .wav/.ogg/.flac/.mp3
 // relative path strictly within asset_root (rejecting '..' and symbolic links).
 [[nodiscard]] bool resolve_sandboxed_audio_file(
     const std::filesystem::path& asset_root,

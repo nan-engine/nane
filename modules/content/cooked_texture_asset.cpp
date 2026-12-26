@@ -44,12 +44,13 @@ struct ResolvedAssetFile {
 };
 
 struct StbiDeleter {
-    void operator()(stbi_uc* const pixels) const noexcept {
+    void operator()(void* const pixels) const noexcept {
         stbi_image_free(pixels);
     }
 };
 
 using StbiPixels = std::unique_ptr<stbi_uc, StbiDeleter>;
+using StbiPixels16 = std::unique_ptr<stbi_us, StbiDeleter>;
 
 [[nodiscard]] CookedTextureLoadResult fail(
     const CookedTextureLoadErrorCode code,
@@ -444,41 +445,6 @@ parse_metadata_bytes(
     return false;
 }
 
-[[nodiscard]] std::optional<CookedTextureSemantic>
-parse_semantic(const std::string_view value) {
-    if (value == "unspecified") {
-        return CookedTextureSemantic::unspecified;
-    }
-    if (value == "base_color") {
-        return CookedTextureSemantic::base_color;
-    }
-    if (value == "normal") {
-        return CookedTextureSemantic::normal;
-    }
-    if (value == "metallic") {
-        return CookedTextureSemantic::metallic;
-    }
-    if (value == "metallic_roughness") {
-        return CookedTextureSemantic::metallic_roughness;
-    }
-    if (value == "displacement") {
-        return CookedTextureSemantic::displacement;
-    }
-    if (value == "roughness") {
-        return CookedTextureSemantic::roughness;
-    }
-    if (value == "ambient_occlusion") {
-        return CookedTextureSemantic::ambient_occlusion;
-    }
-    if (value == "emissive") {
-        return CookedTextureSemantic::emissive;
-    }
-    if (value == "data") {
-        return CookedTextureSemantic::data;
-    }
-    return std::nullopt;
-}
-
 [[nodiscard]] std::optional<CookedTextureColorSpace>
 parse_color_space(const std::string_view value) {
     if (value == "unspecified") {
@@ -585,11 +551,13 @@ parse_color_space(const std::string_view value) {
             "Decoded JPEG/PNG dimensions exceed configured limits.",
             diagnostic_path);
     }
-    std::uint64_t double_output_bytes = 0U;
+    const auto length = static_cast<int>(encoded.size());
+    const bool wide = stbi_is_16_bit_from_memory(encoded.data(), length) != 0;
+    std::uint64_t surface_bytes = 0U;
     std::uint64_t peak_working_bytes = 0U;
-    if (!checked_multiply(output_bytes, 2U, double_output_bytes) ||
+    if (!checked_multiply(output_bytes, wide ? 3U : 2U, surface_bytes) ||
         !checked_add(
-            double_output_bytes,
+            surface_bytes,
             static_cast<std::uint64_t>(encoded.size()),
             peak_working_bytes) ||
         peak_working_bytes > options.maximum_working_bytes) {
@@ -601,14 +569,18 @@ parse_color_space(const std::string_view value) {
 
     const int expected_width = decoded_width;
     const int expected_height = decoded_height;
-    StbiPixels decoded(stbi_load_from_memory(
-        encoded.data(),
-        static_cast<int>(encoded.size()),
-        &decoded_width,
-        &decoded_height,
-        &decoded_channels,
-        4));
-    if (!decoded) {
+    // Keep native PNG pixels under RAII while reducing 16-bit samples.
+    // The pinned decoder can orphan its input on a failed conversion allocation.
+    StbiPixels decoded;
+    StbiPixels16 decoded16;
+    if (wide) {
+        decoded16.reset(stbi_load_16_from_memory(
+            encoded.data(), length, &decoded_width, &decoded_height, &decoded_channels, 4));
+    } else {
+        decoded.reset(stbi_load_from_memory(
+            encoded.data(), length, &decoded_width, &decoded_height, &decoded_channels, 4));
+    }
+    if (!decoded && !decoded16) {
         const char* const reason = stbi_failure_reason();
         return fail(
             CookedTextureLoadErrorCode::decode_failed,
@@ -627,9 +599,17 @@ parse_color_space(const std::string_view value) {
     asset.width = static_cast<std::uint32_t>(decoded_width);
     asset.height = static_cast<std::uint32_t>(decoded_height);
     asset.row_stride_bytes = asset.width * 4U;
-    asset.pixels.assign(
-        decoded.get(),
-        decoded.get() + static_cast<std::size_t>(output_bytes));
+    const auto size = static_cast<std::size_t>(output_bytes);
+    if (decoded16) {
+        const std::span<const stbi_us> samples(decoded16.get(), size);
+        asset.pixels.resize(size);
+        std::ranges::transform(samples, asset.pixels.begin(), [](stbi_us value) {
+            return static_cast<std::uint8_t>(value >> 8U);
+        });
+    } else {
+        const std::span<const stbi_uc> samples(decoded.get(), size);
+        asset.pixels.assign(samples.begin(), samples.end());
+    }
     return CookedTextureLoadResult(std::move(asset));
 }
 
@@ -929,7 +909,7 @@ parse_color_space(const std::string_view value) {
             "Texture metadata must select deferred decode, raw RGBA8, BC7/BC4 or KTX2 storage.",
             metadata_diag_path);
     }
-    const auto semantic = parse_semantic(usage);
+    const auto semantic = parse_texture_usage(usage);
     const auto parsed_color_space = parse_color_space(color_space);
     if (!semantic || !parsed_color_space) {
         return fail(

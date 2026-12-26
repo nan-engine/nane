@@ -4,6 +4,7 @@
 #define LIGHTING_BINDING 19
 #define NANE_SNOWFALL 1
 #include "lighting_common.glsl"
+#include "light_profile.glsl"
 #include "rain_common.glsl"
 layout(set=0,binding=13,std140) uniform VolumeCamera {
     mat4 vp;
@@ -31,13 +32,14 @@ void main() {
     gl_Position = vec4(2,2,0,1);
     profile = vec4(1,0,0,0);
     if (light.energy.w <= 0. || r <= 0.) return;
-    bool authored = light.parameters.w == 0. || light.parameters.w < -1.;
+    bool authored = lightIndex < lighting.localLightCounts.x - lighting.localLightCounts.z;
+    bool hasMedium = authored && fract(light.parameters.z) > 0.;
     bool custom = authored && light.direction.w>.5 &&
         (frame.enabled[lightIndex >> 7u][(lightIndex >> 5u)&3u] & (1u << (lightIndex&31u))) != 0u;
     vec4 clip = frame.vp * vec4(c, 1.0);
     if (custom) {
         float dist = distance(c,frame.eye.xyz);
-        float detail = lighting.snowfall.x>0. ? fadeTo(frame.visibility.x,dist) : 0.;
+        float detail = hasMedium ? 1. : lighting.snowfall.x>0. ? fadeTo(frame.visibility.x,dist) : 0.;
         float cone = lighting.snowfall.x>0. ? fadeTo(frame.visibility.y,dist)*(1.-detail) : 0.;
         float halo = fadeTo(frame.visibility.z,dist)*frame.visibility.w;
         if (detail+cone+halo <= 0.) return;
@@ -60,17 +62,14 @@ void main() {
             float outer=-light.parameters.y/max(light.parameters.x,.001);
             float shift=min(.707,.5/max(outer,.001));
             if (outer>.707) { c+=light.direction.xyz*(shift*r); r*=shift; }
-        } else r*=.46;
+        }
     }
-    if (authored && light.direction.w > .5) {
-        // Match GpuPunctualLight::type_tag. The bulb itself is independent
-        // of the medium, including when scattering is completely disabled.
-        float base = light.direction.w > 1. ? 1.75 : .75;
-        profile.xy *= clamp(4.*(light.direction.w-base),0.,1.);
+    if (authored) {
+        profile.xy *= naneLightScattering(light.direction.w);
         if (profile.x+profile.y+profile.z <= 0.) return;
     }
     if (clip.w <= -r) return;
-    if (!custom && (authored ? (lighting.snowfall.x<=0. || light.energy.w<.8 || clip.w-r>45.) : light.parameters.y<=0.))
+    if (!custom && (authored ? (!hasMedium && lighting.snowfall.x<=0.) : light.parameters.y<=0.))
         return;
     // A sphere crossing the camera plane can still lie completely outside
     // the horizontal or vertical field of view. Bound its positive-Z part.
@@ -81,7 +80,7 @@ void main() {
     vec2 lo = clamp(min(a/front, a/back), -1.0, 1.0);
     vec2 hi = clamp(max(b/front, b/back), -1.0, 1.0);
     if (any(lessThanEqual(hi,lo))) return;
-    if (authored && profile.x+profile.y>0. && !rainExposed(light.sphere.xyz)) {
+    if (authored && !hasMedium && profile.x+profile.y>0. && !rainExposed(light.sphere.xyz)) {
         if (profile.z<=0.) return;
         profile.xy=vec2(0.);
     }

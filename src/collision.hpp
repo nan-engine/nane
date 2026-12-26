@@ -149,7 +149,12 @@ public:
         SceneNodeId ignored_node = {}) const noexcept;
 
     // The returned view is valid until the next scene rebuild or clear.
-    [[nodiscard]] std::string_view shoe_contact_sound(const RaycastHit& hit) const noexcept;
+    [[nodiscard]] const ContactProperties* contact_properties(const RaycastHit& hit) const noexcept;
+    template<class T>
+    [[nodiscard]] const T* contact_value(const RaycastHit& hit, std::string_view key) const noexcept {
+        const auto* properties = contact_properties(hit);
+        return properties ? properties->get<T>(key) : nullptr;
+    }
 
     [[nodiscard]] std::optional<float> sample_supporting_height(
         float x,
@@ -286,7 +291,7 @@ private:
         std::vector<glm::vec3> positions{};
         std::vector<std::uint32_t> indices{};
         std::vector<TriangleChunk> chunks{};
-        std::vector<std::string> shoe_sounds{};
+        std::vector<ContactProperties> contacts{};
         std::vector<std::uint32_t> triangle_materials{};
         std::vector<ChunkBvhNode> chunk_bvh{};
         Bounds local_aabb{};
@@ -349,7 +354,7 @@ private:
         ColliderStorageKind kind = ColliderStorageKind::none;
         std::uint32_t first = 0U;
         std::uint32_t count = 0U;
-        std::uint32_t shoe_sound = UINT32_MAX;
+        std::uint32_t contact_index = UINT32_MAX;
     };
 
     void register_node_collider(
@@ -413,7 +418,7 @@ private:
     std::vector<SharedTriangleMesh> shared_meshes_{};
     std::vector<TriangleMeshCollider> triangle_meshes_{};
     std::vector<NodeColliderRef> node_collider_lookup_{};
-    std::vector<std::string> uniform_shoe_sounds_{};
+    std::vector<ContactProperties> uniform_contacts_{};
     std::vector<ColliderBvhNode> bvh_nodes_{};
     std::vector<std::uint32_t> bvh_parent_{};
     std::vector<std::uint32_t> box_bvh_node_{};

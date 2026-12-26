@@ -259,6 +259,8 @@ struct ScenePick {
 struct ScenePunctualLight {
     GpuPunctualLight gpu{};
     SceneNodeId id{};
+    glm::vec2 offset{}; // local sample position
+    float initial_gain = 1.F;
 };
 
 struct OceanBathymetry;
@@ -385,6 +387,7 @@ public:
     // Returns true when the document changed. Replacement is copy-on-write.
     [[nodiscard]] bool set_component(SceneNodeId id, std::string_view type, const nlohmann::json& properties);
     [[nodiscard]] bool remove_component(SceneNodeId id, std::string_view type);
+    void collect_component_nodes(std::string_view type, std::vector<SceneNodeId>& nodes) const;
     [[nodiscard]] bool set_collider(
         SceneNodeId id,
         const ColliderComponent& collider);
@@ -630,6 +633,7 @@ public:
         return live_count_;
     }
     [[nodiscard]] std::uint32_t local_light_count() const noexcept;
+    [[nodiscard]] std::uint32_t point_shadow_count() const noexcept;
     [[nodiscard]] std::uint64_t structure_revision() const noexcept {
         return structure_revision_;
     }

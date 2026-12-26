@@ -1,4 +1,5 @@
 #include "scene_document.hpp"
+#include "light_emitter.hpp"
 #include <nlohmann/json.hpp>
 #include "vegetation_layer.hpp"
 #include "vegetation_preset.hpp"
@@ -371,12 +372,29 @@ bool SceneDocument::set_component(SceneNodeId id, std::string_view type, const n
     const auto entity = node(id);
     if (!entity || type.empty() || !properties.is_object()) return false;
     auto& target = entity->get();
+    if (type == light_emitter_type) {
+        LightEmitter previous, next;
+        if (target.kind != SceneNodeKind::point_light && target.kind != SceneNodeKind::spot_light) return false;
+        if (const auto* old = target.component(type); old && !read_light_emitter(*old, previous)) return false;
+        if (!read_light_emitter(properties, next) ||
+            local_light_count() + next.count() > maximum_local_lights + previous.count() ||
+            (target.kind==SceneNodeKind::point_light && target.light.cast_shadows &&
+             point_shadow_count() + next.count() > max_point_shadow_cubes + previous.count())) return false;
+    }
     if (const auto* current = target.component(type); current && *current == properties) return false;
     auto data = target.project_components ? *target.project_components : nlohmann::json::object();
     data[std::string(type)] = properties;
     target.project_components = std::make_shared<const nlohmann::json>(std::move(data));
     mark_content_changed();
     return true;
+}
+
+void SceneDocument::collect_component_nodes(std::string_view type, std::vector<SceneNodeId>& nodes) const {
+    nodes.clear();
+    for (std::uint32_t i = 0; i < slots_.size(); ++i) {
+        const auto& slot = slots_[i];
+        if (slot.alive && slot.value.component(type)) nodes.push_back(id_for_index(i));
+    }
 }
 
 bool SceneDocument::remove_component(SceneNodeId id, std::string_view type) {
@@ -1485,13 +1503,18 @@ SceneRenderView SceneDocument::build_render_view(
             GpuPunctualLight gpu{};
             if (make_gpu_punctual_light(
                     slot.value.light, type, world_matrix, gpu)) {
-                if (light_output.size() < maximum_local_lights) {
-                    light_output.push_back(ScenePunctualLight{
-                        .gpu = gpu,
-                        .id = id_for_index(index),
-                    });
-                } else {
+                LightEmitter emitter;
+                const auto* data = slot.value.component(light_emitter_type);
+                if ((data && !read_light_emitter(*data, emitter)) ||
+                    emitter.count() > maximum_local_lights - light_output.size()) {
                     local_lights_overflow = true;
+                } else {
+                    const auto count = emitter.count();
+                    for (unsigned i = 0; i < count; ++i) {
+                        const auto offset = emitter.offset(i);
+                        light_output.push_back({emitter.sample(gpu, world_matrix, offset, slot.value.light.scattering_percent),
+                                                id_for_index(index), offset, emitter.initial_gain});
+                    }
                 }
             }
         } else if (world_visible && slot.value.kind == SceneNodeKind::vegetation_preset && slot.value.planting) {
@@ -1558,12 +1581,28 @@ SceneRenderView SceneDocument::build_render_view(
 }
 
 std::uint32_t SceneDocument::local_light_count() const noexcept {
-    return static_cast<std::uint32_t>(std::count_if(
-        slots_.begin(), slots_.end(), [](const Slot& slot) {
-            return slot.alive &&
-                (slot.value.kind == SceneNodeKind::point_light ||
-                 slot.value.kind == SceneNodeKind::spot_light);
-        }));
+    unsigned count = 0;
+    for (const auto& slot : slots_) {
+        if (!slot.alive || (slot.value.kind != SceneNodeKind::point_light &&
+                            slot.value.kind != SceneNodeKind::spot_light)) continue;
+        LightEmitter emitter;
+        if (const auto* data = slot.value.component(light_emitter_type);
+            data && !read_light_emitter(*data, emitter)) return maximum_local_lights + 1;
+        count += emitter.count();
+    }
+    return count;
+}
+
+std::uint32_t SceneDocument::point_shadow_count() const noexcept {
+    unsigned count = 0;
+    for (const auto& slot : slots_) {
+        if (!slot.alive || slot.value.kind!=SceneNodeKind::point_light || !slot.value.light.cast_shadows) continue;
+        LightEmitter emitter;
+        if (const auto* data=slot.value.component(light_emitter_type);
+            data && !read_light_emitter(*data,emitter)) return max_point_shadow_cubes+1;
+        count += emitter.count();
+    }
+    return count;
 }
 
 SceneDocument SceneDocument::make_default() {

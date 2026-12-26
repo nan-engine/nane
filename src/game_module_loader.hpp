@@ -5,16 +5,18 @@
 #include "nane_editor_panels.h"
 
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 
 namespace nane {
 
 class GameplaySession;
+class GameplayBehaviorRegistry;
 
 class LoadedGameModule final {
 public:
-    LoadedGameModule() noexcept = default;
+    LoadedGameModule() noexcept;
     ~LoadedGameModule() noexcept;
 
     LoadedGameModule(const LoadedGameModule&) = delete;
@@ -89,6 +91,7 @@ private:
     const NaneGameModuleApi* api_ = nullptr;
     GameModuleInstanceId instance_id_ = 0U;
     GameplaySession* bound_session_ = nullptr; // non-owning observer
+    std::unique_ptr<GameplayBehaviorRegistry> host_behaviors_;
     std::string module_name_{};
     std::filesystem::path source_path_{};
     std::filesystem::path shadow_copy_path_{};

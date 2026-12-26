@@ -63,10 +63,10 @@ def rpc(argv, cwd):
         proc.stdout.close()
 
 
-def host(exe, work):
+def host(exe, work, *, shared=True):
     launcher = ("import sys;sys.path.insert(0,sys.argv[1]);from editor_agent_playtest import run_private;"
                 "raise SystemExit(run_private(sys.argv[2:],'.'))")
-    return rpc([sys.executable, "-B", "-c", launcher, str(SCRIPTS), str(exe), "--agent-host",
+    return rpc([sys.executable, "-B", "-c", launcher, str(SCRIPTS), str(exe), *(["--agent-host"] if shared else []),
                 "--mcp-stdio", "--project", str(work), "--no-audio", "--width", "640", "--height", "480"], work)
 
 

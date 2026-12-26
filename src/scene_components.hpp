@@ -470,6 +470,15 @@ namespace component_detail {
 
 } // namespace component_detail
 
+inline constexpr std::array<std::string_view, 4> raw_audio_extensions{".wav", ".ogg", ".flac", ".mp3"};
+
+[[nodiscard]] inline std::string_view raw_audio_extension(std::string_view path) noexcept {
+    for (const auto suffix : raw_audio_extensions) {
+        if (component_detail::ends_with_ascii_icase(path, suffix)) return suffix;
+    }
+    return {};
+}
+
 [[nodiscard]] inline bool valid_audio_asset_reference(
     const std::string_view path) noexcept {
     if (path.empty()) {
@@ -484,9 +493,7 @@ namespace component_detail {
     const bool known_ext =
         path.ends_with(".naneaudio.json") ||
         path.ends_with(".nanecue.json") ||
-        component_detail::ends_with_ascii_icase(path, ".wav") ||
-        component_detail::ends_with_ascii_icase(path, ".ogg") ||
-        component_detail::ends_with_ascii_icase(path, ".flac");
+        !raw_audio_extension(path).empty();
     if (!known_ext) {
         return false;
     }
@@ -511,6 +518,15 @@ namespace component_detail {
         segment_begin = index + 1U;
     }
     return true;
+}
+
+// Audio consumers accept either a physical asset or a project slot. File
+// decoders and cue entries only accept physical assets, so aliases cannot loop.
+[[nodiscard]] inline bool valid_audio_source_reference(std::string_view path) noexcept {
+    if (!path.starts_with('@')) return valid_audio_asset_reference(path);
+    path.remove_prefix(1);
+    return !path.empty() && path.size() <= 127 && path.size() < max_audio_path_bytes &&
+        path.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") == path.npos;
 }
 
 struct AudioSourceComponent {
@@ -545,7 +561,7 @@ struct AudioSourceComponent {
     }
 
     [[nodiscard]] bool set_path(const std::string_view path) noexcept {
-        if (!valid_audio_asset_reference(path)) {
+        if (!valid_audio_source_reference(path)) {
             return false;
         }
         asset_path.fill('\0');
@@ -569,7 +585,7 @@ static_assert(std::is_trivially_copyable_v<AudioSourceComponent>);
         return false;
     }
     const std::string_view path = src.path_view();
-    if (!valid_audio_asset_reference(path)) {
+    if (!valid_audio_source_reference(path)) {
         return false;
     }
     for (std::size_t idx = path.size(); idx < src.asset_path.size(); ++idx) {
@@ -611,7 +627,7 @@ static_assert(std::is_trivially_copyable_v<AudioSourceComponent>);
         src.attenuation = AudioAttenuationModel::inverse_clamped;
     }
     const std::string_view p = src.path_view();
-    if (!valid_audio_asset_reference(p)) {
+    if (!valid_audio_source_reference(p)) {
         src.asset_path.fill('\0');
     } else {
         for (std::size_t idx = p.size(); idx < src.asset_path.size(); ++idx) {
@@ -977,7 +993,7 @@ struct GameplayComponent {
             on_trigger_sound_cue.fill('\0');
             return true;
         }
-        return valid_audio_asset_reference(v) &&
+        return valid_audio_source_reference(v) &&
                component_detail::set_fixed_cstr(on_trigger_sound_cue, v);
     }
 
@@ -991,7 +1007,7 @@ static_assert(std::is_trivially_copyable_v<GameplayComponent>);
 [[nodiscard]] inline bool valid_gameplay_component(
     const GameplayComponent& gp) noexcept {
     const std::string_view cue = gp.on_trigger_sound_cue_view();
-    const bool cue_valid = cue.empty() || valid_audio_asset_reference(cue);
+    const bool cue_valid = cue.empty() || valid_audio_source_reference(cue);
     return component_detail::valid_fixed_cstr(gp.behavior) &&
            component_detail::valid_fixed_cstr(gp.tag) &&
            component_detail::valid_fixed_cstr(gp.on_trigger_sound_cue) &&
@@ -1027,7 +1043,7 @@ static_assert(std::is_trivially_copyable_v<GameplayComponent>);
         gp.tag.fill('\0');
     }
     const std::string_view cue = gp.on_trigger_sound_cue_view();
-    if (!cue.empty() && !valid_audio_asset_reference(cue)) {
+    if (!cue.empty() && !valid_audio_source_reference(cue)) {
         gp.on_trigger_sound_cue.fill('\0');
     }
     const auto clamp_or = [](const float v,

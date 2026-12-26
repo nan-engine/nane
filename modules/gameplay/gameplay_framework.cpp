@@ -1,4 +1,5 @@
 #include "gameplay_framework.hpp"
+#include "animation_controller.hpp"
 
 #include "cinematic_camera.hpp"
 #include "cutscene_sequencer.hpp"
@@ -1103,6 +1104,13 @@ bool AnimatorRuntimeSystem::has_any_active_preview() const noexcept {
         });
 }
 
+void AnimatorRuntimeSystem::invalidate_controller(SceneNodeId id) noexcept {
+    if (auto* rt = find_runtime_mut(id)) {
+        rt->fsm_initialized = false;
+        rt->dirty = true;
+    }
+}
+
 void AnimatorRuntimeSystem::set_param_override(
     const SceneNodeId id,
     const float param_x,
@@ -1225,8 +1233,13 @@ void AnimatorRuntimeSystem::update(
         const std::string_view comp_clip = comp.clip_name_view();
         const std::string_view comp_sec = comp.secondary_clip_view();
         const std::string_view comp_upper = comp.upper_body_bone_view();
+        // Comparing owners doesn't lock a weak pointer or retain a superseded graph.
+        const bool graph_changed = comp.mode == AnimatorBlendMode::state_machine &&
+            (rt.controller_source.owner_before(node.project_components) ||
+             node.project_components.owner_before(rt.controller_source));
+        if (graph_changed) rt.fsm_initialized = false;
         const bool comp_changed =
-            !rt.initialized_once ||
+            graph_changed || !rt.initialized_once ||
             rt.cached_mode != comp.mode ||
             rt.cached_param_x != eff_x ||
             rt.cached_param_y != eff_y ||
@@ -1471,16 +1484,26 @@ void AnimatorRuntimeSystem::update(
                 break;
             }
             case AnimatorBlendMode::state_machine: {
-                if (!rt.fsm_initialized) {
-                    build_default_locomotion_fsm(clips, rt.fsm);
+                if (!rt.fsm_initialized || rt.cached_mode != comp.mode ||
+                    rt.cached_clip_name != comp_clip || rt.cached_looping != comp.looping) {
+                    // Bind names only when the component is installed. Never infer
+                    // transitions, roles or timings from the spelling of a take.
+                    const auto* graph = node.component(animation_controller_type);
+                    std::string error;
+                    if (!graph || !build_animation_controller(*graph,clips,rt.fsm,error)) {
+                        if (graph) push_event_log(error);
+                        rt.fsm = {};
+                        AnimStateDef primary;
+                        primary.clip_index = resolve_clip_index(clips,comp_clip);
+                        primary.looping = comp.looping;
+                        (void)rt.fsm.add_state(primary);
+                    }
                     rt.fsm_instance.reset(rt.fsm);
+                    rt.controller_source = node.project_components;
                     rt.fsm_initialized = true;
                 }
-                rt.fsm_instance.set_float(rt.fsm, "speed", std::max(0.0F, eff_x));
-                rt.fsm_instance.set_bool(rt.fsm, "grounded", eff_y >= -0.5F);
-                if (eff_y > 1.5F) {
-                    rt.fsm_instance.set_trigger(rt.fsm, "attack");
-                }
+                rt.fsm_instance.set_float(rt.fsm,"x",eff_x);
+                rt.fsm_instance.set_float(rt.fsm,"y",eff_y);
                 rt.fsm_instance.evaluate(
                     rt.fsm,
                     *skeleton,
@@ -1715,11 +1738,10 @@ void AnimatorRuntimeSystem::update(
                 rt.active_hitbox = true;
             } else if (ev->kind == AnimationEventKind::hitbox_end) {
                 rt.active_hitbox = false;
-            } else if ((ev->kind == AnimationEventKind::sound_cue ||
-                        ev->kind == AnimationEventKind::footstep) &&
+            } else if (has_audio_payload(ev->kind) &&
                        audio_engine != nullptr &&
                        audio_engine->initialized() &&
-                       !ev->payload.empty()) {
+                       !ev->payload.empty() && valid_audio_source_reference(ev->payload)) {
                 AudioPlayParams params{};
                 params.bus = AudioBusId::sfx;
                 params.volume = std::clamp(ev->float_param, 0.0F, 2.0F);
@@ -1939,6 +1961,13 @@ void GameplayBehaviorRegistry::register_default_behaviors() {
     register_behavior(
         "npc_ai",
         GameplayBehaviorCallbacks{});
+}
+
+bool GameplayBehaviorRegistry::unregister_behavior(std::string_view name) noexcept {
+    const auto it = std::ranges::find(entries_, name, &Entry::name);
+    if (it == entries_.end()) return false;
+    entries_.erase(it);
+    return true;
 }
 
 bool GameplayBehaviorRegistry::register_behavior(

@@ -41,6 +41,7 @@
 #include "cooked_texture_asset.hpp"
 #include "game_overlay.hpp"
 #include "scene_document.hpp"
+#include "light_emitter.hpp"
 #include "skeletal_animation.hpp"
 struct ImDrawData;
 
@@ -102,7 +103,8 @@ public:
                     std::uint32_t scene_draw_capacity = default_scene_draw_capacity,
                     MeshShaderMode mesh_shaders = MeshShaderMode::off,
                     const std::filesystem::path& surface_shader_directory = {},
-                    const std::optional<SolarDay>& solar_day = {});
+                    const std::optional<SolarDay>& solar_day = {},
+                    const std::filesystem::path& project_assets = {});
     void shutdown() noexcept;
     [[nodiscard]] bool wait_idle() const noexcept;
     [[nodiscard]] RenderDeviceInfo device_info() const noexcept;
@@ -144,6 +146,10 @@ public:
     [[nodiscard]] const SolarOrbit& solar_orbit() const noexcept;
     [[nodiscard]] const LightingStatistics &lighting_statistics() const noexcept;
     [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept;
+    [[nodiscard]] bool has_material_program(std::uint16_t program) const noexcept;
+    [[nodiscard]] bool set_runtime_light_gain(SceneNodeId id, float gain) noexcept;
+    void reset_runtime_light_gains() noexcept;
+    [[nodiscard]] bool set_runtime_emitters(std::span<const RuntimeEmitter> lights, float scale = 1.F) noexcept;
     [[nodiscard]] bool set_surface_data(SurfaceData map) noexcept;
     [[nodiscard]] bool set_entity_materials(EntityMaterialBatch batch);
     [[nodiscard]] bool set_snow_tile(SnowTile tile) noexcept;

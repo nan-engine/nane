@@ -29,6 +29,10 @@ void AudioEngine::set_gameplay_paused(bool) noexcept {}
 bool AudioEngine::gameplay_paused() const noexcept { return false; }
 void AudioEngine::stop_gameplay_audio(float) noexcept {}
 void AudioEngine::stop_all_audio() noexcept {}
+bool AudioEngine::reload_bindings(std::string& error) {
+    error = "Audio is disabled.";
+    return false;
+}
 AudioVoiceHandle AudioEngine::play_asset(std::string_view, const AudioPlayParams&, std::string& error) {
     error = "Audio playback is disabled in this build.";
     return {};

@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -102,6 +103,8 @@ struct AnimatorNodeRuntime {
     AnimationStateMachine fsm{};
     AnimationStateMachineInstance fsm_instance{};
     bool fsm_initialized = false;
+    // Identity only. Component documents are immutable and replaced on edits or undo.
+    std::weak_ptr<const nlohmann::json> controller_source{};
     bool dirty = true;
     bool initialized_once = false;
     bool skin_submitted = false;
@@ -177,6 +180,8 @@ public:
     [[nodiscard]] bool has_active_preview(SceneNodeId id) const noexcept;
     [[nodiscard]] bool has_any_active_preview() const noexcept;
 
+    // Call after replacing an active node's controller without restarting Play.
+    void invalidate_controller(SceneNodeId id) noexcept;
     void set_param_override(
         SceneNodeId id,
         float param_x,
@@ -294,6 +299,10 @@ public:
     GameplayBehaviorRegistry();
 
     void register_default_behaviors();
+    // Configure before Play. A module may use the defaults, replace a named
+    // entry or provide an entirely project-defined registry.
+    void clear() noexcept { entries_.clear(); }
+    [[nodiscard]] bool unregister_behavior(std::string_view name) noexcept;
     bool register_behavior(
         std::string_view name,
         const GameplayBehaviorCallbacks& callbacks);

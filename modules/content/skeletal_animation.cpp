@@ -416,6 +416,7 @@ void evaluate_state_source(
     const AnimationStateMachine& machine,
     const AnimationStateMachineInstance& instance,
     const AnimTransitionDef& transition) noexcept {
+    if (transition.op == AnimConditionOp::always) return true;
     if (transition.param_index < 0 ||
         static_cast<std::uint32_t>(transition.param_index) >= machine.param_count) {
         return false;
@@ -437,6 +438,8 @@ void evaluate_state_source(
         return std::fabs(value - transition.threshold) <= 1.0e-4F;
     case AnimConditionOp::not_equal:
         return std::fabs(value - transition.threshold) > 1.0e-4F;
+    case AnimConditionOp::always:
+        return true;
     case AnimConditionOp::triggered:
         return false;
     }
@@ -499,7 +502,7 @@ std::string_view to_token(const AnimationEventKind kind) noexcept {
     switch (kind) {
     case AnimationEventKind::generic:
         return "generic";
-    case AnimationEventKind::footstep:
+    case AnimationEventKind::legacy_audio:
         return "footstep";
     case AnimationEventKind::sound_cue:
         return "sound_cue";
@@ -519,7 +522,7 @@ bool parse_animation_event_kind(
         return true;
     }
     if (token == "footstep") {
-        out_kind = AnimationEventKind::footstep;
+        out_kind = AnimationEventKind::legacy_audio;
         return true;
     }
     if (token == "sound_cue") {
@@ -1500,139 +1503,6 @@ void AnimationStateMachineInstance::evaluate(
             }
         }
     }
-}
-
-void build_default_locomotion_fsm(
-    std::span<const AnimationClip> clips,
-    AnimationStateMachine& out_fsm) noexcept {
-    out_fsm = {};
-    if (clips.empty()) {
-        return;
-    }
-    const std::int32_t p_speed = out_fsm.add_param("speed", AnimParamType::float_val, 0.0F);
-    out_fsm.blend_param_x_index = p_speed;
-    out_fsm.blend_param_y_index = out_fsm.add_param("strafe", AnimParamType::float_val, 0.0F);
-    const std::int32_t p_grounded = out_fsm.add_param("grounded", AnimParamType::bool_val, 0.0F, true);
-    const std::int32_t p_attack = out_fsm.add_param("attack", AnimParamType::trigger_val);
-
-    std::uint32_t idle_clip = 0U;
-    std::uint32_t walk_clip = clips.size() > 1U ? 1U : 0U;
-    std::uint32_t run_clip = clips.size() > 2U ? 2U : walk_clip;
-    std::uint32_t jump_clip = 0U;
-    bool has_jump = false;
-    std::uint32_t attack_clip = 0U;
-    bool has_attack = false;
-
-    for (std::uint32_t i = 0U; i < static_cast<std::uint32_t>(clips.size()); ++i) {
-        const std::string_view n = clips[i].name;
-        if (ascii_icontains(n, "idle") || ascii_icontains(n, "stand")) {
-            idle_clip = i;
-        } else if (ascii_icontains(n, "walk")) {
-            walk_clip = i;
-        } else if (ascii_icontains(n, "run") || ascii_icontains(n, "sprint")) {
-            run_clip = i;
-        } else if (ascii_icontains(n, "jump") || ascii_icontains(n, "fall")) {
-            jump_clip = i;
-            has_jump = true;
-        } else if (ascii_icontains(n, "attack") || ascii_icontains(n, "slash") ||
-                   ascii_icontains(n, "punch")) {
-            attack_clip = i;
-            has_attack = true;
-        }
-    }
-
-    AnimStateDef idle{};
-    write_fixed_cstr(idle.name, "Idle");
-    idle.kind = AnimStateSourceKind::single_clip;
-    idle.clip_index = idle_clip;
-    idle.looping = true;
-    const std::int32_t s_idle = out_fsm.add_state(idle);
-
-    AnimStateDef move{};
-    write_fixed_cstr(move.name, "Locomotion");
-    move.kind = AnimStateSourceKind::blend_space_1d;
-    move.blend_1d.add_sample(idle_clip, 0.0F, 1.0F);
-    move.blend_1d.add_sample(walk_clip, 1.8F, 1.0F);
-    move.blend_1d.add_sample(run_clip, 5.0F, 1.0F);
-    move.looping = true;
-    const std::int32_t s_move = out_fsm.add_state(move);
-
-    out_fsm.add_transition(AnimTransitionDef{
-        .from_state = s_idle,
-        .to_state = s_move,
-        .param_index = p_speed,
-        .op = AnimConditionOp::greater,
-        .threshold = 0.15F,
-        .crossfade_seconds = 0.2F,
-    });
-    out_fsm.add_transition(AnimTransitionDef{
-        .from_state = s_move,
-        .to_state = s_idle,
-        .param_index = p_speed,
-        .op = AnimConditionOp::less,
-        .threshold = 0.1F,
-        .crossfade_seconds = 0.25F,
-    });
-
-    if (has_jump) {
-        AnimStateDef jump{};
-        write_fixed_cstr(jump.name, "Jump");
-        jump.kind = AnimStateSourceKind::single_clip;
-        jump.clip_index = jump_clip;
-        jump.looping = false;
-        const std::int32_t s_jump = out_fsm.add_state(jump);
-        out_fsm.add_transition(AnimTransitionDef{
-            .from_state = s_idle,
-            .to_state = s_jump,
-            .param_index = p_grounded,
-            .op = AnimConditionOp::equal,
-            .threshold = 0.0F,
-            .crossfade_seconds = 0.1F,
-        });
-        out_fsm.add_transition(AnimTransitionDef{
-            .from_state = s_move,
-            .to_state = s_jump,
-            .param_index = p_grounded,
-            .op = AnimConditionOp::equal,
-            .threshold = 0.0F,
-            .crossfade_seconds = 0.1F,
-        });
-        out_fsm.add_transition(AnimTransitionDef{
-            .from_state = s_jump,
-            .to_state = s_idle,
-            .param_index = p_grounded,
-            .op = AnimConditionOp::equal,
-            .threshold = 1.0F,
-            .crossfade_seconds = 0.15F,
-        });
-    }
-
-    if (has_attack) {
-        AnimStateDef attack{};
-        write_fixed_cstr(attack.name, "Attack");
-        attack.kind = AnimStateSourceKind::single_clip;
-        attack.clip_index = attack_clip;
-        attack.looping = false;
-        const std::int32_t s_attack = out_fsm.add_state(attack);
-        out_fsm.add_transition(AnimTransitionDef{
-            .from_state = -1,
-            .to_state = s_attack,
-            .param_index = p_attack,
-            .op = AnimConditionOp::triggered,
-            .crossfade_seconds = 0.1F,
-        });
-        out_fsm.add_transition(AnimTransitionDef{
-            .from_state = s_attack,
-            .to_state = s_idle,
-            .param_index = p_speed,
-            .op = AnimConditionOp::less,
-            .threshold = 1000.0F,
-            .crossfade_seconds = 0.2F,
-            .wait_for_exit_time = true,
-            .exit_normalized_time = 0.92F,
-        });
-    }
-    out_fsm.default_state = s_idle;
 }
 
 RootMotionDelta extract_root_motion_delta(

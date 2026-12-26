@@ -1240,8 +1240,10 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         u.cloud_cache = {cloud_tile_origin_ + wind, width, std::round(eye.y / 16.0F) * 16.0F};
     }
     const double hour = wrap_day_hour(lighting_settings_.hour);
-    const auto daylight = lighting_settings_.dynamic ? evaluate_sun(hour, solar_orbit_, u, eye) : SunState{};
-    const bool night = lighting_settings_.dynamic ? daylight.direction_intensity.y < 0 : hour < 6.0 || hour >= 18.0;
+    // The night-only flag follows the project's solar orbit even with a fixed key light.
+    const auto daylight = lighting_settings_.dynamic ? evaluate_sun(hour, solar_orbit_, u, eye) :
+        local_lights_.empty() ? SunState{} : evaluate_sun(hour, solar_orbit_);
+    const bool night = daylight.direction_intensity.y < 0.F;
     bool spot_changed = false;
     if (frame.spot_shadow) {
         auto& shadows = *frame.spot_shadow;
@@ -1249,13 +1251,13 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         requests.selected.count = 0;
         const auto size = lighting_settings_.shadow_resolution;
         const auto format = spot_shadow_->depth_format;
-        if (has_shadow_spots_ && format != VK_FORMAT_UNDEFINED &&
+        if ((has_shadow_spots_ || runtime_spots_) && format != VK_FORMAT_UNDEFINED &&
             local_light_backend_actual() != LocalLightBackend::off && mode_ != RunMode::instancing) {
             const auto& limits = context_->properties().limits;
             const auto bytes = VkDeviceSize(size) * size * (format == VK_FORMAT_D16_UNORM ? 2U : 4U);
             const auto layers = std::min<VkDeviceSize>({limits.maxImageArrayLayers,
                 spot_shadow_->max_allocation / bytes});
-            requests.collect(spot_selector, std::span(local_lights_).first(local_lights_.size() - runtime_light_count_),
+            requests.collect(spot_selector, std::span(local_lights_).first(local_lights_.size() - compact_point_count_),
                              eye, -rotation[2], night, static_cast<unsigned>(layers));
         }
         requests.retain_layers(spot_shadow_->active_spots);
@@ -1275,17 +1277,14 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
             local_lights_upload_.assign(local_lights_.begin(), local_lights_.end());
             for (auto &light : local_lights_upload_) {
                 if (!night && light.spot_scale_offset.z > 0.5F) light.color_intensity.w = 0.0F;
-                if (light.spot_scale_offset.w == -2.F) {
-                    light.spot_scale_offset.w = 0.F;
-                    light.spot_scale_offset.z = 2.F; // Keep the same scattering profile with or without a shadow.
-                }
+                if (light.spot_scale_offset.w == -2.F) light.spot_scale_offset.w = 0.F;
             }
             if (frame.spot_shadow) {
                 const auto& spots = frame.spot_shadow->spots;
                 for (unsigned layer = 0; layer < spots.count; ++layer) {
                     const auto& light = spots.lights[layer];
                     auto& params = local_lights_upload_[light.index].spot_scale_offset;
-                    params.z = 2.F + static_cast<float>(layer); // Preserve the downlight profile (z >= 2).
+                    params.z = 2.F + static_cast<float>(layer) + (params.z - std::floor(params.z));
                     params.w = -1.F - light.slope;
                 }
             }
@@ -1303,7 +1302,7 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         active_local_lights,
         local_backend == LocalLightBackend::clustered ? 2U
             : local_backend == LocalLightBackend::forward ? 1U : 0U,
-        active_local_lights ? runtime_light_count_ : 0U,
+        active_local_lights ? compact_point_count_ : 0U,
         std::bit_cast<std::uint32_t>(runtime_emission_));
     const std::uint32_t viewport_width = std::max(extent.width, 1U);
     const std::uint32_t viewport_height = std::max(extent.height, 1U);
@@ -2652,6 +2651,9 @@ void VulkanRenderer::destroy_lighting() noexcept {
     local_lights_.clear();
     runtime_light_count_ = 0;
     runtime_shadow_count_ = 0;
+    compact_point_count_ = compact_volume_count_ = 0;
+    runtime_spots_ = authored_density_ = runtime_density_ = false;
+    authored_cube_count_ = 0;
     runtime_emission_ = 0.F;
     (void)set_surface_data({});
     local_lights_upload_.clear();

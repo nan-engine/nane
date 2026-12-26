@@ -9,9 +9,12 @@ target_sources(nane_engine PRIVATE
     cli_options.cpp
     fly_camera.cpp
     lighting.cpp
+    light_emitter.cpp
     performance_metrics.cpp
     prefab_io.cpp
     project_system.cpp
+    project_shaders.cpp
+    project_bindings.cpp
     punctual_light.cpp
     render_fixture_scene.cpp
     runtime_assets.cpp

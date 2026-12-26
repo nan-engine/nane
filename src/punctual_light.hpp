@@ -59,11 +59,14 @@ struct LocalLightStatistics {
 // An optional game-supplied batch, independent of authored scene lights.
 // Only points with a shadow near plane occupy the six-face atlas.
 // Both kinds share maximum_local_lights with the authored scene.
-inline constexpr std::uint32_t max_shadowed_runtime_lights = 96;
+// Six tiles per point on a 24 x 24 cube atlas. Authored and transient
+// sources consume the same pool. The old name remains for SDK clients.
+inline constexpr std::uint32_t max_point_shadow_cubes = 96;
+inline constexpr std::uint32_t max_shadowed_runtime_lights = max_point_shadow_cubes;
 // Existing clients size their arrays for a fully shadowed batch.
 inline constexpr std::uint32_t max_runtime_point_lights = max_shadowed_runtime_lights;
 struct RuntimePointLight {
-    // A zero near plane explicitly opts out of shadows and volume integration.
+    // A zero near plane opts out of shadows. Scattering is independent.
     // Keep the existing aggregate layout for compiled game modules.
     static constexpr float unshadowed = 0.F;
     [[nodiscard]] bool casts_shadow() const noexcept { return source_radius != unshadowed; }
@@ -84,7 +87,7 @@ struct PunctualLight {
     float inner_cone_degrees = 20.0F;
     float outer_cone_degrees = 30.0F;
     bool night_only = false;
-    bool cast_shadows = false; // Project-visible tag for spot shadow selection.
+    bool cast_shadows = false; // Point cube or project-selectable spot projection.
     bool voxel_gi = true;
     // Fraction of the weather volume response, independent of surface light.
     std::uint8_t scattering_percent = 100;
@@ -97,18 +100,42 @@ struct alignas(16) GpuPunctualLight {
     glm::vec4 position_range{};
     // W > 0.5 always means spot. Values outside [0,1] opt out of indirect
     // lighting without changing the direct shader or the std430 layout.
-    // Spot tags [0.75,1] and [1.75,2] preserve the type and GI tests in
-    // existing shaders. Only point_volume.vert decodes the fractional gain.
-    static constexpr float type_tag(bool spot, bool indirect, std::uint8_t scattering_percent = 100) noexcept {
-        if (!spot) return indirect ? 0.F : -1.F;
+    // Keep the original tags for profile zero. The other disjoint intervals
+    // store a 7-bit percentage and a 12-bit project key with exact binary
+    // arithmetic. Existing type and GI comparisons keep the same meaning.
+    // See shaders/light_profile.glsl for the matching shader helpers.
+    static constexpr unsigned max_profile = 4095;
+    static constexpr float type_tag(bool spot, bool indirect, std::uint8_t scattering_percent = 100,
+                                    unsigned profile = 0) noexcept {
+        if (profile && profile <= max_profile) {
+            const auto code = float((unsigned(scattering_percent) << 12U) | profile) / 4194304.F;
+            if (spot) return (indirect ? .5625F : 1.5625F) + code;
+            return indirect ? .3125F + code : -1.3125F - code;
+        }
+        if (!spot) {
+            // Full-strength points retain the original 0 / -1 tags.
+            const float reduction = (100.F - float(scattering_percent)) / 400.F;
+            return indirect ? reduction : -1.F - reduction;
+        }
         return (indirect ? .75F : 1.75F) + float(scattering_percent) / 400.F;
     }
     // XYZ is the normalized world direction.
     glm::vec4 direction_type{};
     glm::vec4 color_intensity{};
-    // Authored: XY spot angular scale/offset, Z night-only, W zero or -2 for a shadow candidate (CPU).
+    // Authored/mixed: XY spot scale/offset or point near plane. The integer
+    // part of Z is the night flag (uploaded as layer + 2 for selected spots),
+    // its fraction is additional volume density [0,.25]. W is zero,
+    // -2 for a spot candidate, positive for an assigned point cube (one-based).
     // Runtime: X near plane, Y scattering, Z zero, W cube index + 1 or -1 without a cube.
     glm::vec4 spot_scale_offset{};
+
+    [[nodiscard]] std::uint16_t profile_id() const noexcept {
+        const auto tag = direction_type.w;
+        const float first = tag < 0.F ? 1.3125F : tag <= .5F ? .3125F : tag <= 1.F ? .5625F : 1.5625F;
+        const float code = (tag < 0.F ? -tag : tag) - first;
+        if (!(code >= 0.F && code < .125F)) return 0;
+        return static_cast<std::uint16_t>(static_cast<unsigned>(code * 4194304.F) & max_profile);
+    }
 
     [[nodiscard]] bool contributes_to_voxel_gi() const noexcept {
         return direction_type.w >= 0.F && direction_type.w <= 1.F && color_intensity.w > 0.F;
@@ -125,6 +152,7 @@ struct SpotShadowCandidate {
     float intensity{};
     bool marked{};
     bool night_only{};
+    std::uint16_t profile{};
 };
 struct SpotShadowView {
     glm::vec3 eye{}, forward{};

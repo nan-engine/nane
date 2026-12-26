@@ -26,6 +26,9 @@
 #include <atomic>
 #include "ocean_shader.hpp"
 #include "surface_shader.hpp"
+#include "project_shaders.hpp"
+#include "project_bindings.hpp"
+#include "animation_controller.hpp"
 #include "precipitation_shaders.hpp"
 #include <chrono>
 #include <cctype>
@@ -167,8 +170,8 @@ private:
     const std::filesystem::path& target, std::string& error) {
     if (doc.is_string()) {
         const auto& ref = doc.get_ref<const std::string&>();
-        if (ref.ends_with(".wav") || ref.ends_with(".ogg") ||
-            ref.ends_with(".flac") || ref.ends_with(".naneaudio.json")) {
+        if (ref.starts_with('@') && valid_audio_source_reference(ref)) return true;
+        if (!raw_audio_extension(ref).empty() || ref.ends_with(".naneaudio.json")) {
             std::filesystem::path resolved, relative;
             std::string name;
             bool streaming = false;
@@ -600,10 +603,91 @@ template <typename Fn>
 
 [[nodiscard]] bool copy_game_content(
     const std::filesystem::path& root, const std::filesystem::path& target,
-    std::size_t& textures, std::string& error) {
+    std::size_t& textures, std::string& error, std::span<const std::uint16_t> programs) {
     std::unordered_set<std::string> loose_files;
     if (!read_ship_files(root.parent_path(), loose_files, error)) return false;
     const auto canonical_root = std::filesystem::canonical(root);
+    ProjectBindings catalog;
+    if (!catalog.load(root,{},error)) return false;
+    std::unordered_set<std::string> bound_files;
+    const auto register_asset = [&](const Json& item, const Json* override_value = nullptr) {
+        const auto& kind = item.at("type");
+        if (kind != "audio" && kind != "animation" && kind != "texture" && kind != "material" &&
+            kind != "model" && kind != "prefab" && kind != "file") return true;
+        const auto& name = (override_value ? *override_value : item.at("value")).get_ref<const std::string&>();
+        if (name.empty()) return true;
+        const auto file = from_utf8(name);
+        if (!regular_unlinked_file(root, file, error)) return false;
+        if (std::filesystem::canonical(root / file) != canonical_root / file) {
+            error = "Redirected asset in bindings: " + name;
+            return false;
+        }
+        if (kind == "file") bound_files.insert(name);
+        return true;
+    };
+    for (const auto& slot : catalog.document().at("slots"))
+        if (!register_asset(slot)) return false;
+    if (catalog.document().contains("components")) {
+        for (const auto& type : catalog.document().at("components"))
+            for (const auto& field : type.at("fields"))
+                if (!register_asset(field)) return false;
+    }
+    const auto audio_bound = [&](std::string_view path, const std::string& owner) {
+        if (path.empty()) return true;
+        if (!path.starts_with('@')) {
+            if (valid_audio_asset_reference(path) && regular_unlinked_file(root,from_utf8(std::string(path)),error))
+                return true;
+            error = "Missing or invalid audio '" + std::string(path) + "' in " + owner;
+            return false;
+        }
+        if (catalog.slot(path.substr(1),"audio")) return true;
+        error = "Unknown audio slot " + std::string(path) + " in " + owner;
+        return false;
+    };
+    std::unordered_map<std::string,std::vector<Json>> controllers;
+    const auto register_instances = [&](const Json& doc, const std::string& owner) {
+        const auto nodes = doc.find("nodes");
+        if (nodes == doc.end() || !nodes->is_array()) return true;
+        const auto definitions = catalog.document().find("components");
+        for (const auto& node : *nodes) {
+            const auto components = node.find("components");
+            if (components == node.end()) continue;
+            const auto audio = [&](const char* type, const char* key) {
+                const auto component = components->find(type);
+                if (component == components->end()) return true;
+                const auto path = component->find(key);
+                return path == component->end() || !path->is_string() ||
+                    audio_bound(path->get_ref<const std::string&>(),owner);
+            };
+            if (!audio("audio_source","asset_path") || !audio("gameplay","on_trigger_sound_cue")) return false;
+            const auto values = components->find("project");
+            if (values == components->end()) continue;
+            if (!values->is_object()) { error = "Invalid project components in " + owner; return false; }
+            for (const auto& [key, instance] : values->items()) {
+                if (!catalog.validate_instance(key,instance,error)) {
+                    error = owner + " / " + key + ": " + error;
+                    return false;
+                }
+                if (key == animation_controller_type) {
+                    const auto model = node.find("asset_path");
+                    if (model == node.end() || !model->is_string() || *model == "") {
+                        error = "An animation controller requires a model in " + owner;
+                        return false;
+                    }
+                    controllers[model->get_ref<const std::string&>()].push_back(instance);
+                }
+                if (definitions == catalog.document().end()) continue;
+                const auto definition = definitions->find(key);
+                if (definition == definitions->end()) continue;
+                const auto& fields = definition->at("fields");
+                for (const auto& [name, value] : instance.items()) {
+                    const auto field = fields.find(name);
+                    if (field != fields.end() && !register_asset(*field,&value)) return false;
+                }
+            }
+        }
+        return true;
+    };
     std::size_t file_count = 0U;
     std::vector<PendingTextureCook> pending_textures;
     std::vector<PendingModelCook> pending_models;
@@ -635,6 +719,8 @@ template <typename Fn>
         const bool audio = name.ends_with(".naneaudio.json");
         const bool scene = *rel.begin() == "scenes" && ext == ".json";
         const bool config = *rel.begin() == "config" && ext == ".json";
+        const bool project_bindings = name == "config/bindings.json";
+        const bool model_bindings = name.starts_with("config/bindings/") && name.ends_with(".bindings.json");
         const bool localization = name.ends_with(".naneloc.json") ||
             (*rel.begin() == "localization" && ext == ".json");
         const bool dialogue = name.ends_with(".nanedlg.json") ||
@@ -651,7 +737,7 @@ template <typename Fn>
             behavior_tree || font || prefab ||
             name.ends_with(".nanecue.json");
         const bool metadata = typed_asset_metadata || config;
-        if (ext == ".wav" || ext == ".ogg" || ext == ".flac") {
+        if (!raw_audio_extension(ext).empty()) {
             // Game DLLs can build audio paths dynamically. JSON references do
             // not describe that dependency graph, so retain every runtime clip.
             AudioSourceFormatInfo format;
@@ -671,6 +757,19 @@ template <typename Fn>
             Json doc;
             if (!read_json(entry.path(), doc, error, config && !typed_asset_metadata)) {
                 return false;
+            }
+            if ((scene || prefab) && !register_instances(doc,name)) return false;
+            if (project_bindings) {
+                if (doc != catalog.document()) { error = "Project bindings changed during Ship."; return false; }
+                collect_model_references_in_json(doc, directly_used_models);
+            } else if (model_bindings) {
+                constexpr std::string_view prefix = "config/bindings/", suffix = ".bindings.json";
+                const auto key = name.substr(prefix.size(),name.size()-prefix.size()-suffix.size()) + ".json";
+                ProjectBindings local;
+                if (!regular_unlinked_file(root, from_utf8(key), error) || !local.load(root,key,error)) return false;
+                if (doc != local.document()) { error = "Model bindings changed during Ship: " + name; return false; }
+                directly_used_models.insert(key);
+                for (const auto& slot : doc.at("slots")) if (!register_asset(slot)) return false;
             }
             if (doc.is_object()) {
                 // Import provenance is editor data, not a runtime dependency.
@@ -696,6 +795,18 @@ template <typename Fn>
                 });
                 continue;
             } else if (material) {
+                ContactProperties properties;
+                if (!read_contact_properties(doc,properties,error)) {
+                    error = name + ": " + error;
+                    return false;
+                }
+                for (const auto& field : properties.fields) {
+                    const auto* sound = std::get_if<ContactAudio>(&field.value);
+                    if (!sound) continue;
+                    if (!audio_bound(sound->path,name)) return false;
+                    if (!sound->path.starts_with('@') &&
+                        !regular_unlinked_file(root,from_utf8(sound->path),error)) return false;
+                }
                 if (doc.is_object()) {
                     doc.erase("source");
                 }
@@ -724,6 +835,8 @@ template <typename Fn>
                     return false;
                 }
                 if (!copy_audio_references(doc, root, target, error)) return false;
+                for (const auto& clip : cs_check.audio_clips)
+                    if (!audio_bound(clip.audio_asset_path,name)) return false;
                 cutscenes.push_back(rel);
             } else if (navmesh) {
                 NavMeshData nav_check;
@@ -760,7 +873,7 @@ template <typename Fn>
             }
             if (!write_json(target / rel, doc, error)) return false;
             if (scene) scenes.push_back(rel);
-        } else if (!loose_files.empty() && loose_files.erase(name)) {
+        } else if (loose_files.erase(name)) {
             auto suffix = ext;
             std::ranges::transform(suffix, suffix.begin(), [](unsigned char c) {
                 return static_cast<char>(std::tolower(c));
@@ -771,6 +884,26 @@ template <typename Fn>
                 return false;
             }
             copy_runtime_file(entry.path(), target / rel);
+        }
+    }
+    // A file slot promises direct byte access. Never silently substitute a cooked
+    // entry inside the asset pack or drop a manifest with a misspelled path.
+    // An override can occur in a scene or prefab encountered after its file.
+    // Resolve loose dependencies after scanning, independent of directory order.
+    for (const auto& key : bound_files) {
+        const auto relative = from_utf8(key);
+        auto lower = key;
+        std::ranges::transform(lower,lower.begin(),[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        if (lower.ends_with(".nanepak") || lower.ends_with(".nanetex") || lower.ends_with(".spv") ||
+            lower.ends_with(".nanemesh") || lower.ends_with(".nanetexture.json") ||
+            lower.ends_with(".naneasset.json") || lower.ends_with(".nanematerial.json")) {
+            error = "Use a typed slot for a reserved or cooked asset: " + key;
+            return false;
+        }
+        if (!std::filesystem::exists(target / relative)) copy_runtime_file(root / relative,target / relative);
+        if (!regular_unlinked_file(target,relative,error)) {
+            error = "File slot requires a loose runtime file. Use a typed slot for cooked assets: " + key;
+            return false;
         }
     }
     if (!loose_files.empty()) {
@@ -1026,6 +1159,33 @@ template <typename Fn>
                 loaded.error().message;
             return false;
         }
+        for (const auto& material : loaded->materials) {
+            if (material.shader_id && !std::ranges::binary_search(programs,material.shader_id)) {
+                error = "Missing compiled project shader " + std::to_string(material.shader_id) + " for " + model.name;
+                return false;
+            }
+        }
+        for (const auto& clip : loaded->animations) {
+            for (const auto& event : clip.events) {
+                if (has_audio_payload(event.kind) &&
+                    (event.kind == AnimationEventKind::sound_cue || valid_audio_source_reference(event.payload)) &&
+                    !audio_bound(event.payload,model.name)) return false;
+            }
+        }
+        if (const auto found = controllers.find(model.name); found != controllers.end()) {
+            for (const auto& graph : found->second) {
+                AnimationStateMachine machine;
+                if (!build_animation_controller(graph,loaded->animations,machine,error)) {
+                    error = "Invalid animation controller for " + model.name + ": " + error;
+                    return false;
+                }
+            }
+            controllers.erase(found);
+        }
+    }
+    if (!controllers.empty()) {
+        error = "Animation controller targets an unavailable model: " + controllers.begin()->first;
+        return false;
     }
     std::error_code canon_ec;
     const std::filesystem::path canonical_target =
@@ -1240,7 +1400,18 @@ bool ship_project(
             copy_runtime_file(module, staging_path / rel);
         }
         std::size_t textures = 0U;
-        if (!copy_game_content(inspection.assets_directory, staging_path / "assets", textures, error)) return false;
+        std::vector<std::uint16_t> programs;
+        ProjectShaderStages stages;
+        const auto shaders = inspection.assets_directory / "shaders";
+        if (!load_project_shaders(shaders, release_bin / "shaders", stages, error, programs,
+                                  !manifest.surface_shader.empty())) return false;
+        if (!copy_game_content(inspection.assets_directory, staging_path / "assets", textures, error, programs)) return false;
+        if (std::filesystem::exists(shaders / project_shader_manifest)) {
+            const auto target = staging_path / "assets" / "shaders";
+            copy_runtime_file(shaders / project_shader_manifest, target / project_shader_manifest);
+            for (const auto& [stage, file] : stages)
+                copy_runtime_file(shaders / file, target / file);
+        }
         const auto copy_shaders = [&](const std::string& family, const auto& variants) {
             if (family.empty()) return true;
             for (const auto variant : variants) {

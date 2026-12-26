@@ -1,4 +1,4 @@
-target_sources(nane_engine PRIVATE audio_engine.cpp)
+target_sources(nane_engine PRIVATE audio_engine.cpp weather_recordings.cpp)
 target_include_directories(nane_engine PRIVATE "${NANE_ENGINE_SOURCE}/modules/audio_content")
 
 foreach(effect IN ITEMS thunder rain)

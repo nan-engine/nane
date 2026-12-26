@@ -238,7 +238,7 @@ extern "C" const NanePluginV2* nane_plugin_v2() {
 
 The other contracts are [weather and storm](../src/nane_weather.hpp),
 [vegetation and scatter](../src/nane_vegetation.h) and [landscape](../src/nane_landscape.h).
-A new shader, rendering pass or editor panel still needs a corresponding host integration.
+Use [project bindings](PROJECT_BINDINGS.md) to replace shader stages or define editable components. A V2 plugin can publish `nane.runtime.component.<type>` for per-frame logic, `nane.editor.component.<type>` for a native inspector and `nane.editor.panel.<id>` for a panel or tab. A pass requiring a different pipeline layout needs a compatible rendering provider.
 
 ## Project files and automation
 

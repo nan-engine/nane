@@ -45,10 +45,16 @@ install(FILES "${NaneUiKit_DIR}/include/nane/ui_kit.hpp" DESTINATION include/nan
 install(DIRECTORY "${NANE_ENGINE_SOURCE}/src/" DESTINATION include COMPONENT Engine FILES_MATCHING PATTERN "*.hpp" PATTERN "*.h" PATTERN "*.inl")
 install(DIRECTORY "${glm_SOURCE_DIR}/glm" "${nlohmann_json_SOURCE_DIR}/include/nlohmann" DESTINATION include COMPONENT Engine)
 install(DIRECTORY "${NANE_ENGINE_SOURCE}/shaders/" DESTINATION shaders COMPONENT Engine
-    FILES_MATCHING PATTERN "*.glsl" PATTERN "editor_model*.frag" PATTERN "scene*.frag" PATTERN "terrain*.vert"
+    FILES_MATCHING PATTERN "*.glsl" PATTERN "*.frag" PATTERN "*.vert" PATTERN "*.comp" PATTERN "*.mesh" PATTERN "*.task"
     PATTERN "spv" EXCLUDE PATTERN "third_party" EXCLUDE)
+# Referenced by the model transparency, strand and SMAA stage templates.
+install(DIRECTORY "${NANE_ENGINE_SOURCE}/shaders/third_party/" DESTINATION shaders/third_party COMPONENT Engine
+    FILES_MATCHING PATTERN "*.glsl" PATTERN "SMAA.h")
 install(FILES "${NANE_ENGINE_SOURCE}/cmake/NaneEngineSdk.cmake" DESTINATION cmake COMPONENT Engine)
+install(FILES "${NANE_ENGINE_SOURCE}/scripts/compile_project_shaders.py"
+    "${NANE_ENGINE_SOURCE}/scripts/editor_agent_playtest.py" DESTINATION scripts COMPONENT Engine)
 install(FILES "${NANE_ENGINE_SOURCE}/README.md" DESTINATION . COMPONENT Engine)
+install(FILES "${NANE_ENGINE_SOURCE}/docs/PROJECT_BINDINGS.md" DESTINATION docs COMPONENT Engine)
 set(CPACK_GENERATOR ZIP)
 set(CPACK_PACKAGE_FILE_NAME "nane-${PROJECT_VERSION}-${platform}")
 set(CPACK_INSTALL_CMAKE_PROJECTS "${CMAKE_BINARY_DIR};${PROJECT_NAME};Engine;/")

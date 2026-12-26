@@ -3,6 +3,7 @@
 #include <glm/vec2.hpp>
 
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -121,6 +122,7 @@ enum class InputKey : std::uint8_t {
     mouse_middle,
     mouse_x1,
     mouse_x2,
+    caps_lock,
     count,
 };
 
@@ -271,6 +273,7 @@ public:
     void set_key_down(InputKey key, bool down) noexcept;
     void pulse_key(InputKey key) noexcept;
     void add_mouse_delta(float delta_x, float delta_y) noexcept;
+    void add_mouse_wheel(glm::vec2 delta) noexcept;
     void set_synthetic_gamepad(std::optional<GamepadState> state) noexcept;
     void release_all() noexcept;
 
@@ -281,6 +284,11 @@ public:
     // Down is the current level. Pressed and released are edges since the
     // previous frame; a short tap can report both with down already false.
     [[nodiscard]] bool action_down(InputAction action) const noexcept;
+    // Independent of the most recent key and of the current action bindings.
+    [[nodiscard]] bool key_pressed(InputKey key) const noexcept {
+        const auto index = static_cast<std::size_t>(key);
+        return index < input_key_count && key_presses_[index];
+    }
     [[nodiscard]] bool action_pressed(InputAction action) const noexcept;
     [[nodiscard]] bool action_released(InputAction action) const noexcept;
 
@@ -302,6 +310,8 @@ public:
     // Effective look delta in mouse-equivalent units (combines accumulated
     // mouse motion + right gamepad stick * look_speed_pixels_per_sec * dt).
     [[nodiscard]] glm::vec2 look_delta() const noexcept { return look_delta_; }
+    // Fractional steps per frame. Positive X scrolls right and positive Y scrolls up.
+    [[nodiscard]] glm::vec2 mouse_wheel() const noexcept { return mouse_wheel_; }
 
     // In UI context: discrete navigation steps (-1, 0, +1) with stick/key edge
     // repeat cooldown so menus navigate cleanly on both keyboard and gamepad.
@@ -332,6 +342,8 @@ private:
     std::array<ActionBinding, input_action_count> bindings_{};
     std::array<bool, input_key_count> keys_down_{};
     std::array<bool, input_key_count> keys_pulsed_{};
+    std::bitset<input_key_count> pending_key_presses_{};
+    std::bitset<input_key_count> key_presses_{};
     // Track physical bindings even while their action's context is inactive.
     std::array<bool, input_action_count> binding_down_{};
     std::array<bool, input_action_count> pending_pressed_{};
@@ -349,6 +361,8 @@ private:
     GamepadButton last_pressed_gamepad_button_ = GamepadButton::none;
     float pending_mouse_dx_ = 0.0F;
     float pending_mouse_dy_ = 0.0F;
+    glm::vec2 pending_wheel_{0.0F};
+    glm::vec2 mouse_wheel_{0.0F};
     glm::vec2 move_axis_{0.0F, 0.0F};
     glm::vec2 secondary_axis_{0.0F, 0.0F};
     glm::vec2 look_delta_{0.0F, 0.0F};

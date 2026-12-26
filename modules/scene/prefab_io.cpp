@@ -1,4 +1,5 @@
 #include "water_json.hpp"
+#include "light_emitter.hpp"
 #include "vfx_json.hpp"
 #include "native_asset_path.hpp"
 #include "prefab_io.hpp"
@@ -755,7 +756,7 @@ bool save_prefab_file(
         }
 
         Json nodes_json = Json::array();
-        std::uint32_t local_lights = 0U;
+        std::uint32_t local_lights = 0U, point_cubes = 0U;
         for (std::size_t idx = begin; idx < end; ++idx) {
             const SceneNodeRecord& record = records[idx];
             if (!record.uuid) {
@@ -809,12 +810,19 @@ bool save_prefab_file(
             }
             if (node.kind == SceneNodeKind::point_light ||
                 node.kind == SceneNodeKind::spot_light) {
-                ++local_lights;
+                LightEmitter emitter;
+                if (const auto* data = node.component(light_emitter_type); data && !read_light_emitter(*data, emitter)) {
+                    error = "Invalid light emitter.";
+                    return false;
+                }
+                local_lights += emitter.count();
+                if (node.kind == SceneNodeKind::point_light && node.light.cast_shadows)
+                    point_cubes += emitter.count();
                 const PunctualLightType light_type =
                     node.kind == SceneNodeKind::spot_light
                         ? PunctualLightType::spot
                         : PunctualLightType::point;
-                if (local_lights > maximum_local_lights ||
+                if (local_lights > maximum_local_lights || point_cubes > max_point_shadow_cubes ||
                     !valid_punctual_light(node.light, light_type)) {
                     error = "Prefab local light values are invalid.";
                     return false;
@@ -920,10 +928,10 @@ bool save_prefab_file(
                     encoded["light"]["night_only"] = true;
                 }
                 if (!node.light.voxel_gi) encoded["light"]["voxel_gi"] = false;
+                if (node.light.scattering_percent != 100)
+                    encoded["light"]["scattering_percent"] = node.light.scattering_percent;
+                if (node.light.cast_shadows) encoded["light"]["cast_shadows"] = true;
                 if (node.kind == SceneNodeKind::spot_light) {
-                    if (node.light.cast_shadows) encoded["light"]["cast_shadows"] = true;
-                    if (node.light.scattering_percent != 100)
-                        encoded["light"]["scattering_percent"] = node.light.scattering_percent;
                     encoded["light"]["inner_cone_degrees"] =
                         node.light.inner_cone_degrees;
                     encoded["light"]["outer_cone_degrees"] =
@@ -1073,7 +1081,7 @@ bool instantiate_prefab_file(
     }
 
     std::vector<ParsedPrefabNode> parsed_nodes;
-    std::uint32_t prefab_local_lights = 0U;
+    std::uint32_t prefab_local_lights = 0U, prefab_point_cubes = 0U;
     try {
         const Json root = Json::parse(input, nullptr, false);
         if (root.is_discarded() ||
@@ -1344,17 +1352,18 @@ bool instantiate_prefab_file(
                 // Read the old experimental name, always write the method-independent property.
                 const char* shadow_key = lj.contains("cast_shadows") ? "cast_shadows" : "ray_shadow";
                 if (lj.contains(shadow_key)) {
-                    if (!is_spot || !lj[shadow_key].is_boolean() ||
+                    if (!lj[shadow_key].is_boolean() ||
                         (lj.contains("cast_shadows") && lj.contains("ray_shadow"))) {
-                        error = "Expected a single boolean cast_shadows property on a spot light.";
+                        error = "Expected a single boolean cast_shadows property on a local light.";
                         return false;
                     }
                     light.cast_shadows = lj[shadow_key].get<bool>();
+                    if (is_point && light.cast_shadows) ++prefab_point_cubes;
                 }
                 if (lj.contains("scattering_percent")) {
                     const auto& gain = lj["scattering_percent"];
-                    if (!is_spot || !gain.is_number_integer() || gain < 0 || gain > 100) {
-                        error = "Spot scattering_percent must be an integer from 0 to 100.";
+                    if (!gain.is_number_integer() || gain < 0 || gain > 100) {
+                        error = "Light scattering_percent must be an integer from 0 to 100.";
                         return false;
                     }
                     light.scattering_percent = gain.get<std::uint8_t>();
@@ -1413,6 +1422,17 @@ bool instantiate_prefab_file(
                 if (!component_json::read_project_components(comps, project_components)) {
                     error = "Invalid project component properties.";
                     return false;
+                }
+                if (project_components && project_components->contains(light_emitter_type)) {
+                    LightEmitter emitter;
+                    if ((*kind != SceneNodeKind::point_light && *kind != SceneNodeKind::spot_light) ||
+                        !read_light_emitter(project_components->at(light_emitter_type), emitter) ||
+                        prefab_local_lights + emitter.count() - 1 > maximum_local_lights) {
+                        error = "Invalid light emitter or too many samples.";
+                        return false;
+                    }
+                    prefab_local_lights += emitter.count() - 1;
+                    if (is_point && light.cast_shadows) prefab_point_cubes += emitter.count()-1;
                 }
                 for (const auto& [ckey, _] : comps.items()) {
                     if (ckey == "project") continue;
@@ -1579,6 +1599,10 @@ bool instantiate_prefab_file(
         return false;
     }
 
+    if (prefab_point_cubes && scene.point_shadow_count()+prefab_point_cubes > max_point_shadow_cubes) {
+        error = "Instantiating prefab exceeds the point shadow atlas capacity.";
+        return false;
+    }
     if (scene.local_light_count() + prefab_local_lights >
         maximum_local_lights) {
         error = "Instantiating prefab exceeds the 4096 local-light capacity.";

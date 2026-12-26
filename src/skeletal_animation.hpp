@@ -81,11 +81,16 @@ struct BoneAnimationTrack {
 
 enum class AnimationEventKind : std::uint8_t {
     generic = 0,
-    footstep = 1,
+    legacy_audio = 1, // .naneanim v1. New authors choose generic or sound_cue.
+    footstep [[deprecated("Use generic markers or sound_cue")]] = legacy_audio,
     sound_cue = 2,
     hitbox_begin = 3,
     hitbox_end = 4,
 };
+
+[[nodiscard]] constexpr bool has_audio_payload(AnimationEventKind kind) noexcept {
+    return kind == AnimationEventKind::sound_cue || kind == AnimationEventKind::legacy_audio;
+}
 
 [[nodiscard]] std::string_view to_token(AnimationEventKind kind) noexcept;
 [[nodiscard]] bool parse_animation_event_kind(
@@ -310,6 +315,7 @@ enum class AnimConditionOp : std::uint8_t {
     equal = 2,
     not_equal = 3,
     triggered = 4,
+    always = 5,
 };
 
 struct AnimTransitionDef {
@@ -387,10 +393,6 @@ struct AnimationStateMachineInstance {
         std::size_t* out_event_count = nullptr,
         SkeletonPose* scratch_prev = nullptr) noexcept;
 };
-
-void build_default_locomotion_fsm(
-    std::span<const AnimationClip> clips,
-    AnimationStateMachine& out_fsm) noexcept;
 
 struct RootMotionDelta {
     glm::vec3 local_translation_delta{0.0F};

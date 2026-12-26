@@ -1,5 +1,8 @@
 #pragma once
 #include "editor_panels.hpp"
+#include "editor_bindings.hpp"
+#include "light_emitter.hpp"
+#include "animation_controller.hpp"
 #include "scene_document.hpp"
 #include <nlohmann/json.hpp>
 #include <algorithm>
@@ -190,11 +193,36 @@ inline bool fields(const SceneDocument& scene, SceneNodeId id, const NaneEditorC
     return changed;
 }
 
-inline bool draw(const SceneDocument& scene, SceneNodeId id, SceneNode& node) {
+inline bool draw(const SceneDocument& scene, SceneNodeId id, SceneNode& node, const BindingEditor* bindings) {
     std::map<std::string,const NaneEditorComponentV1*,std::less<>> types;
+    static constexpr const char* shapes[]{"Single", "Line", "Rectangle", "Disk", "Ring", nullptr};
+    static constexpr NanePropertyV1 fields_emitter[]{
+        {"shape", "Shape", NANE_PROPERTY_CHOICE, 0, 0, 0, shapes},
+        {"width", "Width (m)", NANE_PROPERTY_FLOAT, .001F, 1000.F, .01F},
+        {"height", "Height (m)", NANE_PROPERTY_FLOAT, .001F, 1000.F, .01F},
+        {"columns", "Samples across", NANE_PROPERTY_INT, 1, float(maximum_local_lights), 1},
+        {"rows", "Rows / annuli", NANE_PROPERTY_INT, 1, float(maximum_local_lights), 1},
+        {"shadow_near", "Point near (m)", NANE_PROPERTY_FLOAT, 0.F, 500.F, .005F, nullptr, nullptr,
+         "Zero uses the automatic cube near plane. Limited to half the light range."},
+        {"initial_gain", "Initial gain", NANE_PROPERTY_FLOAT, 0.F, 1.F, .01F, nullptr, nullptr,
+         "Set to zero to start switched off. Play can restore full intensity without changing this value."},
+        {"profile", "Shader profile", NANE_PROPERTY_INT, 0.F, float(GpuPunctualLight::max_profile), 1.F, nullptr, nullptr,
+         "Project-defined ID for light shaders and shadow selection. Zero keeps the standard response."},
+        {"density", "Volume density", NANE_PROPERTY_FLOAT, 0.F, .25F, .0001F, nullptr, nullptr,
+         "Extra scattering in clear air, independent of precipitation and shadow casting."}, {}
+    };
+    static constexpr NaneEditorComponentV1 emitter{
+        "Area emitter", fields_emitter, nullptr, nullptr,
+        [](void*, uint32_t, uint32_t, const char*, uint32_t) {
+            return R"({"shape":0,"width":1,"height":1,"columns":1,"rows":1,"shadow_near":0,"density":0,"profile":0,"initial_gain":1})";
+        }
+    };
+    if (node.kind == SceneNodeKind::point_light || node.kind == SceneNodeKind::spot_light)
+        types.emplace(light_emitter_type, &emitter);
     editor_panels::Scope::components([&](const char* key, const auto& type) {
         if (node.component(key) || accepts(type,nullptr,node)) types.try_emplace(key,&type);
     });
+    if (bindings) bindings->register_types(node, types);
     const auto before = node.project_components;
     if (types.empty() && !before) return false;
     ImGui::PushID("ProjectComponents");
@@ -221,14 +249,29 @@ inline bool draw(const SceneDocument& scene, SceneNodeId id, SceneNode& node) {
         ImGui::TextDisabled("%zu attached",before->size());
     }
     if (before) for (const auto& [key,saved] : before->items()) {
+        if (key == animation_controller_type) {
+            ImGui::TextDisabled("Animation controller  /  Animation tab");
+            continue;
+        }
         ImGui::PushID(key.c_str());
         auto it = types.find(key);
         const auto* type = it == types.end() ? nullptr : it->second;
         if (ImGui::CollapsingHeader(type ? type->label : key.c_str(),ImGuiTreeNodeFlags_DefaultOpen)) {
             if (type && accepts(*type,nullptr,node)) {
                 auto data = saved;
-                if (fields(scene,id,*type,type->fields,data,inherited(*type,id)))
-                    edit()[key] = std::move(data);
+                const bool modified = fields(scene,id,*type,type->fields,data,inherited(*type,id));
+                if (type == &emitter) {
+                    LightEmitter previous, proposed;
+                    const bool fits = read_light_emitter(saved,previous) && read_light_emitter(data,proposed) &&
+                        (!modified || (scene.local_light_count() + proposed.count() <= maximum_local_lights + previous.count() &&
+                         (node.kind != SceneNodeKind::point_light || !node.light.cast_shadows ||
+                          scene.point_shadow_count() + proposed.count() <= max_point_shadow_cubes + previous.count())));
+                    if (!fits) ImGui::TextDisabled("Too many light samples");
+                    else {
+                        ImGui::TextDisabled("%u samples, total intensity shared",proposed.count());
+                        if (modified) edit()[key] = std::move(data);
+                    }
+                } else if (modified) edit()[key] = std::move(data);
                 if (ImGui::SmallButton("Reset component")) edit()[key] = Json::object();
                 ImGui::SameLine();
             } else ImGui::TextDisabled("Component unavailable for this object");

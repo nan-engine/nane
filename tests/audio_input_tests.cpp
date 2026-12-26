@@ -1,4 +1,6 @@
 #include "audio_engine.hpp"
+#include "silent_audio_fixture.hpp"
+#include "project_bindings.hpp"
 #include "water_acoustics.hpp"
 #include "cooked_audio_asset.hpp"
 #include "input_actions.hpp"
@@ -17,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <numbers>
 #ifdef _WIN32
 #include <process.h>
@@ -149,6 +152,31 @@ void test_input_action_system(const std::filesystem::path& scratch_root) {
     expect(
         close_to(glm::length(full_tilt), 1.0F, 1.0e-3F),
         "radial deadzone normalizes diagonal stick deflection at 1.0");
+
+    using Key = nane::InputKey;
+    expect(nane::parse_input_key("caps_lock") == Key::caps_lock, "Caps Lock is a routable project key");
+    input.set_key_down(Key::caps_lock, true);
+    input.set_key_down(Key::h, true);
+    input.set_key_down(Key::h, false);
+    input.add_mouse_wheel({.25F, -.75F});
+    input.add_mouse_wheel({.5F, .25F});
+    input.add_mouse_wheel({0.F, std::numeric_limits<float>::infinity()});
+    input.begin_frame(.01F);
+    expect(input.key_pressed(Key::caps_lock) && input.key_pressed(Key::h) && !input.key_pressed(Key::count) &&
+           input.mouse_wheel() == glm::vec2(.75F, -.5F), "simultaneous edges and fractional wheel input");
+    input.set_key_down(Key::caps_lock, true);
+    input.begin_frame(.01F);
+    expect(!input.key_pressed(Key::caps_lock) && !input.key_pressed(Key::h) && input.mouse_wheel() == glm::vec2(0.F),
+           "held keys and scroll do not retrigger");
+    input.add_mouse_wheel({0.F, 1.F});
+    input.pulse_key(Key::h);
+    input.release_all();
+    input.begin_frame(.01F);
+    expect(!input.key_pressed(Key::h) && input.mouse_wheel() == glm::vec2(0.F), "focus loss discards queued input");
+    input.pulse_key(Key::caps_lock);
+    input.begin_frame(.01F);
+    expect(input.key_pressed(Key::caps_lock), "key pulse lasts a frame");
+    input.release_all();
 
     // Context isolation: Gameplay vs UI vs Cutscene.
     input.set_context(nane::InputContext::gameplay);
@@ -330,6 +358,19 @@ void test_audio_assets_and_sound_cues(const std::filesystem::path& asset_root) {
         "resolve_sandboxed_audio_file rejects path traversal outside asset_root");
 
     nane::CookedAudioAsset cooked{};
+    constexpr auto mp3 = "audio/silence.MP3";
+    expect(nane::test::write_silent_mp3(asset_root / mp3) &&
+        nane::inspect_audio_source_file(asset_root / mp3, info, error) &&
+        info.sample_rate == 44100 && info.channels == 2 && info.total_pcm_frames > 1000 &&
+        nane::load_cooked_audio_asset(asset_root, mp3, cooked, error, 48000) &&
+        cooked.frame_count > 1000 && std::ranges::all_of(cooked.samples, [](float x) { return x == 0; }),
+        "inspect and decode a case-insensitive MP3 path");
+    nane::AudioStreamReader mp3_stream;
+    std::array<float, 1024> block{};
+    bool mp3_end = false;
+    expect(mp3_stream.open(asset_root, mp3, 24000, error) &&
+        mp3_stream.read_stereo_frames(block, true, mp3_end) == block.size()/2 &&
+        !mp3_end && mp3_stream.seek_to_start(), "stream, resample and rewind MP3");
     expect(
         nane::load_cooked_audio_asset(
             asset_root, "audio/tone_24k.wav", cooked, error, 48'000U) &&
@@ -412,6 +453,54 @@ void test_audio_assets_and_sound_cues(const std::filesystem::path& asset_root) {
     expect(
         !immediate_repeat && range_ok,
         "pick_sound_cue_variation avoids immediate clip repeats and honors pitch/volume bounds");
+}
+
+void test_weather_bindings(const std::filesystem::path& root) {
+    nane::ProjectBindings catalog;
+    std::string error;
+    if (!catalog.load(root, {}, error)) { expect(false, "load weather catalog"); return; }
+    auto draft = catalog.document();
+    auto& slots = draft["slots"];
+    slots["test.layer.a"] = {{"type","audio"},{"value","audio/tone_24k.wav"}};
+    slots["test.layer.b"] = {{"type","audio"},{"value","audio/silence.MP3"}};
+    slots["test.takes.1"] = {{"type","audio"},{"value","audio/music_loop.wav"}};
+    expect(catalog.save(draft, error), "store weather assets");
+    nane::AudioEngine engine;
+    const nane::AudioEngineOptions options{
+        .asset_root = root, .sample_rate = 48000, .enable_hardware_output = false,
+        .weather_recordings = {"test.layer.a", "test.layer.b", "test.takes."}};
+    if (!engine.initialize(options, error)) { expect(false, "decode project weather"); return; }
+    std::vector<float> pcm(2*48000);
+    for (int i = 0; i < 2; ++i) {
+        const auto voice = engine.play_thunder({0, 30, 0}, 1, 6, 42);
+        engine.render_frames_for_test(pcm);
+        expect(voice && !engine.is_voice_active(voice) &&
+            std::ranges::any_of(pcm, [](float x) { return std::abs(x) > .01F; }) &&
+            std::ranges::all_of(std::span{pcm}.last(24000), [](float x) { return x == 0; }),
+            "a single project take can repeat and finishes at its actual length");
+    }
+    engine.set_rain(.5F, 1, false);
+    engine.render_frames_for_test(pcm);
+    engine.render_frames_for_test(pcm);
+    double error_energy = 0, signal_energy = 0;
+    for (std::size_t i = 0; i < pcm.size()/2; ++i) {
+        const auto delta = pcm[i] - pcm[i+pcm.size()/2];
+        error_energy += delta * delta;
+        signal_energy += pcm[i] * pcm[i];
+    }
+    expect(signal_energy > .1 && error_energy < signal_energy * .001,
+           "rain with unequal source lengths preserves each layer's own loop");
+    engine.shutdown();
+    slots.erase("test.layer.a");
+    slots.erase("test.takes.1");
+    expect(catalog.save(draft, error) && engine.initialize(options, error),
+           "an unbound layer and empty thunder group retain the SDK recordings");
+    engine.shutdown();
+    slots["test.layer.b"]["value"] = "audio/footsteps.nanecue.json";
+    expect(catalog.save(draft, error) && !engine.initialize(options, error) &&
+           error.find("test.layer.b") != std::string::npos, "report the exact invalid weather binding");
+    slots.erase("test.layer.b");
+    expect(catalog.save(draft, error), "remove test weather bindings");
 }
 
 void test_rain_playback() {
@@ -607,6 +696,23 @@ void test_audio_engine_dsp_and_spatial(const std::filesystem::path& asset_root) 
             },
             error),
         "AudioEngine initializes deterministically in headless mode");
+
+    nane::ProjectBindings catalog;
+    expect(catalog.load(asset_root,{},error),"create project catalog");
+    auto draft = catalog.document();
+    draft["slots"]["audio.primary"] = {{"type","audio"},{"value","audio/tone_24k.wav"}};
+    expect(catalog.save(draft,error) && engine.reload_bindings(error),"load audio slot without rebuilding");
+    const auto bound_voice = engine.play_asset("@audio.primary",{},error);
+    expect(bool(bound_voice),"resolve slot to an audio file");
+    draft["slots"]["audio.primary"]["value"] = "audio/footsteps.nanecue.json";
+    expect(catalog.save(draft,error) && engine.reload_bindings(error),"switch the same slot to a cue");
+    const auto cue_voice = engine.play_asset("@audio.primary",{},error);
+    expect(bool(cue_voice) && engine.is_voice_active(bound_voice),"rebinding preserves active voices");
+    expect(!engine.play_asset("@sound.unknown",{},error),"missing slot fails before allocating a voice");
+    engine.stop_voice(bound_voice,0.F);
+    engine.stop_voice(cue_voice,0.F);
+    std::array<float,512> drain{};
+    engine.render_frames_for_test(drain);
 
     // 1. Master brickwall limiter clamps hot multi-voice peaks <= 1.0.
     std::vector<float> hot_tone(4'800U, 0.95F);
@@ -813,6 +919,8 @@ void test_scene_and_prefab_audio_roundtrip(
     expect(
         src.set_path("audio/footsteps.nanecue.json"),
         "AudioSourceComponent accepts .nanecue.json path");
+    expect(src.set_path("@audio.primary") && !src.set_path("@../bad") && !src.set_path("@") &&
+           src.path_view()=="@audio.primary", "a scene may use named audio slots but not paths in aliases");
     src.bus = nane::AudioBusId::sfx;
     src.attenuation = nane::AudioAttenuationModel::exponential;
     src.volume = 1.25F;
@@ -903,7 +1011,7 @@ void test_scene_and_prefab_audio_roundtrip(
         "instantiate_prefab_file instantiates 3-node audio rig with override");
     const auto root_src = target_scene.audio_source(inst_res.root_id);
     expect(
-        root_src && close_to(root_src->get().volume, 0.42F) &&
+        root_src && root_src->get().path_view()=="@audio.primary" && close_to(root_src->get().volume, 0.42F) &&
             target_scene.audio_listeners().size() == 1U &&
             target_scene.reverb_zones().size() == 1U,
         "instantiated prefab preserves child listener/reverb and applies root audio_source override");
@@ -928,6 +1036,7 @@ int main() {
     test_audio_assets_and_sound_cues(scratch_root);
     test_thunder_playback();
     test_rain_playback();
+    test_weather_bindings(scratch_root);
     test_water_playback();
     test_audio_engine_dsp_and_spatial(scratch_root);
     test_scene_and_prefab_audio_roundtrip(scratch_root);

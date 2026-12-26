@@ -19,6 +19,7 @@
 #include "runtime_transform_registry.hpp"
 #include "project_surface.hpp"
 #include "scene_document.hpp"
+#include "light_emitter.hpp"
 #include "punctual_light.hpp"
 
 #include <glm/vec2.hpp>
@@ -89,6 +90,9 @@ struct GameplayRendererBridge {
     bool (*set_surface_data)(void*, SurfaceData) noexcept = nullptr;
     bool (*set_snow_tile)(void*, SnowTile) noexcept = nullptr;
     float (*snow_mesh_distance_m)(const void*) noexcept = nullptr;
+    bool (*set_runtime_light_gain)(void*, SceneNodeId, float) noexcept = nullptr;
+    void (*reset_runtime_light_gains)(void*) noexcept = nullptr;
+    bool (*set_runtime_emitters)(void*, std::span<const RuntimeEmitter>, float) noexcept = nullptr;
 };
 
 struct GameplayFrameInput {
@@ -99,6 +103,7 @@ struct GameplayFrameInput {
     bool mouse_left_down = false;
     bool mouse_left_pressed = false;
     float display_fps = 0.0F;
+    glm::vec2 mouse_wheel{0.0F};
 };
 
 struct GameplayPlayerSetup {
@@ -132,6 +137,10 @@ struct GameplayUpdateContext {
     [[nodiscard]] float snow_mesh_distance_m() const noexcept;
     // Replaces the game's emitters and the scale of opt-in emissive materials.
     [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) const noexcept;
+    // Per-node multiplier in [0, 1]. The authored value survives dimming or switching off.
+    [[nodiscard]] bool set_runtime_light_gain(SceneNodeId id, float gain) const noexcept;
+    // Same transient batch, with the full scene light model from light_emitter.hpp.
+    [[nodiscard]] bool set_runtime_emitters(std::span<const RuntimeEmitter> lights, float scale = 1.F) const noexcept;
     [[nodiscard]] const GameVideoControls* video_controls() const noexcept;
 
     [[nodiscard]] bool emit_particle_burst(const ParticleLayer& layer, const glm::mat4& world) const noexcept {

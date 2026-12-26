@@ -12,13 +12,14 @@ void Renderer::initialize(SDL_Window* window, bool validation, PresentPreference
                           bool capture, bool editor, bool authored, LightingSettings lighting,
                           RenderFixture fixture, ModelVertexFormat vertices,
                           const std::filesystem::path& ocean_shader_directory, bool cluster_lod, std::uint32_t scene_draw_capacity, MeshShaderMode mesh_shaders,
-                          const std::filesystem::path& surface_shader_directory, const std::optional<SolarDay>& solar_day) {
+                          const std::filesystem::path& surface_shader_directory, const std::optional<SolarDay>& solar_day,
+                          const std::filesystem::path& project_assets) {
     state_->device.initialize(window, validation, mesh_shaders != MeshShaderMode::off);
     const auto preference = present == PresentPreference::mailbox ? VK_PRESENT_MODE_MAILBOX_KHR :
         present == PresentPreference::fifo ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
     state_->renderer.initialize(state_->device, window, preference, mode, instances, workload, aa,
                                 capture, editor, authored, lighting, fixture, vertices, ocean_shader_directory, cluster_lod,
-                                scene_draw_capacity, mesh_shaders, surface_shader_directory, solar_day);
+                                scene_draw_capacity, mesh_shaders, surface_shader_directory, solar_day, project_assets);
 }
 
 bool Renderer::wait_idle() const noexcept {
@@ -110,6 +111,22 @@ bool Renderer::set_surface_data(SurfaceData map) noexcept {
 
 bool Renderer::set_snow_tile(SnowTile tile) noexcept {
     return state_->renderer.set_snow_tile(tile);
+}
+
+bool Renderer::has_material_program(std::uint16_t program) const noexcept {
+    return state_->renderer.has_material_program(program);
+}
+
+bool Renderer::set_runtime_light_gain(SceneNodeId id, float gain) noexcept {
+    return state_->renderer.set_runtime_light_gain(id, gain);
+}
+
+void Renderer::reset_runtime_light_gains() noexcept {
+    state_->renderer.reset_runtime_light_gains();
+}
+
+bool Renderer::set_runtime_emitters(std::span<const RuntimeEmitter> lights, float scale) noexcept {
+    return state_->renderer.set_runtime_emitters(lights, scale);
 }
 
 bool Renderer::set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept {

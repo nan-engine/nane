@@ -1,0 +1,165 @@
+# Project bindings
+
+The engine loads project data under the project's own `assets/` directory. Two open projects have separate catalogs. New games can start without either catalog. For this SDK update, rebuild older native game modules and C++ component providers once against ABI 28 and the matching CRT.
+
+## Choose the editing scope
+
+| Change | Where to edit | When it applies |
+| --- | --- | --- |
+| Sound, typed setting, schema default | Inspector → Bindings → Project bindings → Save slots | New audio requests use the saved mapping. Restart Play for settings read on game startup. |
+| Model clip, material or texture | Select the model → Bindings → Open model slots → Save and apply | Editor retires its model cache and loads the changed assets. All instances of this model share the catalog. |
+| One object's properties | Inspector → Object → Add Component | Scene undo and redo apply. Save the scene or prefab. |
+| Animation graph on one object | Inspector → Animation → State Machine → States and transitions | Stored with that object's components. Save the scene. |
+| GPU stage | Project GLSL under `shaders/` | Compile the affected project stage and reopen the project. |
+| Custom native behaviour | Project module or V2 plugin | Build that module or plugin and reopen the project. |
+
+Use Edit mode for authoring. Without a selection, **Project bindings** is available in the Inspector. **Reload** discards an unsaved catalog draft only when the button explicitly says so. A catalog save checks for concurrent disk edits. After an external change, reload before editing again. The editor checks paths and model compatibility before publishing a replacement. Keep the original cooked model, animation files and imported materials. Removing an override restores their data.
+
+## Create a project catalog
+
+In **Add slot**, choose a type, enter a stable name, select an asset in Assets and click **Add**. Drag a different item onto its value or press **Use selected**. Audio slots have **Listen** and **Stop**. A project may also write `assets/config/bindings.json` directly.
+
+```json
+{
+  "version": 1,
+  "slots": {
+    "panel.activate": {"type": "audio", "value": "audio/activate.ogg"},
+    "panel.image": {"type": "texture", "value": "ui/screen.nanetexture.json"}
+  },
+  "components": {
+    "sample.pulse": {
+      "label": "Pulse",
+      "kinds": ["point_light", "spot_light"],
+      "fields": {
+        "period": {"type": "float", "value": 4, "min": 0.1, "max": 120, "step": 0.1},
+        "enabled": {"type": "bool", "value": true},
+        "tint": {"type": "color", "value": [1, 0.8, 0.5]},
+        "mode": {"type": "choice", "value": 0, "choices": ["Smooth", "Sharp"]}
+      }
+    }
+  }
+}
+```
+
+IDs have up to 127 ASCII letters, digits, dots, underscores or hyphens. Model animation slots accept UTF-8 clip names up to 127 bytes. Use project-relative paths below `assets/` with forward slashes. Absolute paths, traversal, links, duplicate keys and aliases that recursively name aliases are invalid. A catalog may contain up to 16,384 slots in 4 MiB.
+
+Scalar fields accept `float`, `int`, `bool`, `color` (linear RGB in 0–1), `choice` (zero-based index) and `text`. Supply both `min` and `max` if a number has bounds. Use a positive `step` for the drag control. Asset fields accept `audio`, `animation`, `material`, `texture`, `model`, `prefab` and `file`. File bindings tell Ship about additional data files. Schema fields can also use `entity` with a default of `{"$entity":""}`. Entity references participate in scene and prefab remapping.
+
+Use **New component type** and **Add field** to define a schema in the project catalog. Keys beginning with `nane.` are reserved. Optional `kinds` and `assets` lists limit which nodes offer the component. Select the node and choose **Add Component** to override individual values. The serialized data lives under `components.project`. Saving the scene leaves the catalog defaults intact. A schema provides data and editor controls. The project decides how that data affects play.
+
+## Consume the data
+
+Include `project_bindings.hpp`. At load time call `catalog.load(asset_root, {}, error)` on a `nane::ProjectBindings`. Check the result. `catalog.text("panel.image","texture")` resolves the path. For an instance, read `catalog.field("sample.pulse","period",node.component("sample.pulse"))`. It returns the override when present and the schema default otherwise. Check for missing entries and types. Resolve names once and cache the runtime representation during initialization. Views expire when the catalog or scene data changes.
+
+A V2 plugin can publish service `nane.runtime.component.sample.pulse`, version 1, with the `nane::RuntimeComponentV1` table in `runtime_component.hpp`. Its `noexcept` callback receives a `RuntimeComponentFrame` before update on the host thread. Use `frame.phase` to choose Edit, Play or Pause behaviour. When `frame.changed` is true, refresh cached data from `frame.bindings` and the matching node handles in `frame.nodes`. The flag covers phase, scene, structure, content and catalog changes. Check each handle with `frame.host.scene.node(id)`. The span and references are borrowed during the callback. Keep plugin state alive until stop. For custom UI publish `nane.editor.component.<type>` or `nane.editor.panel.<id>`.
+
+## Sounds and material contacts
+
+Use `@panel.activate` in an audio source, sound marker or `AudioEngine::play_asset`. A slot targets WAV, OGG, FLAC, MP3, a cooked `.naneaudio.json` or a variation cue `.nanecue.json`. Individual cue takes are physical clips. Audio controls include bus, gain, pitch, variation, repeat, spatial distance attenuation, cone, Doppler and reverb. Active voices finish on their original recording. Replacing bytes at the same cached path can require reopening the project.
+
+With the bundled weather audio plugin, optional `weather.rain.light` and `weather.rain.heavy` audio slots replace the two loops independently. Add one or more slots under `weather.thunder.` to replace the stock set of takes. Use individual recordings, each with its own duration. Reopen the project to rebuild the in-memory bank. The engine decodes the clips once at up to 24 kHz, with a shared 64 MiB budget. Omitted layers retain the stock recordings. A custom frame plugin can configure other role names via `configure_audio(AudioEngineOptions&)`.
+
+In Material Editor use **Contact properties** to attach values of type `audio`, `text`, `int`, `float`, `color` or `bool`. For example, a material can store `"contact":{"impact":{"type":"audio","value":"@panel.activate"}}`. After a collision query, `world.contact_value<nane::ContactAudio>(hit,"impact")` returns the named value or null for a missing property or wrong type. Use it while the collision data is alive. The project chooses the reaction.
+
+## Replace or add animation, material and texture slots
+
+In **Assets**, right-click a model and choose **Edit model slots...**. This opens **Model slots** even if no instance exists in the scene. You can then select a different file in Assets and keep the target model open. The same draft is available by selecting a scene instance and opening **Bindings → Model slots**. Save the current draft or explicitly discard it before switching models. In **Add slot** choose **animation**. Choose a name under **Clip slot** to replace a take, or enter a new name. Import a standalone `.naneanim` through **Assets → Import** or drag the clip into Assets. The importer checks the file and preserves its bytes. Pick the compatible clip in Assets. A skinned model import with supported animation channels can produce these files under its animations directory. Click **Add** and **Save and apply**. A clip must bind to the target skeleton. Retarget incompatible bone names before authoring. New names become available to Animator and to project code that enumerates clips.
+
+For a new image, choose **Assets → Import** and set **Image usage** beside each source before importing. Use **Base color** for albedo or landscape detail, **Emission** for emissive colour, **Normal** for a normal map, **Metallic and roughness** for the packed map, or **Displacement** for height. The importer sets sRGB or linear storage and checks the file before publishing a typed map. Select the resulting `.nanetexture.json` in Assets. An unspecified image remains untyped. It can be reimported with a usage into another project folder without changing the source. For a static mesh the model window offers material and texture slots. Animation slots require a skeleton.
+
+A project can advertise named roles even when the default poses live in its own playback system. Add `"animation_sets":{"group":{"assets":["actors/body.naneasset.json"],"clips":["A","B"]}}` alongside the project slots. This populates **Clip slot** for matching assets. The project supplies the playback conditions.
+
+For a model at `actors/body.naneasset.json`, the editor writes `assets/config/bindings/actors/body.naneasset.bindings.json`. For materials choose the original model index in the **Material** list. For a texture, also select its **Map**. Supported channels are `base_color`, `emissive`, `normal`, `metallic_roughness`, `displacement` and `landscape_detail`. Choose a cooked texture with the matching semantic and colour space. Each target accepts a single override. A texture override applies after material replacement.
+
+```json
+{
+  "version": 1,
+  "slots": {
+    "A": {
+      "type": "animation",
+      "value": "motion/take.naneanim",
+      "events": [
+        {"phase": 0.3, "name": "click", "kind": "sound_cue", "payload": "@panel.activate", "value": 0.7}
+      ]
+    },
+    "finish": {"type": "material", "index": 0, "value": "materials/finish.nanematerial.json"},
+    "tint": {"type": "texture", "index": 0, "channel": "base_color", "value": "textures/tint.nanetexture.json"}
+  }
+}
+```
+
+**Define replacement events** supplies a complete list of markers. Phase is normalized from 0 to 1. An empty list suppresses embedded events. **Restore embedded events** removes the list. Markers may be generic, sound cues with an asset path or alias, or hitbox start/end. The engine assigns no timings or sounds from clip names.
+
+Attach Animator, choose **State Machine**, then **States and transitions → Create controller**. The node's `nane.animation` component can hold the following graph if both clip names exist.
+
+```json
+{
+  "initial": "Closed",
+  "states": [
+    {"name": "Closed", "clip": "A", "loop": true},
+    {"name": "Open", "clip": "B", "loop": false, "speed": 1}
+  ],
+  "transitions": [
+    {"from": "Closed", "to": "Open", "axis": "x", "op": ">", "value": 0.5, "fade": 0.2},
+    {"from": "Open", "to": "Closed", "exit": 1, "fade": 0.1}
+  ]
+}
+```
+
+Rules read Animator's `x` and `y` parameters. The project can drive them during play. Use `>`, `<`, `==` or `!=`. A normalized `exit` can stand alone or gate a comparison. Use `*` for any source state. Use **Blend 1D** or **Blend 2D** and **Add sample** to edit a blend in the Inspector. Change rule order with **Higher priority** or **Lower priority**. In JSON, replace the state's `clip` with `"samples":[{"x":0,"clip":"A"},{"x":1,"clip":"B"}]`. Supply `y` on every sample for a 2D blend. Each sample may set `rate`.
+
+## Local lights
+
+Add a point or spot in the scene. **Object → Use cone** switches distribution on the same UUID and retains its children, transform and components. A cone aims along local negative Z. Set inner and outer half-angles in degrees, colour, range, intensity, GI, scattering, shadows and **Night only** independently. Night follows the scene's solar cycle. Use project logic for other schedules.
+
+**Add Component → Area emitter** stores `nane.emitter`. Shape 0 is a single sample, 1 a line, 2 a rectangle, 3 a disk and 4 a ring. Width and height describe the local XY area in metres. Lines and rings use `columns` samples. Rectangles and disks use `columns × rows`. The samples share total intensity. This is a finite set of point or spot sources. Higher sample counts use more of the 4,096 local light budget and the shared 96 point shadow cubes. Spots use separate layers subject to GPU capacity and supported half-angles of about 0.82° to 69.5°.
+
+`initial_gain` ranges from 0 to 1. Call `Renderer::set_runtime_light_gain(node, gain)` to modulate the authored intensity. A zero `shadow_near` selects the automatic cube near plane. `density` adds scattering in clear air. An optional `profile` from 1 to 4095 identifies the project's lighting response. Read it via `GpuPunctualLight::profile_id()` in C++ or `naneLightProfile(light.directionType.w)` from `light_profile.glsl`. Profile zero preserves stock behaviour.
+
+Submit a transient batch with `Renderer::set_runtime_emitters` for mixed shapes and distributions or `Renderer::set_runtime_lights` for compact points. Both replace the same transient set after validation. The previous batch survives a rejected update. Leave capacity for authored lights and shadows. An empty span clears the transient set.
+
+## Per-material GLSL
+
+1. In **Inspector → Project bindings** add a slot of type `shader`. Give it a name such as `enamel` and a unique, stable integer between 1 and 65535. Save the catalog. The equivalent entry in `slots` is `"enamel": {"type":"shader","value":3}`.
+2. Create `shaders/materials/3.glsl` under the project root. A file can contain a material function like this one.
+
+```glsl
+void NANE_MATERIAL(inout NaneMaterial m) {
+    float amount = clamp(m.parameter, 0.0, 1.0);
+    m.baseColor = mix(m.baseColor, vec3(0.05, 0.32, 0.82), amount);
+    m.roughness = mix(m.roughness, 0.15, amount);
+}
+```
+
+3. From the SDK run `python -B scripts/compile_project_shaders.py C:\Games\Example --materials` with Python 3.10+ and the Vulkan SDK tools, including `spirv-opt`, on PATH. The first build creates starter files for new numbers if needed. A missing source for a previously compiled number is an error. Rebuild this project library after GLSL or program number changes, then reopen the project.
+4. Open a standard or subsurface model material. In **Project shader** choose the name and set **Shader parameter**. Save to apply. Choose **Standard** to remove the override. The material stores `"project_shader":"enamel"` and `"shader_parameter":0.4` at the top level. Choosing a compiled shader and changing the scalar require no rebuild. The existing `surface_layer` is independent.
+
+See [NaneMaterial](../shaders/project_material_api.glsl). Read `worldPosition`, `uv`, `uvDx`, `uvDy` and `parameter`. The gradients are captured before the program branch. Write `baseColor`, world-space `normal`, `metallic`, `roughness`, `occlusion`, `emission`, `emissionScale` and transparent-pass `opacity`. The hook runs in colour passes. Depth, cutout and shadows retain their own stage contracts.
+
+The compiler records the sorted program numbers in `programs` and the stage overrides under `nane_materials/` in `assets/shaders/stages.json`. Remove material references before retiring a slot. Rebuilding with no slots detaches the generated overrides and keeps the source and binary files. Avoid reusing a number for a different program.
+
+Projects that own a `surface_shader` family or individual model stages must integrate the hook in their own compiler. Load `script = runpy.run_path(str(sdk / "scripts/compile_project_shaders.py"))`, read `slots = script["material_slots"](project)` and call `script["material_header"](project, scratch, slots)` with existing source files and a temporary include directory. Pass `-DNANE_PROJECT_MATERIALS=1` and include the temporary, project shader and SDK shader directories for every applicable model fragment variant. Publish `list(slots)` as `programs` alongside the validated binaries. The generic `--materials` command refuses to replace custom model stages.
+
+## Project shaders
+
+Use Python 3.10+ and the Vulkan SDK tools on PATH. Run the commands from the engine or installed SDK. Set the project directory to your game's actual path.
+
+```powershell
+$project = 'C:\Games\Example'
+python -B scripts/compile_project_shaders.py $project --list
+python -B scripts/compile_project_shaders.py $project --bind point_volume.frag.spv=local/volume.frag
+python -B scripts/compile_project_shaders.py $project --only point_volume.frag.spv
+python -B scripts/compile_project_shaders.py $project --check
+```
+
+The first bind creates `shaders/local/volume.frag` in the game when a matching template is available. Edit it and repeat `--only`. Supply your own source for variants that require defines. Omit the option to compile all mapped sources. The script runs `glslangValidator` and `spirv-val` before publishing the compiled set. The project keeps its sources, SPIR-V and this mapping in `assets/shaders/stages.json`.
+
+```json
+{"version":1,"stages":{"point_volume.frag.spv":"local/volume.frag.spv"}}
+```
+
+The editor and runtime resolve the selected stage first, then the selected family and finally the stock stage where available. Use `--unbind point_volume.frag.spv` to remove the mapping while keeping both project files. Ship validates the mapped entry points and exports the selected binaries. Reopen the project to recreate graphics pipelines.
+
+Keys are existing renderer stage filenames for vertex, fragment, compute, mesh or task programs. Keep the matching execution model, `main`, set and binding numbers, push constants and pipeline inputs and outputs. SPIR-V validation alone cannot prove compatibility with a host pipeline. Test it in the editor with Vulkan validation. Use a compatible renderer provider for a new pass, descriptor layout or execution model.
+
+For a whole surface family, the project can also set `surface_shader` in its manifest. The SDK lists variants in `surface_shader.hpp`. Use the surface hooks for material-specific code and `surface_layer` for selecting the response. `NANE_PROJECT_SPOT_PROFILE` enables a project-provided `project_spot_profile.glsl` on applicable variants. Keep all family variants consistent with the active SDK.

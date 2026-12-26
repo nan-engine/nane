@@ -257,6 +257,17 @@ float GameplayUpdateContext::snow_mesh_distance_m() const noexcept {
     return scene.snow_mesh_distance_m;
 }
 
+bool GameplayUpdateContext::set_runtime_light_gain(SceneNodeId id, float gain) const noexcept {
+    return renderer_bridge && renderer_bridge->set_runtime_light_gain &&
+        renderer_bridge->set_runtime_light_gain(renderer_bridge->context, id, gain);
+}
+
+bool GameplayUpdateContext::set_runtime_emitters(
+    std::span<const RuntimeEmitter> lights, float scale) const noexcept {
+    return renderer_bridge && renderer_bridge->set_runtime_emitters &&
+        renderer_bridge->set_runtime_emitters(renderer_bridge->context, lights, scale);
+}
+
 bool GameplayUpdateContext::set_runtime_lights(
     std::span<const RuntimePointLight> lights, float scale) const noexcept {
     return renderer_bridge && renderer_bridge->set_runtime_lights &&
@@ -1966,6 +1977,8 @@ void GameplaySession::stop(
         if (renderer_bridge->clear_skinned_poses != nullptr) {
             renderer_bridge->clear_skinned_poses(renderer_bridge->context);
         }
+        if (renderer_bridge->reset_runtime_light_gains)
+            renderer_bridge->reset_runtime_light_gains(renderer_bridge->context);
         if (renderer_bridge->set_runtime_lights)
             renderer_bridge->set_runtime_lights(renderer_bridge->context, {}, 0.F);
         if (renderer_bridge->set_surface_data)

@@ -345,7 +345,13 @@ int main(int argc, char** argv) {
         spot.scattering_percent = 100;
         spot.voxel_gi = false;
         expect(make_gpu_punctual_light(spot,PunctualLightType::point,world,gpu) &&
-               gpu.spot_scale_offset.w == 0.F && gpu.direction_type.w == -1.F, "direct-only point retains its type and cannot request a spot map");
+               gpu.spot_scale_offset.w > 0.F && gpu.direction_type.w == -1.F &&
+               gpu.spot_scale_offset.x > 0.F && gpu.spot_scale_offset.x < spot.range,
+               "changing a shadowed spot to a point requests a cube with a valid near plane");
+        spot.cast_shadows = false;
+        expect(make_gpu_punctual_light(spot,PunctualLightType::point,world,gpu) &&
+               gpu.spot_scale_offset.w == 0.F && gpu.direction_type.w == -1.F,
+               "a shadowless direct point requests neither cube nor spot map");
         expect(!gpu.contributes_to_voxel_gi(), "direct-only points do not invalidate voxel lighting");
         spot.voxel_gi = true;
         expect(make_gpu_punctual_light(spot, PunctualLightType::point, world, gpu) &&

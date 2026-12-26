@@ -6,6 +6,10 @@
 namespace nane {
 class WeatherAudio final {
 public:
+    static void configure_audio(AudioEngineOptions& options) {
+        options.weather_recordings = {"weather.rain.light", "weather.rain.heavy", "weather.thunder."};
+    }
+
     explicit WeatherAudio(const FramePluginServices& services) : renderer_(*services.renderer), audio_(*services.audio) {}
 
     void after_render(const PluginFrame& frame) noexcept {
