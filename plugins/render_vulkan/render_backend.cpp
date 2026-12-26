@@ -100,6 +100,10 @@ const LightingStatistics &Renderer::lighting_statistics() const noexcept {
     return state_->renderer.lighting_statistics();
 }
 
+bool Renderer::set_entity_materials(EntityMaterialBatch batch) {
+    return state_->renderer.set_entity_materials(batch);
+}
+
 bool Renderer::set_surface_data(SurfaceData map) noexcept {
     return state_->renderer.set_surface_data(map);
 }

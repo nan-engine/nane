@@ -280,3 +280,22 @@ The resulting `cooked_catalog.json` in `--cooked-dir` provides the runtime with 
   }
 }
 ```
+
+## 7. Additional runtime files for Ship
+
+If a game reads custom data directly from disk, place `ship_files.json` next to
+`project.naneproject.json`. List exact UTF-8 paths relative to `assets/`, with
+forward slashes and the same spelling and case as the files on disk.
+
+```json
+{
+  "files": ["world/map.bin", "config/mask.pgm"]
+}
+```
+
+Ship copies each listed file unchanged under the same relative path in the
+exported `assets/` directory. The list itself stays in the source project.
+Only list additional files. Managed assets such as scenes, audio, models,
+textures, shader binaries and package archives follow the existing pipeline.
+A missing file, duplicate, directory, link, invalid path or managed asset in
+the list fails the export before publication. Projects can omit this file.

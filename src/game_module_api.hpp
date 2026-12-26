@@ -2,6 +2,7 @@
 #include "nane_services.h"
 #include "nane_snow_cover.hpp"
 #include "punctual_light.hpp"
+#include "snow_mesh_settings.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -28,7 +29,7 @@ inline constexpr const char* nane_game_module_entry_symbol =
 
 [[nodiscard]] constexpr std::uint32_t nane_current_module_abi_stamp() noexcept {
     // Public scene, animation clip and gameplay runtime layouts are part of the C++ module ABI.
-    std::uint32_t stamp = 24U << 24U;
+    std::uint32_t stamp = 26U << 24U;
 #if defined(_DEBUG)
     stamp |= 1U << 0U;
 #endif
@@ -56,6 +57,14 @@ inline constexpr const char* game_lighting_preview_symbol = "nane_get_lighting_p
 using GetGameLightingPreviewFn = const GameLightingPreview* (*)() noexcept;
 
 using GameModuleInstanceId = std::uint64_t;
+
+// Optional alongside the gameplay/preview API. The host consumes the borrowed
+// snapshot immediately, before another call to the module or an unload.
+struct EntityMaterialBatch;
+// Edit supplies a borrowed scene and the optional visual preview instance
+// (zero for a material-only provider). Play supplies the game instance.
+using EntityMaterialsFn = void (*)(GameModuleInstanceId, const SceneDocument* preview, EntityMaterialBatch&) noexcept;
+inline constexpr const char* game_entity_materials_symbol = "nane_entity_materials_v1";
 
 // Optional SelectSpotShadowsFn export. The instance is the game's in Play,
 // or the V2 light preview's in Edit. The host never retains project-owned data.
@@ -92,6 +101,7 @@ struct SnowPreviewFrame {
     float dt, x, z;
     float snow, blizzard, rain;
     bool animate;
+    float mesh_distance_m = default_snow_mesh_distance_m;
 };
 struct SnowPreviewResult {
     bool map_changed{}, tile_changed{};

@@ -106,14 +106,36 @@ struct SpotDirtyRects {
     }
 };
 
+// Project a world AABB onto the lamp axes. Absolute axis weights bound all
+// eight corners even when the lamp crosses the horizon.
+inline Bounds spot_bounds(const SpotShadowSet::Light& light, const Bounds& bounds) noexcept {
+    const auto d = bounds.center - glm::vec3(light.position_range);
+    const auto e = bounds.extent;
+    return {{glm::dot(light.right,d), glm::dot(light.up,d), glm::dot(light.axis,d)},
+            {glm::dot(glm::abs(light.right),e), glm::dot(glm::abs(light.up),e), glm::dot(glm::abs(light.axis),e)}};
+}
+
+inline bool intersects_spot(const SpotShadowSet::Light& light, const Bounds& bounds) noexcept {
+    const auto gap = glm::max(glm::abs(bounds.center-glm::vec3(light.position_range))-bounds.extent, glm::vec3(0));
+    const float range = light.position_range.w;
+    if (glm::dot(gap,gap) > range*range) return false;
+    const auto box = spot_bounds(light,bounds);
+    const auto d = box.center, e = box.extent;
+    const float far_z = std::min(range,d.z+e.z);
+    if (far_z < .04F || d.z-e.z > range) return false;
+    const auto lateral = glm::max(glm::abs(glm::vec2(d))-glm::vec2(e),glm::vec2(0));
+    const float width = far_z * light.slope;
+    return glm::dot(lateral,lateral) <= width*width;
+}
+
 // Conservative projection of a world AABB. Match the positive viewport and
 // reverse-Z near plane in spot_shadow.vert. Include a pixel for edge rounding.
 inline SpotRegion spot_region(const SpotShadowSet::Light& light, const Bounds& bounds, unsigned edge) noexcept {
-    const auto d = bounds.center - glm::vec3(light.position_range);
-    const auto e = bounds.extent;
-    const float far_z = -d.y + e.y;
+    const auto box = spot_bounds(light,bounds);
+    const auto d = box.center, e = box.extent;
+    const float far_z = d.z + e.z;
     if (far_z < .04F) return {};
-    const float near_z = std::max(.04F, -d.y - e.y);
+    const float near_z = std::max(.04F, d.z - e.z);
     const float near_scale = 1.F/(near_z * light.slope), far_scale = 1.F/(far_z * light.slope);
     const auto pixel = [edge](float t) {
         return (std::clamp(t, -1.F, 1.F) + 1.F) * (.5F * float(edge));
@@ -124,8 +146,8 @@ inline SpotRegion spot_region(const SpotShadowSet::Light& light, const Bounds& b
     const auto hi = [&](float x) {
         return static_cast<unsigned>(std::min(float(edge), pixel(x * (x > 0 ? near_scale : far_scale)) + 2.F));
     };
-    if (std::abs(d.x)-e.x > far_z*light.slope || std::abs(d.z)-e.z > far_z*light.slope) return {};
-    return {lo(d.x-e.x),lo(d.z-e.z),hi(d.x+e.x),hi(d.z+e.z)};
+    if (std::abs(d.x)-e.x > far_z*light.slope || std::abs(d.y)-e.y > far_z*light.slope) return {};
+    return {lo(d.x-e.x),lo(d.y-e.y),hi(d.x+e.x),hi(d.y+e.y)};
 }
 
 // All history belongs to a single fenced image. Compare actual draw records,
@@ -156,8 +178,7 @@ struct SpotDepthCache {
         for (unsigned i=0; i<spots.count; ++i) {
             const auto& a = spots.lights[i];
             const auto& b = previous.lights[i];
-            regions[i] = reset || i >= previous.count || a.index != b.index ||
-                a.position_range != b.position_range || a.slope != b.slope
+            regions[i] = reset || i >= previous.count || !a.same_projection(b)
                 ? SpotRegion{0,0,edge,edge} : SpotRegion{};
         }
         const auto dirty = [&](const Bounds& bounds) {
@@ -193,8 +214,7 @@ struct SpotDepthCache {
         for (unsigned i = 0; i < spots.count; ++i) {
             const auto& a = spots.lights[i];
             const auto& b = previous.lights[i];
-            if (reset || i >= previous.count || a.index != b.index ||
-                a.position_range != b.position_range || a.slope != b.slope) {
+            if (reset || i >= previous.count || !a.same_projection(b)) {
                 dirty_rects[i].set_full(edge);
             } else {
                 dirty_rects[i].clear();

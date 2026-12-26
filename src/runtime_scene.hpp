@@ -1,5 +1,6 @@
 #pragma once
 #include "foliage_alpha.hpp"
+#include "snow_mesh_settings.hpp"
 #include "model_lod_limits.hpp"
 
 #include "scene_document.hpp"
@@ -76,6 +77,7 @@ struct VisibilitySettings {
     float cluster_error_pixels = 1.0F;
     float impostor_diameter_pixels = default_impostor_diameter_pixels;
     FoliageAlphaSettings foliage_alpha{};
+    float snow_mesh_distance_m = default_snow_mesh_distance_m;
 };
 struct VisibilityStatistics {
     std::uint32_t submitted = 0, visible = 0, frustum_rejected = 0, occlusion_rejected = 0;

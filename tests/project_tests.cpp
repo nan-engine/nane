@@ -622,7 +622,29 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     REQUIRE(!nane::ship_project(project, destination, shipped, error));
     REQUIRE(!std::filesystem::exists(destination));
     write_bytes_file(vertex, read_binary_file(*bin / "shaders/snow_terrain.vert.spv"));
+    const auto ship_files = project / "ship_files.json";
+    const std::array<std::uint8_t, 4> payload{0U, 255U, 10U, 13U};
+    write_bytes_file(project / "assets/world/map.bin", payload);
+    write_bytes_file(project / "assets/world/unused.bin", payload);
+    write_bytes_file(project / "assets/old.NANEPAK", payload);
+    write_text_file(project / "assets/config/mask.pgm", "P2\n1 1\n255\n123\n");
+    for (const auto* invalid : {
+             R"({"files":"world/map.bin"})", R"({"files":[1]})",
+             R"({"files":["../game/private.cpp"]})", R"({"files":["world/missing.bin"]})",
+             R"({"files":["world/map.bin","world/map.bin"]})",
+             R"({"files":["old.NANEPAK"]})",
+             R"({"files":["config/cast.json"]})"}) {
+        write_text_file(ship_files, invalid);
+        REQUIRE(!nane::ship_project(project, destination, shipped, error));
+        REQUIRE_MSG(error.find("ship_files.json") != std::string::npos, error);
+        REQUIRE(!std::filesystem::exists(destination));
+    }
+    write_text_file(ship_files, R"({"files":["world/map.bin","config/mask.pgm"]})");
     REQUIRE_MSG(nane::ship_project(project, destination, shipped, error), error);
+    for (const auto* file : {"assets/world/map.bin", "assets/config/mask.pgm"})
+        REQUIRE(read_binary_file(project / file) == read_binary_file(destination / file));
+    REQUIRE(!std::filesystem::exists(destination / "assets/world/unused.bin"));
+    REQUIRE(!std::filesystem::exists(destination / "ship_files.json"));
     for (const auto variant : nane::surface_shader_files)
         REQUIRE(read_binary_file(destination / surfaces / variant) ==
                 read_binary_file(project / surfaces / variant));

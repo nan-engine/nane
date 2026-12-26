@@ -80,6 +80,7 @@ constexpr auto runtime_tool_names = std::to_array<std::string_view>({
     "render.set_impostors",
     "render.set_spherical_impostors",
     "render.set_foliage_alpha",
+    "render.set_snow_mesh",
     "test.set_roof",
     "render.set_present_mode",
     "window.set_fullscreen",
@@ -113,6 +114,7 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "render.set_impostors",
     "render.set_spherical_impostors",
     "render.set_foliage_alpha",
+    "render.set_snow_mesh",
     "editor.get_state",
     "editor.renderer.set_geometry_lod",
     "editor.selection.set",
@@ -488,6 +490,16 @@ void append_weather_tools(Json& tools) {
         false, false, true);
 }
 
+[[nodiscard]] Json snow_mesh_tool() {
+    return tool_definition(
+        "render.set_snow_mesh", "Set snow mesh distance",
+        "Set the total width in metres of the recalculated detailed snow geometry mesh (default 72 m, +/-36 m from camera/player).",
+        object_schema(Json{{"distance_m", {{"type", "number"},
+                                            {"minimum", min_snow_mesh_distance_m},
+                                            {"maximum", max_snow_mesh_distance_m}}}}, Json::array({"distance_m"})),
+        false, false, true);
+}
+
 [[nodiscard]] Json impostors_tool() {
     return tool_definition("render.set_impostors", "Set impostor type and diagnostics",
         "Select a baked representation and configure its projected switch diameter or temporary diagnostic view.",
@@ -556,6 +568,7 @@ void append_performance_tools(Json& tools) {
     tools.push_back(impostors_tool());
     tools.push_back(spherical_impostors_tool());
     tools.push_back(foliage_alpha_tool());
+    tools.push_back(snow_mesh_tool());
     tools.push_back(tool_definition("render.set_mesh_shaders", "Toggle mesh shaders",
         "Switch a provisioned vegetation/terrain mesh path on or off for this session.",
         object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
@@ -922,6 +935,7 @@ void append_performance_tools(Json& tools) {
     tools.push_back(impostors_tool());
     tools.push_back(spherical_impostors_tool());
     tools.push_back(foliage_alpha_tool());
+    tools.push_back(snow_mesh_tool());
     tools.push_back(tool_definition("render.set_mesh_shaders", "Toggle mesh shaders",
         "Switch a provisioned vegetation/terrain mesh path on or off for this session.",
         object_schema(Json{{"enabled", {{"type","boolean"}}}}, Json::array({"enabled"})), false, false, true));
@@ -1231,6 +1245,7 @@ void append_performance_tools(Json& tools) {
                 {"light_color", light_color_schema},
                 {"affect_gi", Json{{"type","boolean"}}},
                 {"cast_shadows", Json{{"type","boolean"}}},
+                {"scattering_percent", Json{{"type","integer"},{"minimum",0},{"maximum",100}}},
                 {"intensity_candela", Json{{"type", "number"}, {"minimum", 0.0},
                                               {"maximum", 1'000'000.0}}},
                 {"light_range", Json{{"type", "number"}, {"minimum", 0.05},
@@ -1275,6 +1290,7 @@ void append_performance_tools(Json& tools) {
             {"light_color", light_color_schema},
             {"affect_gi", Json{{"type","boolean"}}},
             {"cast_shadows", Json{{"type","boolean"}}},
+            {"scattering_percent", Json{{"type","integer"},{"minimum",0},{"maximum",100}}},
             {"intensity_candela", Json{{"type", "number"}, {"minimum", 0.0},
                                           {"maximum", 1'000'000.0}}},
             {"light_range", Json{{"type", "number"}, {"minimum", 0.05},
@@ -2149,6 +2165,15 @@ void append_performance_tools(Json& tools) {
     };
     if (!flag("affect_gi",command.light.voxel_gi,McpCommand::edit_light_gi) ||
         !flag("cast_shadows",command.light.cast_shadows,McpCommand::edit_spot_shadow)) return false;
+    if (arguments.contains("scattering_percent")) {
+        const auto& gain = arguments["scattering_percent"];
+        if (!gain.is_number_integer() || gain < 0 || gain > 100) {
+            error = "scattering_percent must be an integer from 0 to 100";
+            return false;
+        }
+        command.light.scattering_percent = gain.get<std::uint8_t>();
+        command.edit_mask |= McpCommand::edit_spot_scattering;
+    }
     if (arguments.contains("light_color")) {
         glm::vec3 color{};
         if (!parse_vec3(arguments, "light_color", color) ||
@@ -4796,7 +4821,7 @@ void append_performance_tools(Json& tools) {
                 "metallic", "roughness", "ambient_occlusion", "ior", "model",
                 "subsurface_profile", "subsurface_strength",
                 "light_color", "intensity_candela", "light_range", "affect_gi", "cast_shadows",
-                "inner_cone_degrees", "outer_cone_degrees"})) {
+                "inner_cone_degrees", "outer_cone_degrees", "scattering_percent"})) {
             error = "create_node contains an unknown argument";
             return false;
         }
@@ -4856,7 +4881,7 @@ void append_performance_tools(Json& tools) {
                 "roughness", "ambient_occlusion", "ior", "model",
                 "subsurface_profile", "subsurface_strength",
                 "light_color", "intensity_candela", "light_range", "affect_gi", "cast_shadows",
-                "inner_cone_degrees", "outer_cone_degrees"}) ||
+                "inner_cone_degrees", "outer_cone_degrees", "scattering_percent"}) ||
             !arguments.contains("id") ||
             !parse_node_handle(arguments["id"], command.node_id)) {
             error = "update_node requires a valid id and known patch fields";
@@ -5228,6 +5253,20 @@ void append_performance_tools(Json& tools) {
         }
         command.type = McpCommandType::render_set_foliage_alpha;
         command.foliage_alpha_mode = *mode;
+        return true;
+    }
+    if (name == "render.set_snow_mesh") {
+        if (!only_keys(arguments, {"distance_m"})) {
+            error = "Expected distance_m between 36 and 600 meters";
+            return false;
+        }
+        const auto distance = get_finite_float(arguments, "distance_m", min_snow_mesh_distance_m, max_snow_mesh_distance_m);
+        if (!distance) {
+            error = "distance_m must be between 36 and 600 meters";
+            return false;
+        }
+        command.type = McpCommandType::render_set_snow_mesh;
+        command.snow_mesh_distance_m = *distance;
         return true;
     }
     if (name == "render.set_impostors") {

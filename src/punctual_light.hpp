@@ -86,6 +86,8 @@ struct PunctualLight {
     bool night_only = false;
     bool cast_shadows = false; // Project-visible tag for spot shadow selection.
     bool voxel_gi = true;
+    // Fraction of the weather volume response, independent of surface light.
+    std::uint8_t scattering_percent = 100;
 
     friend bool operator==(const PunctualLight&, const PunctualLight&) = default;
 };
@@ -95,8 +97,11 @@ struct alignas(16) GpuPunctualLight {
     glm::vec4 position_range{};
     // W > 0.5 always means spot. Values outside [0,1] opt out of indirect
     // lighting without changing the direct shader or the std430 layout.
-    static constexpr float type_tag(bool spot, bool indirect) noexcept {
-        return spot ? (indirect ? 1.F : 2.F) : (indirect ? 0.F : -1.F);
+    // Spot tags [0.75,1] and [1.75,2] preserve the type and GI tests in
+    // existing shaders. Only point_volume.vert decodes the fractional gain.
+    static constexpr float type_tag(bool spot, bool indirect, std::uint8_t scattering_percent = 100) noexcept {
+        if (!spot) return indirect ? 0.F : -1.F;
+        return (indirect ? .75F : 1.75F) + float(scattering_percent) / 400.F;
     }
     // XYZ is the normalized world direction.
     glm::vec4 direction_type{};

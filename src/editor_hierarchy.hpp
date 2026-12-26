@@ -4,6 +4,22 @@
 
 namespace nane {
 
+// RMB also controls the fly camera. A drag stays cancelled even if the
+// pointer comes back to the original pixel before release.
+[[nodiscard]] inline bool viewport_context_click(bool& pressed, bool over_scene) {
+    constexpr auto button = ImGuiMouseButton_Right;
+    if (ImGui::IsMouseClicked(button)) pressed = over_scene;
+    if (!over_scene || ImGui::IsMouseDragging(button)) pressed = false;
+    // A fast drag can move and release between two UI frames.
+    const auto& io = ImGui::GetIO();
+    const float dx = io.MousePos.x - io.MouseClickedPos[button].x;
+    const float dy = io.MousePos.y - io.MouseClickedPos[button].y;
+    const bool click = pressed && ImGui::IsMouseReleased(button) &&
+                       dx * dx + dy * dy < io.MouseDragThreshold * io.MouseDragThreshold;
+    if (!ImGui::IsMouseDown(button)) pressed = false;
+    return click;
+}
+
 struct HierarchyRowInput {
     bool selected;
     bool expansion_toggled;

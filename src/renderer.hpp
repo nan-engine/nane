@@ -1,6 +1,7 @@
 #pragma once
 #include "scene_draw_capacity.hpp"
 #include "project_surface.hpp"
+#include "entity_material.hpp"
 #include "mesh_shader_mode.hpp"
 
 #include "asset_preparation.hpp"
@@ -72,6 +73,7 @@ struct ViewportPick {
     std::uint64_t document{}, revision{}, selection_epoch{}, token{};
     SceneNodeId restrict_to{};
     bool extend{};
+    bool context_menu{};
     std::optional<ScenePick> result{};
 };
 
@@ -143,6 +145,7 @@ public:
     [[nodiscard]] const LightingStatistics &lighting_statistics() const noexcept;
     [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept;
     [[nodiscard]] bool set_surface_data(SurfaceData map) noexcept;
+    [[nodiscard]] bool set_entity_materials(EntityMaterialBatch batch);
     [[nodiscard]] bool set_snow_tile(SnowTile tile) noexcept;
     [[nodiscard]] std::uint32_t local_light_count() const noexcept;
     [[nodiscard]] bool set_local_light_backend(LocalLightBackend backend) noexcept;

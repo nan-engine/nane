@@ -48,6 +48,7 @@ enum class McpCommandType : std::uint8_t {
     render_set_impostors,
     render_set_spherical_impostors,
     render_set_foliage_alpha,
+    render_set_snow_mesh,
     test_set_roof,
     render_set_present_mode,
     window_set_fullscreen,
@@ -312,6 +313,7 @@ struct McpCommand {
     static constexpr std::uint32_t edit_subsurface_strength = 1U << 18U;
     static constexpr std::uint32_t edit_light_gi = 1U << 19U;
     static constexpr std::uint32_t edit_spot_shadow = 1U << 20U;
+    static constexpr std::uint32_t edit_spot_scattering = 1U << 21U;
 
     std::uint64_t token = 0;
     McpCommandType type = McpCommandType::debug_get_state;
@@ -334,6 +336,7 @@ struct McpCommand {
     std::optional<float> impostor_diameter_pixels{};
     FoliageAlphaMode foliage_alpha_mode = FoliageAlphaMode::always;
     std::optional<float> foliage_alpha_distance_m{};
+    float snow_mesh_distance_m = default_snow_mesh_distance_m;
     bool enabled = false;
     bool include_model_draws = false;
     LightingSettings lighting{};

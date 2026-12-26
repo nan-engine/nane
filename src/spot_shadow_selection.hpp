@@ -1,6 +1,7 @@
 #pragma once
 
 #include "punctual_light.hpp"
+#include <glm/geometric.hpp>
 #include <algorithm>
 #include <array>
 #include <bitset>
@@ -17,6 +18,20 @@ struct SpotShadowSet {
         unsigned index{};
         glm::vec4 position_range{};
         float slope{};
+        glm::vec3 axis{0,-1,0}, right{1,0,0}, up{0,0,1};
+
+        // Keep the original XZ projection for downlights. The same basis is
+        // used in spot_depth.glsl for depth generation and receiver lookup.
+        void orient(glm::vec3 direction) noexcept {
+            axis = direction;
+            const auto reference = std::abs(axis.z)<.95F ? glm::vec3(0,0,1) : glm::vec3(0,1,0);
+            right = glm::normalize(glm::cross(reference, axis));
+            up = glm::cross(axis, right);
+        }
+        bool same_projection(const Light& other) const noexcept {
+            return index == other.index && position_range == other.position_range &&
+                   slope == other.slope && axis == other.axis;
+        }
     };
     std::array<Light, maximum_local_lights> lights{};
     unsigned count = 0;
@@ -35,7 +50,7 @@ struct SpotShadowSet {
     }
 };
 
-// The backend only exposes active lights representable by its vertical
+// The backend only exposes active lights representable by its perspective
 // projection. The project owns inclusion, priority and the requested count.
 struct SpotShadowRequests {
     std::array<SpotShadowCandidate, maximum_local_lights> candidates{};
@@ -66,7 +81,7 @@ struct SpotShadowRequests {
         for (unsigned i = 0; i < lights.size(); ++i) {
             const auto& l = lights[i];
             const auto params = l.spot_scale_offset;
-            if (l.direction_type.w <= .5F || l.direction_type.y > -.99999F || params.x <= 0 ||
+            if (l.direction_type.w <= .5F || params.x <= 0 ||
                 l.color_intensity.w <= 0 || (!night && params.z > .5F)) continue;
             const float cosine = -params.y / params.x;
             if (!(cosine >= .35F && cosine <= .9999F)) continue;
@@ -92,6 +107,8 @@ struct SpotShadowRequests {
             if (index >= count || seen[index]) continue;
             seen[index] = true;
             selected.lights[selected.count++] = projections[index];
+            auto& lamp = selected.lights[selected.count-1];
+            lamp.orient(glm::vec3(lights[lamp.index].direction_type));
         }
     }
 };

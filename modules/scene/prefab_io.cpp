@@ -922,6 +922,8 @@ bool save_prefab_file(
                 if (!node.light.voxel_gi) encoded["light"]["voxel_gi"] = false;
                 if (node.kind == SceneNodeKind::spot_light) {
                     if (node.light.cast_shadows) encoded["light"]["cast_shadows"] = true;
+                    if (node.light.scattering_percent != 100)
+                        encoded["light"]["scattering_percent"] = node.light.scattering_percent;
                     encoded["light"]["inner_cone_degrees"] =
                         node.light.inner_cone_degrees;
                     encoded["light"]["outer_cone_degrees"] =
@@ -932,8 +934,9 @@ bool save_prefab_file(
                 record.audio_listener || record.reverb_zone ||
                 record.animator || record.gameplay || record.ui_marker ||
                 record.spline || record.nav_obstacle ||
-                record.off_mesh_link || record.npc_ai) {
+                record.off_mesh_link || record.npc_ai || node.project_components) {
                 Json components = Json::object();
+                if (node.project_components) components["project"] = *node.project_components;
                 if (record.collider) {
                     components["collider"] = collider_json(*record.collider);
                 }
@@ -1348,6 +1351,14 @@ bool instantiate_prefab_file(
                     }
                     light.cast_shadows = lj[shadow_key].get<bool>();
                 }
+                if (lj.contains("scattering_percent")) {
+                    const auto& gain = lj["scattering_percent"];
+                    if (!is_spot || !gain.is_number_integer() || gain < 0 || gain > 100) {
+                        error = "Spot scattering_percent must be an integer from 0 to 100.";
+                        return false;
+                    }
+                    light.scattering_percent = gain.get<std::uint8_t>();
+                }
                 if (lj.contains("night_only")) {
                     if (!lj["night_only"].is_boolean()) {
                         error = "Prefab light night_only must be boolean.";
@@ -1392,13 +1403,19 @@ bool instantiate_prefab_file(
             std::optional<NavObstacleComponent> nav_obstacle{};
             std::optional<OffMeshLinkComponent> off_mesh_link{};
             std::optional<NpcAiComponent> npc_ai{};
+            std::shared_ptr<const Json> project_components;
             if (encoded.contains("components")) {
                 const Json& comps = encoded["components"];
                 if (!comps.is_object()) {
                     error = "Prefab node components must be an object.";
                     return false;
                 }
+                if (!component_json::read_project_components(comps, project_components)) {
+                    error = "Invalid project component properties.";
+                    return false;
+                }
                 for (const auto& [ckey, _] : comps.items()) {
+                    if (ckey == "project") continue;
                     if (ckey != "collider" && ckey != "rigid_body" &&
                         ckey != "audio_source" && ckey != "audio_listener" &&
                         ckey != "reverb_zone" && ckey != "animator" &&
@@ -1536,6 +1553,7 @@ bool instantiate_prefab_file(
                     .kind = *kind,
                     .visible = encoded["visible"].get<bool>(),
                     .expanded = encoded["expanded"].get<bool>(),
+                    .project_components = std::move(project_components),
                 },
                 .collider = collider,
                 .rigid_body = rigid_body,
@@ -1849,6 +1867,7 @@ bool instantiate_prefab_file(
         }
     };
     for (std::size_t idx = 0U; idx < created.size(); ++idx) {
+        component_json::remap_project_entities(scene.node(created[idx])->get().project_components,remap_prefab_uuid);
         if (const auto oml_opt = scene.off_mesh_link_mut(created[idx])) {
             remap_prefab_uuid(oml_opt->get().target_node_uuid);
         }

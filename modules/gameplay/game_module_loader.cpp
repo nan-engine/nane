@@ -159,6 +159,7 @@ LoadedGameModule::LoadedGameModule(LoadedGameModule&& other) noexcept
       dynamic_preview_(std::exchange(other.dynamic_preview_, nullptr)),
       lighting_id_(std::exchange(other.lighting_id_, 0U)),
       editor_service_(std::exchange(other.editor_service_, nullptr)),
+      materials_(std::exchange(other.materials_, nullptr)),
       select_spots_(std::exchange(other.select_spots_, nullptr)),
       spot_visibility_(std::exchange(other.spot_visibility_, nullptr)),
       snow_(std::exchange(other.snow_, nullptr)),
@@ -179,6 +180,7 @@ LoadedGameModule& LoadedGameModule::operator=(
         dynamic_preview_ = std::exchange(other.dynamic_preview_, nullptr);
         lighting_id_ = std::exchange(other.lighting_id_, 0U);
         editor_service_ = std::exchange(other.editor_service_, nullptr);
+        materials_ = std::exchange(other.materials_, nullptr);
         select_spots_ = std::exchange(other.select_spots_, nullptr);
         spot_visibility_ = std::exchange(other.spot_visibility_, nullptr);
         snow_ = std::exchange(other.snow_, nullptr);
@@ -240,10 +242,17 @@ std::span<const SnowControl> LoadedGameModule::snow_controls() const noexcept {
     return provider->controls;
 }
 
-bool LoadedGameModule::load_editor_preview(const std::filesystem::path& dll_path, bool lights, bool snow, std::string& error) {
+bool LoadedGameModule::load_editor_preview(const std::filesystem::path& dll_path, bool lights, bool snow,
+                                          std::string& error, bool materials) {
     unload();
     error.clear();
     if (!open(dll_path, true, error)) return false;
+    if (!materials) materials_ = nullptr;
+    else if (!materials_) {
+        unload();
+        error = "Project game module has no entity material provider.";
+        return false;
+    }
     const auto find = [&](const char* name) noexcept {
 #if defined(_WIN32)
         return GetProcAddress(static_cast<HMODULE>(library_handle_), name);
@@ -275,7 +284,7 @@ bool LoadedGameModule::load_editor_preview(const std::filesystem::path& dll_path
         if (!snow_id_) {
             snow_ = nullptr;
             error = "Project game module has no compatible snow preview export.";
-            if (!preview_ && !lighting_id_) unload();
+            if (!preview_ && !lighting_id_ && !materials_ && !editor_service_) unload();
             return false;
         }
     }
@@ -440,10 +449,12 @@ bool LoadedGameModule::open(
 
 #if defined(_WIN32)
     editor_service_ = reinterpret_cast<NaneEditorServiceAtV1>(GetProcAddress(lib.get(), NANE_EDITOR_SERVICE_SYMBOL));
+    materials_ = reinterpret_cast<EntityMaterialsFn>(GetProcAddress(lib.get(), game_entity_materials_symbol));
     select_spots_ = reinterpret_cast<SelectSpotShadowsFn>(GetProcAddress(lib.get(), game_spot_shadow_symbol));
     spot_visibility_ = reinterpret_cast<SpotVisibilityFn>(GetProcAddress(lib.get(), game_spot_visibility_symbol));
 #else
     editor_service_ = reinterpret_cast<NaneEditorServiceAtV1>(::dlsym(lib.get(), NANE_EDITOR_SERVICE_SYMBOL));
+    materials_ = reinterpret_cast<EntityMaterialsFn>(::dlsym(lib.get(), game_entity_materials_symbol));
     select_spots_ = reinterpret_cast<SelectSpotShadowsFn>(::dlsym(lib.get(), game_spot_shadow_symbol));
     spot_visibility_ = reinterpret_cast<SpotVisibilityFn>(::dlsym(lib.get(), game_spot_visibility_symbol));
 #endif
@@ -463,6 +474,7 @@ void LoadedGameModule::unload(GameplaySession* const session) noexcept {
     }
     bound_session_ = nullptr;
     editor_service_ = nullptr;
+    materials_ = nullptr;
     select_spots_ = nullptr;
     spot_visibility_ = nullptr;
     if (api_ != nullptr && instance_id_ != 0U && api_->destroy_instance != nullptr) {

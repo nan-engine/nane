@@ -1224,6 +1224,20 @@ bool save_project_manifest(
         }
         encoded["editor_light_preview"] = true;
     }
+    if (manifest.editor_components) {
+        if (manifest.game_module.empty()) {
+            error = "Editor component registration requires a game module.";
+            return false;
+        }
+        encoded["editor_components"] = true;
+    }
+    if (manifest.editor_material_preview) {
+        if (manifest.game_module.empty()) {
+            error = "Editor material preview requires a game module.";
+            return false;
+        }
+        encoded["editor_material_preview"] = true;
+    }
     if (manifest.editor_snow_preview) {
         if (manifest.game_module.empty()) {
             error = "Editor snow preview requires a game module.";
@@ -1458,6 +1472,20 @@ bool load_project_manifest(
             return false;
         }
         parsed.editor_light_preview = flag->get<bool>();
+    }
+    if (const auto flag = root.find("editor_components"); flag != root.end()) {
+        if (!flag->is_boolean() || (flag->get<bool>() && parsed.game_module.empty())) {
+            error = "editor_components must be a boolean and requires a game module when enabled.";
+            return false;
+        }
+        parsed.editor_components = flag->get<bool>();
+    }
+    if (const auto flag = root.find("editor_material_preview"); flag != root.end()) {
+        if (!flag->is_boolean() || (flag->get<bool>() && parsed.game_module.empty())) {
+            error = "editor_material_preview must be a boolean and requires a game module when enabled.";
+            return false;
+        }
+        parsed.editor_material_preview = flag->get<bool>();
     }
     if (const auto flag = root.find("editor_snow_preview"); flag != root.end()) {
         if (!flag->is_boolean() || (flag->get<bool>() && parsed.game_module.empty())) {

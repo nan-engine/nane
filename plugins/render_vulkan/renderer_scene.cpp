@@ -47,6 +47,69 @@ bool VulkanRenderer::set_snow_tile(SnowTile tile) noexcept {
     return true;
 }
 
+bool VulkanRenderer::set_entity_materials(EntityMaterialBatch batch) {
+    auto& words = entity_material_words_;
+    const auto clear = [&] {
+        if (words.size() > 1) {
+            words.resize(1);
+            words.front() = 0;
+            ++entity_material_revision_;
+        }
+        submitted_material_revision_ = 0;
+    };
+    if (batch.entries.empty()) {
+        clear();
+        return true;
+    }
+#if !NANE_EDITOR_ENABLED
+    return false;
+#else
+    if (batch.revision && batch.revision == submitted_material_revision_) return true;
+    const auto reject = [&] { clear(); return false; };
+    if (!context_ || batch.entries.size() > max_scene_nodes) return reject();
+    // The table is indexed by stable node handles, never by visibility order.
+    // Word offsets keep the project payload independent of C++ vector alignment.
+    constexpr std::size_t record_words = 9;
+    const auto limit = context_->properties().limits.maxStorageBufferRange / sizeof(std::uint32_t);
+    std::size_t size = 1;
+    std::uint32_t extent = 0;
+    for (const auto& entry : batch.entries) {
+        if (!entry.entity || entry.entity.index >= max_scene_nodes) return reject();
+        // Streaming can retire a node before its producer updates. A stale
+        // generation must neither affect the new occupant nor hide its peers.
+        if (!runtime_transforms_.contains(entry.entity)) continue;
+        if (size + record_words > limit || entry.values.size() > limit - size - record_words) return reject();
+        extent = std::max(extent, entry.entity.index + 1U);
+        size += record_words + entry.values.size();
+    }
+    if (extent > limit - size) return reject();
+    words.resize(size + extent);
+    words[0] = extent;
+    std::fill_n(words.begin() + 1, extent, 0U);
+    std::size_t cursor = 1U + extent;
+    for (const auto& entry : batch.entries) {
+        if (!runtime_transforms_.contains(entry.entity)) continue;
+        auto& offset = words[entry.entity.index + 1U];
+        if (offset) return reject(); // duplicate entity in one snapshot
+        offset = static_cast<std::uint32_t>(cursor);
+        for (const float factor : {entry.base_color.r, entry.base_color.g, entry.base_color.b, entry.roughness,
+                                   entry.emission.r, entry.emission.g, entry.emission.b, entry.metallic}) {
+            if (!std::isfinite(factor) || factor < 0.F || factor > 65504.F) return reject();
+            words[cursor++] = std::bit_cast<std::uint32_t>(factor);
+        }
+        words[cursor++] = static_cast<std::uint32_t>(entry.values.size());
+        for (const float value : entry.values) {
+            if (!std::isfinite(value)) return reject();
+            words[cursor++] = std::bit_cast<std::uint32_t>(value);
+        }
+    }
+    assert(cursor == words.size());
+    ++entity_material_revision_;
+    submitted_material_revision_ = batch.revision;
+    return true;
+#endif
+}
+
 bool VulkanRenderer::set_surface_data(SurfaceData data) noexcept {
     if (!data.valid() || data.header.size() + data.tail.size() > surface_data_.size()) return false;
     if (data.header.empty()) {
@@ -214,6 +277,8 @@ void VulkanRenderer::set_visibility_settings(VisibilitySettings settings) noexce
         settings.impostor_diameter_pixels = default_impostor_diameter_pixels;
     if (!valid_foliage_alpha_distance(settings.foliage_alpha.distance_m))
         settings.foliage_alpha.distance_m = FoliageAlphaSettings{}.distance_m;
+    if (!valid_snow_mesh_distance(settings.snow_mesh_distance_m))
+        settings.snow_mesh_distance_m = default_snow_mesh_distance_m;
     settings.impostor_type = effective_impostor_type(settings.impostor_type, settings.spherical_impostors);
     settings.spherical_impostors = settings.impostor_type == ImpostorType::spherical;
     if (settings.impostor_type != visibility_settings_.impostor_type) {
@@ -853,7 +918,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
             scene_packet_.push_back({current, previous});
             // Stable source index survives visibility/LOD compaction. The
             // material's reserved GPU lane is not part of authored factors.
-            scene_packet_.back().current.material.reserved = static_cast<float>(id ? id.index : i);
+            scene_packet_.back().current.material.reserved = material_instance_key(id, i);
         }
         ++source_packet_revision_;
     }

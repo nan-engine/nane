@@ -30,6 +30,8 @@ For a renderer comparison, set one of these environment variables to `0` before 
 
 | Action | Control |
 | --- | --- |
+| Show a scene object in the tree | In Edit mode, right-click the object in Scene View without dragging. Choose **Показать в иерархии сцены** to leave fullscreen, activate Scene Hierarchy, clear its search, expand the parent folders and scroll to the selected row. The other commands match the hierarchy row menu. |
+| Locate a model file | Right-click a model or vegetation layer in Scene View or Scene Hierarchy and choose **Показать в ассетах**. Assets opens the containing folder and selects the file in either tile or list view. Objects without a model file have this command disabled. |
 | Fly around Scene View | Hold the right mouse button and use WASD. E/Q move vertically. Shift accelerates. |
 | Adjust flight speed | Drag **Camera speed** in the Scene View toolbar, or open its options menu in a narrow view. The slider ranges from 0.1× to 100×. At 1× the camera moves at 6 m/s. Shift multiplies the selected speed by four. The editor remembers the setting per project. |
 | Fill the screen with the rendered scene | F11 toggles fullscreen Scene View. In Edit mode, click or Shift-click objects and use the gizmo with W, E or R. Press F11 again to restore the editor layout. |

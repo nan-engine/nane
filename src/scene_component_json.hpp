@@ -1,17 +1,58 @@
 #pragma once
 
 #include "scene_components.hpp"
+#include "scene_uuid.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <string>
 #include <string_view>
 
 namespace nane::component_json {
 
 using Json = nlohmann::json;
+
+// Component schemas belong to providers. Keep even unregistered types and
+// unknown fields intact when the scene is opened with a different module.
+inline bool read_project_components(const Json& components, std::shared_ptr<const Json>& out) {
+    const auto p = components.find("project");
+    if (p == components.end()) return true;
+    if (!p->is_object()) return false;
+    for (const auto& [type, properties] : p->items())
+        if (type.empty() || !properties.is_object()) return false;
+    if (!p->empty()) out = std::make_shared<const Json>(*p);
+    return true;
+}
+
+// Tagged handles are distinct from ordinary strings, even when a text
+// property happens to contain a UUID. Only remap references inside the copy.
+template<class Remap>
+inline void remap_project_entities(std::shared_ptr<const Json>& data, Remap remap) {
+    if (!data || data->empty()) return;
+    auto copy = *data;
+    bool changed = false;
+    const auto visit = [&](auto& self, Json& value) -> void {
+        if (!value.is_structured()) return;
+        if (value.is_object() && value.size() == 1 && value.contains("$entity") && value["$entity"].is_string()) {
+            auto& text = value["$entity"].get_ref<std::string&>();
+            if (auto id = parse_scene_uuid(text)) {
+                const auto original = *id;
+                remap(*id);
+                if (original != *id) {
+                    text = format_scene_uuid(*id);
+                    changed = true;
+                }
+            }
+            return;
+        }
+        for (auto& child : value) self(self,child);
+    };
+    visit(visit,copy);
+    if (changed) data = std::make_shared<const Json>(std::move(copy));
+}
 
 [[nodiscard]] inline bool read_bounded_float(
     const Json& source,

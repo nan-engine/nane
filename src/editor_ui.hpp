@@ -214,7 +214,8 @@ public:
     void update_selection_highlight(const SceneDocument& scene, Renderer& renderer) const;
     void pick_node(SceneDocument& scene, SceneNodeId id, bool extend);
     [[nodiscard]] bool request_viewport_pick(const SceneDocument& scene, Renderer& renderer, glm::vec2 uv,
-                                             bool extend, SceneNodeId restrict_to = {}, std::uint64_t token = 0) const;
+                                             bool extend, SceneNodeId restrict_to = {}, std::uint64_t token = 0,
+                                             bool context_menu = false) const;
     [[nodiscard]] bool apply_viewport_pick(SceneDocument& scene, const ViewportPick& pick);
     [[nodiscard]] bool select_node(
         SceneDocument& scene,
@@ -265,6 +266,7 @@ public:
         const SceneDocument& scene) const noexcept;
     void checkpoint_scene(const SceneDocument& scene);
     void commit_foliage_alpha(SceneDocument& scene, FoliageAlphaSettings settings);
+    void commit_snow_mesh_distance(SceneDocument& scene, float distance_m);
     void commit_tree_impostors(SceneDocument& scene, const VisibilitySettings& settings);
     void set_vegetation_aa(SceneDocument& scene, Renderer& renderer, bool enabled);
     void start_agent_host();
@@ -420,6 +422,8 @@ private:
         FlyCamera& camera);
     void handle_scene_delete_shortcut(const SceneDocument& scene);
     void build_hierarchy(SceneDocument& scene);
+    void draw_node_menu(SceneDocument& scene, SceneNodeId id, bool from_viewport);
+    void draw_delete_confirmation(const SceneDocument& scene);
     void build_inspector(
         SceneDocument& scene,
         Renderer& renderer,
@@ -567,6 +571,10 @@ private:
     ScenePick placement_pick_{};
     std::uint64_t selection_epoch_ = 0;
     bool focus_inspector_ = false;
+    bool viewport_context_pressed_ = false;
+    bool open_viewport_menu_ = false;
+    SceneNodeId viewport_menu_node_{};
+    SceneNodeId reveal_in_hierarchy_{};
     bool focus_default_tabs_ = false;
     // Preserve the tab selected in each saved dock during initial submission.
     // A panel subsequently opened from Window should take focus as usual.
@@ -637,6 +645,8 @@ private:
     std::optional<std::filesystem::path>
         pending_asset_directory_{};
     std::optional<AssetEntry> selected_asset_{};
+    bool focus_assets_ = false;
+    std::optional<std::size_t> scroll_to_asset_{};
     std::array<char, 128> scatter_name_prefix_{};
     std::vector<SceneNodeId> scatter_created_{};
     std::uint32_t scatter_count_ = 100U;

@@ -251,6 +251,12 @@ bool GameplayUpdateContext::set_snow_tile(SnowTile tile) const noexcept {
         renderer_bridge->set_snow_tile(renderer_bridge->context, tile);
 }
 
+float GameplayUpdateContext::snow_mesh_distance_m() const noexcept {
+    if (renderer_bridge && renderer_bridge->snow_mesh_distance_m)
+        return renderer_bridge->snow_mesh_distance_m(renderer_bridge->context);
+    return scene.snow_mesh_distance_m;
+}
+
 bool GameplayUpdateContext::set_runtime_lights(
     std::span<const RuntimePointLight> lights, float scale) const noexcept {
     return renderer_bridge && renderer_bridge->set_runtime_lights &&

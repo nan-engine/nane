@@ -52,7 +52,7 @@ bool valid_punctual_light(const PunctualLight& light, const PunctualLightType ty
     return std::isfinite(light.inner_cone_degrees) &&
            std::isfinite(light.outer_cone_degrees) && light.inner_cone_degrees >= 0.0F &&
            light.inner_cone_degrees < light.outer_cone_degrees &&
-           light.outer_cone_degrees <= 90.0F;
+           light.outer_cone_degrees <= 90.0F && light.scattering_percent <= 100;
 }
 
 float punctual_distance_attenuation(const float distance, const float range) noexcept {
@@ -106,7 +106,8 @@ bool make_gpu_punctual_light(
     }
     GpuPunctualLight packed{
         .position_range = glm::vec4(0, 0, 0, light.range),
-        .direction_type = glm::vec4(0, 0, 0, GpuPunctualLight::type_tag(type == PunctualLightType::spot, light.voxel_gi)),
+        .direction_type = glm::vec4(0, 0, 0, GpuPunctualLight::type_tag(
+            type == PunctualLightType::spot, light.voxel_gi, light.scattering_percent)),
         .color_intensity = glm::vec4(light.color, light.intensity_candela),
         .spot_scale_offset = glm::vec4(scale, offset, light.night_only ? 1.0F : 0.0F,
                                       type == PunctualLightType::spot && light.cast_shadows ? -2.F : 0.F),

@@ -310,6 +310,7 @@ void Application::initialize(const CliOptions& options) {
     visibility.impostor_quality = options.impostor_quality.value_or(scene_.impostor_quality);
     visibility.impostor_diameter_pixels = scene_.impostor_diameter_pixels;
     visibility.foliage_alpha = scene_.foliage_alpha;
+    visibility.snow_mesh_distance_m = options.snow_mesh_distance_m.value_or(scene_.snow_mesh_distance_m);
     visibility.cluster_error_pixels = options.cluster_error_pixels.value_or(
         scene_.lod_error_pixels.value_or(project_cluster_error));
     visibility.coarse_front_to_back = options.coarse_front_to_back;
@@ -998,6 +999,7 @@ void Application::service_assets() {
 
 void Application::main_loop(FramePlugins& plugins) {
     auto previous_fog = scene_.fog;
+    bool material_error = false;
     using Clock = std::chrono::steady_clock;
     FrameTimings pending_timings{};
     Clock::time_point pending_begin{};
@@ -1116,6 +1118,10 @@ void Application::main_loop(FramePlugins& plugins) {
 #ifdef NANE_TEAM_UI
             if (team_.active) overlay = team_.draw(renderer_,scene_,camera_);
 #endif
+            const bool valid_materials = renderer_.set_entity_materials(loaded_game_module_.entity_materials());
+            if (!valid_materials && !material_error)
+                std::cerr << "Invalid game material parameters or storage limit exceeded. Using authored values.\n";
+            material_error = !valid_materials;
             const bool rendered = renderer_.draw_frame(timings, view, overlay, loaded_game_module_.spot_shadow_selector());
             plugins.after_render({.editor_preview = false, .submitted = rendered});
             if (options_.mcp_stdio) {
@@ -1871,6 +1877,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
                      {"impostor_diameter_pixels", renderer_.visibility_settings().impostor_diameter_pixels},
                      {"foliage_alpha", {{"mode", to_token(renderer_.visibility_settings().foliage_alpha.mode)},
                                        {"distance_m", renderer_.visibility_settings().foliage_alpha.distance_m}}},
+                     {"snow_mesh_distance_m", renderer_.visibility_settings().snow_mesh_distance_m},
                      {"impostor_instances", renderer_.visibility_statistics().impostors},
                      {"lod_error_pixels", renderer_.visibility_settings().lod_pixel_error},
                 {"cluster_error_pixels", renderer_.visibility_settings().cluster_error_pixels},
@@ -2270,6 +2277,13 @@ void Application::execute_mcp_command(const McpCommand& command) {
         if (command.foliage_alpha_distance_m) settings.foliage_alpha.distance_m = *command.foliage_alpha_distance_m;
         renderer_.set_visibility_settings(settings);
         succeed("Leaf alpha mask updated", Json{{"mode", to_token(settings.foliage_alpha.mode)}, {"distance_m", settings.foliage_alpha.distance_m}});
+        return;
+    }
+    case McpCommandType::render_set_snow_mesh: {
+        auto settings = renderer_.visibility_settings();
+        settings.snow_mesh_distance_m = command.snow_mesh_distance_m;
+        renderer_.set_visibility_settings(settings);
+        succeed("Snow mesh distance updated", Json{{"distance_m", settings.snow_mesh_distance_m}});
         return;
     }
     case McpCommandType::render_set_impostors:

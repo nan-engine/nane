@@ -28,7 +28,7 @@ layout(set = LIGHTING_SET, binding = 8, std430) readonly buffer LocalLightCluste
 vec3 pointReceiverOffset = vec3(0.0);
 #endif
 
-// Only an active downlight carries a packed projection in W < -1.
+// Only an active shadowed spot carries a packed projection in W < -1.
 // Both paths produce reverse-Z at the size of the currently bound image.
 layout(set = LIGHTING_SET, binding = 9) uniform sampler2DArray spotDepth;
 // Keep the nine values in registers. Dynamic indexing of a matrix by
@@ -42,11 +42,12 @@ void spotRow(vec3 depths, vec3 dx, float dy, vec3 wx, float depth, float texel,
     sum += samples.x; sum += samples.y; sum += samples.z;
     weights += w.x; weights += w.y; weights += w.z;
 }
-float spotVisibility(vec3 toLight, float slope, int layer) {
+float spotVisibility(vec3 toLight, vec3 axis, float slope, int layer) {
     int edge = textureSize(spotDepth, 0).x;
-    float depth = toLight.y;
+    vec3 local = spotCoordinates(-toLight,axis);
+    float depth = local.z;
     if (depth <= spotNear) return 1.0;
-    vec2 pos = (0.5 - 0.5 * toLight.xz / (depth*slope)) * float(edge) - 0.5;
+    vec2 pos = (0.5 + 0.5 * local.xy / (depth*slope)) * float(edge) - 0.5;
     ivec2 centre = clamp(ivec2(round(pos)),ivec2(1),ivec2(edge-2));
     // A tent filter avoids pixel-sized steps. Increase the bias for outer
     // taps, where oblique receivers sit farther from the centre ray.
@@ -79,13 +80,26 @@ float spotVisibility(vec3 toLight, float slope, int layer) {
 
 float pointAttenuation(GpuPunctualLight light, vec3 toLight) {
     if (light.spotScaleOffset.w < -1.0)
-        return spotVisibility(toLight, -1.0-light.spotScaleOffset.w, int(light.spotScaleOffset.z)-2);
+        return spotVisibility(toLight, light.directionType.xyz, -1.0-light.spotScaleOffset.w, int(light.spotScaleOffset.z)-2);
     if (light.spotScaleOffset.w <= 0.0) return 1.0;
     vec3 receiver = -toLight;
 #ifdef NANE_SPOM
     receiver += pointReceiverOffset;
 #endif
     return pointVisibility(receiver, light.spotScaleOffset.x, light.positionRange.w, light.spotScaleOffset.w);
+}
+
+#ifdef NANE_PROJECT_SPOT_PROFILE
+#include "project_spot_profile.glsl"
+#endif
+
+float punctualSpotProfile(GpuPunctualLight light, vec3 fromLight, float distanceSquared, float cone)
+{
+    float angular = cone * cone;
+#ifdef NANE_PROJECT_SPOT_PROFILE
+    angular = clamp(projectSpotProfile(light, fromLight, distanceSquared, angular), 0.0, 1.0);
+#endif
+    return angular;
 }
 
 float punctualDistanceAttenuation(float distanceSquared, float range)
@@ -135,7 +149,7 @@ PbrLightingComponents evaluatePunctualLightComponents(
                 0.0,
                 1.0);
             if (cone <= 0.0) return empty;
-            angular = cone * cone;
+            angular = punctualSpotProfile(light, -lightDirection, distanceSquared, cone);
         }
         const vec3 radiance =
             light.colorIntensity.rgb * light.colorIntensity.w
@@ -241,7 +255,7 @@ PbrLightingComponents evaluatePunctualLightFast(
             0.0,
             1.0);
         if (cone <= 0.0) return direct;
-        angular = cone * cone;
+        angular = punctualSpotProfile(light, -lightDirection, distanceSquared, cone);
     }
 
     const vec3 halfVectorUnnormalized = viewDirection + lightDirection;
@@ -395,7 +409,7 @@ bool skinLightIncident(uint index, vec3 worldPosition, vec3 normal,
             0.0,
             1.0);
         if (cone <= 0.0) return false;
-        angular = cone * cone;
+        angular = punctualSpotProfile(light, -lightDirection, distanceSquared, cone);
     }
 
     radiance =
@@ -437,7 +451,7 @@ PbrLightingComponents evaluatePunctualLightUnified(
             0.0,
             1.0);
         if (cone <= 0.0) return direct;
-        angular = cone * cone;
+        angular = punctualSpotProfile(light, -lightDirection, distanceSquared, cone);
     }
 
     const vec3 radiance =

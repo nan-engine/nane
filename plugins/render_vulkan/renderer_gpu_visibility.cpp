@@ -1250,7 +1250,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
             current.model_row_1 = transform.y;
             current.model_row_2 = transform.z;
         }
-        current.material.reserved = static_cast<float>(id ? id.index : i);
+        current.material.reserved = material_instance_key(id, i);
         scene_packet_[i] = {current, previous};
         for (auto &frame : frames_) {
             auto &f = frame.visibility;

@@ -81,7 +81,7 @@ struct SnowTile {
         const int n = wide ? WideSnowGrid::width : width;
         return samples.empty() || ((!fine_center || wide) && first_row >= 0 && first_row < n &&
             samples.size() <= static_cast<std::size_t>((n-first_row)*n) &&
-            samples.size()%n == 0 && spacing >= .02F && spacing <= .25F &&
+            samples.size()%n == 0 && spacing >= .02F && spacing <= .50F &&
             std::abs(corner.x) <= 100000.F && std::abs(corner.y) <= 100000.F);
     }
 };

@@ -1,4 +1,5 @@
 #include "scene_document.hpp"
+#include <nlohmann/json.hpp>
 #include "vegetation_layer.hpp"
 #include "vegetation_preset.hpp"
 
@@ -13,6 +14,13 @@
 #include <glm/gtc/quaternion.hpp>
 
 namespace nane {
+
+const nlohmann::json* SceneNode::component(std::string_view type) const noexcept {
+    if (!project_components) return nullptr;
+    const auto found = project_components->find(type);
+    return found == project_components->end() ? nullptr : &*found;
+}
+
 namespace {
 
 [[nodiscard]] std::uint64_t next_document_instance_id() noexcept {
@@ -356,6 +364,29 @@ bool SceneDocument::reparent(
     link_last(id.index, new_parent);
     ++structure_revision_;
     ++content_revision_;
+    return true;
+}
+
+bool SceneDocument::set_component(SceneNodeId id, std::string_view type, const nlohmann::json& properties) {
+    const auto entity = node(id);
+    if (!entity || type.empty() || !properties.is_object()) return false;
+    auto& target = entity->get();
+    if (const auto* current = target.component(type); current && *current == properties) return false;
+    auto data = target.project_components ? *target.project_components : nlohmann::json::object();
+    data[std::string(type)] = properties;
+    target.project_components = std::make_shared<const nlohmann::json>(std::move(data));
+    mark_content_changed();
+    return true;
+}
+
+bool SceneDocument::remove_component(SceneNodeId id, std::string_view type) {
+    const auto entity = node(id);
+    if (!entity || !entity->get().component(type)) return false;
+    auto& target = entity->get().project_components;
+    auto data = *target;
+    data.erase(std::string(type));
+    target = data.empty() ? nullptr : std::make_shared<const nlohmann::json>(std::move(data));
+    mark_content_changed();
     return true;
 }
 

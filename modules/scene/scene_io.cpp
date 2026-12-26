@@ -959,6 +959,13 @@ bool save_scene_file(
         }
         metadata["foliage_alpha"] = {{"mode", to_token(scene.foliage_alpha.mode)}, {"distance_m", scene.foliage_alpha.distance_m}};
     }
+    if (scene.snow_mesh_distance_m != default_snow_mesh_distance_m) {
+        if (!valid_snow_mesh_distance(scene.snow_mesh_distance_m)) {
+            error = "Snow mesh distance must be between 36 and 600 meters.";
+            return false;
+        }
+        metadata["snow_mesh_distance_m"] = scene.snow_mesh_distance_m;
+    }
     if (scene.vegetation_aa) metadata["vegetation_aa"] = true;
     if (scene.lod_error_pixels) {
         if (!valid_lod_error_pixels(*scene.lod_error_pixels)) {
@@ -1137,6 +1144,8 @@ bool save_scene_file(
             if (!node.light.voxel_gi) encoded["light"]["voxel_gi"] = false;
             if (node.kind == SceneNodeKind::spot_light) {
                 if (node.light.cast_shadows) encoded["light"]["cast_shadows"] = true;
+                if (node.light.scattering_percent != 100)
+                    encoded["light"]["scattering_percent"] = node.light.scattering_percent;
                 encoded["light"]["inner_cone_degrees"] =
                     node.light.inner_cone_degrees;
                 encoded["light"]["outer_cone_degrees"] =
@@ -1147,8 +1156,9 @@ bool save_scene_file(
             record.audio_source || record.audio_listener ||
             record.reverb_zone || record.animator || record.gameplay ||
             record.ui_marker || record.spline || record.nav_obstacle ||
-            record.off_mesh_link || record.npc_ai) {
+            record.off_mesh_link || record.npc_ai || node.project_components) {
             Json components = Json::object();
+            if (node.project_components) components["project"] = *node.project_components;
             if (record.collider) {
                 components["collider"] = collider_json(*record.collider);
             }
@@ -1472,6 +1482,7 @@ bool load_scene_file(
                 const Json& light_json = encoded["light"];
                 const bool has_night_only = light_json.contains("night_only");
                 const std::size_t expected_size = (is_spot ? 5U : 3U) +
+                    (is_spot && light_json.contains("scattering_percent") ? 1U : 0U) +
                     (has_night_only ? 1U : 0U) + (light_json.contains("voxel_gi") ? 1U : 0U) +
                     ((light_json.contains("cast_shadows") || light_json.contains("ray_shadow")) ? 1U : 0U);
                 if (light_json.size() != expected_size ||
@@ -1514,6 +1525,14 @@ bool load_scene_file(
                         return false;
                     }
                     light.cast_shadows = light_json[shadow_key].get<bool>();
+                }
+                if (light_json.contains("scattering_percent")) {
+                    const auto& gain = light_json["scattering_percent"];
+                    if (!is_spot || !gain.is_number_integer() || gain < 0 || gain > 100) {
+                        error = "Spot scattering_percent must be an integer from 0 to 100.";
+                        return false;
+                    }
+                    light.scattering_percent = gain.get<std::uint8_t>();
                 }
                 if (has_night_only) {
                     light.night_only = light_json["night_only"].get<bool>();
@@ -1641,13 +1660,19 @@ bool load_scene_file(
             std::optional<NavObstacleComponent> parsed_nav_obstacle{};
             std::optional<OffMeshLinkComponent> parsed_off_mesh_link{};
             std::optional<NpcAiComponent> parsed_npc_ai{};
+            std::shared_ptr<const Json> project_components;
             if (encoded.contains("components")) {
                 const Json& components = encoded["components"];
                 if (!components.is_object()) {
                     error = "Scene node components must be an object.";
                     return false;
                 }
+                if (!component_json::read_project_components(components, project_components)) {
+                    error = "Invalid project component properties.";
+                    return false;
+                }
                 for (const auto& [component_key, _] : components.items()) {
+                    if (component_key == "project") continue;
                     if (component_key != "collider" &&
                         component_key != "rigid_body" &&
                         component_key != "prefab_instance" &&
@@ -1888,6 +1913,7 @@ bool load_scene_file(
             node->get().vegetation = std::move(vegetation);
             node->get().planting = std::move(planting);
             node->get().detail_aa = detail_aa;
+            node->get().project_components = std::move(project_components);
             if (!read_object_lods(encoded, node->get())) {
                 error = "Invalid object or placement LOD settings.";
                 return false;
@@ -2030,6 +2056,13 @@ bool load_scene_file(
                 }
                 loaded.foliage_alpha.distance_m = d->get<float>();
             }
+        }
+        if (const auto v = root.find("snow_mesh_distance_m"); v != root.end()) {
+            if (!v->is_number() || !valid_snow_mesh_distance(v->get<double>())) {
+                error = "Snow mesh distance must be between 36 and 600 meters.";
+                return false;
+            }
+            loaded.snow_mesh_distance_m = v->get<float>();
         }
         if (const auto v = root.find("impostor_diameter_pixels"); v != root.end()) {
             if (!v->is_number() || !valid_impostor_diameter_pixels(v->get<double>())) {

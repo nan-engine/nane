@@ -6,6 +6,25 @@
 #include <cstdio>
 
 namespace {
+bool viewport_clicks() {
+    auto& io = ImGui::GetIO();
+    bool pressed = false;
+    const auto frame = [&](float x, bool down, bool over_scene = true) {
+        io.AddMousePosEvent(x, 250.F);
+        io.AddMouseButtonEvent(ImGuiMouseButton_Right, down);
+        ImGui::NewFrame();
+        const bool click = nane::viewport_context_click(pressed, over_scene);
+        ImGui::Render();
+        return click;
+    };
+    frame(100, false);
+    if (frame(100, true) || !frame(101, false) || frame(101, false)) return false;
+    if (frame(100, true, false) || frame(100, false)) return false;
+    if (frame(100, true) || frame(100, false, false)) return false;
+    if (frame(100, true) || frame(180, true) || frame(100, false)) return false;
+    return !frame(100, true) && !frame(180, false);
+}
+
 bool hierarchy_clicks(const nane::EditorUiKit& kit) {
     auto& io = ImGui::GetIO();
     ImVec2 eye{}, label{}, arrow{};
@@ -115,6 +134,7 @@ bool widgets() {
         ImGui::Render();
         valid &= ImGui::GetDrawData()->TotalVtxCount > 0;
         valid &= hierarchy_clicks(kit);
+        valid &= viewport_clicks();
     }
 #ifdef NANE_UI_KIT_DESKTOP
     kit.use_desktop_style();

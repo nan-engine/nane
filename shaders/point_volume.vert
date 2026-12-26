@@ -62,6 +62,13 @@ void main() {
             if (outer>.707) { c+=light.direction.xyz*(shift*r); r*=shift; }
         } else r*=.46;
     }
+    if (authored && light.direction.w > .5) {
+        // Match GpuPunctualLight::type_tag. The bulb itself is independent
+        // of the medium, including when scattering is completely disabled.
+        float base = light.direction.w > 1. ? 1.75 : .75;
+        profile.xy *= clamp(4.*(light.direction.w-base),0.,1.);
+        if (profile.x+profile.y+profile.z <= 0.) return;
+    }
     if (clip.w <= -r) return;
     if (!custom && (authored ? (lighting.snowfall.x<=0. || light.energy.w<.8 || clip.w-r>45.) : light.parameters.y<=0.))
         return;

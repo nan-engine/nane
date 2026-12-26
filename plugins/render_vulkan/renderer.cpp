@@ -4330,6 +4330,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     selection_.visible = false;
     ++pick_generation_;
     scene_metadata_.clear();
+    (void)set_entity_materials({});
     local_lights_.clear();
     gi_local_dirty_ = true;
     runtime_light_count_ = 0;

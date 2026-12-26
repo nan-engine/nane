@@ -30,6 +30,40 @@ typedef struct NaneEditorPanelV1 {
     void (*draw)(void* context, const NaneEditorUiV1* ui);
 } NaneEditorPanelV1;
 
+// A service's suffix is the persistent component type ID. The editor owns
+// authored values. Providers own behavior and optional live/default values.
+// No service pointers are retained across frames or module reloads.
+#define NANE_EDITOR_COMPONENT_PREFIX "nane.editor.component."
+#define NANE_EDITOR_COMPONENT_VERSION 1u
+typedef enum NanePropertyKind {
+    NANE_PROPERTY_BOOL, NANE_PROPERTY_INT, NANE_PROPERTY_FLOAT, NANE_PROPERTY_COLOR,
+    NANE_PROPERTY_TEXT, NANE_PROPERTY_CHOICE, NANE_PROPERTY_ENTITY, NANE_PROPERTY_READONLY,
+    NANE_PROPERTY_SECTION, NANE_PROPERTY_INDEXED
+} NanePropertyKind;
+
+typedef struct NanePropertyV1 {
+    const char* key;
+    const char* label;
+    NanePropertyKind kind;
+    float minimum, maximum, step;
+    const char* const* choices; // null-terminated, stored as a zero-based index
+    const struct NanePropertyV1* fields; // indexed group, terminated by null key
+    const char* help;
+} NanePropertyV1;
+
+typedef struct NaneEditorComponentV1 {
+    const char* label;
+    const NanePropertyV1* fields; // terminated by null key
+    void* context;
+    // Optional. key == null checks attachment, otherwise filters a reference.
+    int (*accepts)(void* context, const char* key, uint32_t kind, const char* asset);
+    // Optional. Returns a borrowed UTF-8 JSON object of computed and inherited
+    // values. At root group is null and indexed keys give their current counts.
+    // For a group, item is zero based. Authored values take precedence.
+    const char* (*values)(void* context, uint32_t node, uint32_t generation,
+                          const char* group, uint32_t item);
+} NaneEditorComponentV1;
+
 // Optional game-module contribution. Same service tables as NanePluginV2.
 // Return null past the last service. Tables are borrowed for this UI frame.
 #define NANE_EDITOR_SERVICE_SYMBOL "nane_editor_service_v1"

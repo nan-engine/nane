@@ -28,6 +28,7 @@
 #include "surface_shader.hpp"
 #include "precipitation_shaders.hpp"
 #include <chrono>
+#include <cctype>
 #include <cwctype>
 #include <exception>
 #include <fstream>
@@ -562,9 +563,47 @@ template <typename Fn>
     return !failed.load(std::memory_order_relaxed);
 }
 
+// These are exact names in the asset scan, never paths to open from JSON.
+// Only files outside the normal cook pipeline may be copied verbatim.
+[[nodiscard]] bool read_ship_files(
+    const std::filesystem::path& project, std::unordered_set<std::string>& files,
+    std::string& error) {
+    const auto manifest = project / "ship_files.json";
+    if (!std::filesystem::exists(std::filesystem::symlink_status(manifest))) return true;
+    Json doc;
+    if (!regular_unlinked_file(project, manifest.filename(), error) ||
+        !read_json(manifest, doc, error)) return false;
+    if (doc.size() != 1U || !doc.contains("files") || !doc["files"].is_array() ||
+        doc["files"].size() > asset_pak_max_entries) {
+        error = "Expected a files array in ship_files.json.";
+        return false;
+    }
+    for (const auto& item : doc["files"]) {
+        if (!item.is_string() || item.get_ref<const std::string&>().empty()) {
+            error = "Expected a nonempty asset path in ship_files.json.";
+            return false;
+        }
+        const auto& name = item.get_ref<const std::string&>();
+        if (name.front() == '/' || name.find_first_of("\\:") != std::string::npos ||
+            name.find('\0') != std::string::npos || name.starts_with("../") ||
+            name.find("/../") != std::string::npos) {
+            error = "Expected a relative asset path in ship_files.json: " + name;
+            return false;
+        }
+        if (!files.insert(name).second) {
+            error = "Duplicate asset in ship_files.json: " + name;
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] bool copy_game_content(
     const std::filesystem::path& root, const std::filesystem::path& target,
     std::size_t& textures, std::string& error) {
+    std::unordered_set<std::string> loose_files;
+    if (!read_ship_files(root.parent_path(), loose_files, error)) return false;
+    const auto canonical_root = std::filesystem::canonical(root);
     std::size_t file_count = 0U;
     std::vector<PendingTextureCook> pending_textures;
     std::vector<PendingModelCook> pending_models;
@@ -721,7 +760,22 @@ template <typename Fn>
             }
             if (!write_json(target / rel, doc, error)) return false;
             if (scene) scenes.push_back(rel);
+        } else if (!loose_files.empty() && loose_files.erase(name)) {
+            auto suffix = ext;
+            std::ranges::transform(suffix, suffix.begin(), [](unsigned char c) {
+                return static_cast<char>(std::tolower(c));
+            });
+            if (suffix == ".nanepak" || suffix == ".nanetex" || suffix == ".spv" ||
+                std::filesystem::canonical(entry.path()) != canonical_root / rel) {
+                error = "Reserved or redirected asset in ship_files.json: " + name;
+                return false;
+            }
+            copy_runtime_file(entry.path(), target / rel);
         }
+    }
+    if (!loose_files.empty()) {
+        error = "Missing or ineligible additional asset in ship_files.json: " + *loose_files.begin();
+        return false;
     }
 
     for (const auto& scene : scenes) {

@@ -32,6 +32,8 @@ struct FrameContext {
     GpuBuffer local_light_buffer{};
     std::unique_ptr<SpotShadowFrame> spot_shadow;
     GpuBuffer surface_buffer{};
+    GpuBuffer entity_material_buffer{};
+    std::uint64_t entity_material_revision = 0;
     std::uint64_t surface_revision = 0, surface_tail_revision = 0;
     GpuBuffer local_light_cluster_buffer{};
     GpuBuffer local_light_statistics_readback{};

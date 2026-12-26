@@ -129,6 +129,7 @@ using Json = nlohmann::json;
             {"range", value.light.range},
             {"affect_gi", value.light.voxel_gi},
             {"cast_shadows", value.light.cast_shadows},
+            {"scattering_percent", value.light.scattering_percent},
             {"inner_cone_degrees", value.light.inner_cone_degrees},
             {"outer_cone_degrees", value.light.outer_cone_degrees},
         }},
@@ -460,6 +461,8 @@ void apply_light_patch(
         light.voxel_gi = command.light.voxel_gi;
     if ((command.edit_mask & McpCommand::edit_spot_shadow) != 0U)
         light.cast_shadows = command.light.cast_shadows;
+    if ((command.edit_mask & McpCommand::edit_spot_scattering) != 0U)
+        light.scattering_percent = command.light.scattering_percent;
     if ((command.edit_mask & McpCommand::edit_light_color) != 0U)
         light.color = command.light.color;
     if ((command.edit_mask & McpCommand::edit_light_intensity) != 0U)
@@ -856,6 +859,7 @@ void EditorApplication::initialize(const CliOptions& options) {
     visibility.impostor_quality = options.impostor_quality.value_or(scene_.impostor_quality);
     visibility.impostor_diameter_pixels = scene_.impostor_diameter_pixels;
     visibility.foliage_alpha = scene_.foliage_alpha;
+    visibility.snow_mesh_distance_m = options.snow_mesh_distance_m.value_or(scene_.snow_mesh_distance_m);
     visibility.cluster_error_pixels = options.cluster_error_pixels.value_or(scene_.lod_error_pixels.value_or(project_cluster_error_pixels_));
     visibility.coarse_front_to_back = options.coarse_front_to_back;
     visibility.cpu_hierarchy = options.cpu_hierarchy;
@@ -1061,6 +1065,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             visibility.impostor_quality = options_.impostor_quality.value_or(scene_.impostor_quality);
             visibility.impostor_diameter_pixels = scene_.impostor_diameter_pixels;
             visibility.foliage_alpha = scene_.foliage_alpha;
+            visibility.snow_mesh_distance_m = options_.snow_mesh_distance_m.value_or(scene_.snow_mesh_distance_m);
             visibility.cluster_error_pixels = options_.cluster_error_pixels.value_or(scene_.lod_error_pixels.value_or(project_cluster_error_pixels_));
             renderer_.set_visibility_settings(visibility);
             if (!renderer_.set_lod_fade(resolve_scene_lod_fade(options_, scene_.lod_fade), options_.lod_fade_seconds))
@@ -1185,6 +1190,11 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
         ui_.update_selection_highlight(scene_, renderer_);
         renderer_.set_weather(scene_.weather);
         if (ui_.play_state() == EditorPlayState::edit) update_snow_preview(delta_seconds);
+        const bool valid_materials = renderer_.set_entity_materials(loaded_game_module_.entity_materials(
+            ui_.play_state() == EditorPlayState::edit ? &scene_ : nullptr));
+        if (!valid_materials && !material_error_)
+            ui_.report_asset_error("Invalid project material parameters or storage limit exceeded.");
+        material_error_ = !valid_materials;
         renderer_.update_baked_probe_volume(scene_);
         if (ui_.weather_playback_enabled()) {
             renderer_.update_rain_shelters(scene_, camera_.position());
@@ -1443,6 +1453,7 @@ void EditorApplication::synchronize_gameplay_state() {
             preview_light_scale_.reset();
             preview_light_count_ = 0;
         }
+        (void)renderer_.set_entity_materials({});
         loaded_game_module_.unload(&gameplay_);
         if (snow_active_) (void)renderer_.set_surface_data({});
         snow_ready_ = snow_active_ = false;
@@ -1788,6 +1799,7 @@ namespace {
     const McpCommandType type) noexcept {
     switch (type) {
     case McpCommandType::render_set_foliage_alpha:
+    case McpCommandType::render_set_snow_mesh:
     case McpCommandType::render_set_vegetation_aa:
     case McpCommandType::editor_set_collider:
     case McpCommandType::editor_remove_collider:
@@ -1885,6 +1897,7 @@ void EditorApplication::execute_mcp_command(
         McpCommand::edit_subsurface_profile |
         McpCommand::edit_subsurface_strength;
     constexpr std::uint32_t light_edit_mask =
+        McpCommand::edit_spot_scattering |
         McpCommand::edit_light_gi |
         McpCommand::edit_light_color |
         McpCommand::edit_light_intensity |
@@ -1893,6 +1906,7 @@ void EditorApplication::execute_mcp_command(
         McpCommand::edit_spot_inner |
         McpCommand::edit_spot_outer;
     constexpr std::uint32_t spot_edit_mask =
+        McpCommand::edit_spot_scattering |
         McpCommand::edit_spot_shadow |
         McpCommand::edit_spot_inner |
         McpCommand::edit_spot_outer;
@@ -1958,6 +1972,7 @@ void EditorApplication::execute_mcp_command(
                 {"impostor_diameter_pixels", renderer_.visibility_settings().impostor_diameter_pixels},
                 {"foliage_alpha", {{"mode", to_token(renderer_.visibility_settings().foliage_alpha.mode)},
                                   {"distance_m", renderer_.visibility_settings().foliage_alpha.distance_m}}},
+                {"snow_mesh_distance_m", renderer_.visibility_settings().snow_mesh_distance_m},
                 {"impostor_instances", renderer_.visibility_statistics().impostors},
                 {"lod_error_pixels", renderer_.visibility_settings().lod_pixel_error},
                 {"cluster_error_pixels", renderer_.visibility_settings().cluster_error_pixels},
@@ -4264,6 +4279,14 @@ void EditorApplication::execute_mcp_command(
         succeed("Leaf alpha mask updated", Json{{"mode", to_token(settings.foliage_alpha.mode)}, {"distance_m", settings.foliage_alpha.distance_m}});
         return;
     }
+    case McpCommandType::render_set_snow_mesh: {
+        auto settings = renderer_.visibility_settings();
+        settings.snow_mesh_distance_m = command.snow_mesh_distance_m;
+        renderer_.set_visibility_settings(settings);
+        ui_.commit_snow_mesh_distance(scene_, settings.snow_mesh_distance_m);
+        succeed("Snow mesh distance updated", Json{{"distance_m", settings.snow_mesh_distance_m}});
+        return;
+    }
     case McpCommandType::render_set_impostors:
     case McpCommandType::render_set_spherical_impostors: {
         auto settings = renderer_.visibility_settings();
@@ -4435,10 +4458,11 @@ void EditorApplication::update_scene_snapshot() {
         const bool snow = manifest.editor_snow_preview &&
             nane_service<WeatherChannelV1>(ui_.project_services, "nane.weather.snow");
         ui_.project_snow_enabled = snow;
-        if (project.state == ProjectDiskState::ready && (manifest.editor_light_preview || snow)) {
+        if (project.state == ProjectDiskState::ready &&
+            (manifest.editor_components || manifest.editor_light_preview || manifest.editor_material_preview || snow)) {
             std::string error;
             if (!loaded_game_module_.load_editor_preview(resolve_project_game_module_path(project),
-                                                        manifest.editor_light_preview, snow, error))
+                                                        manifest.editor_light_preview, snow, error, manifest.editor_material_preview))
                 ui_.report_asset_error(std::move(error));
         }
         ui_.has_snow_preview = loaded_game_module_.snow_preview() != nullptr;
@@ -4488,7 +4512,8 @@ void EditorApplication::update_snow_preview(float delta_seconds) {
         SnowPreviewFrame input{clock.hour, clock.day_seconds, animate ? delta_seconds : 0.F,
             static_cast<float>(pos.x), static_cast<float>(pos.z), weather.snowfall(),
             weather.snow().enabled ? weather.snow().blizzard : 0.F,
-            weather.rain().enabled ? weather.rain().intensity : 0.F, animate};
+            weather.rain().enabled ? weather.rain().intensity : 0.F, animate,
+            renderer_.visibility_settings().snow_mesh_distance_m};
         SurfaceData map{};
         SnowTile tile{};
         const auto result = preview->frame(loaded_game_module_.snow_instance(), scene_.snow_cover, input, map, tile);

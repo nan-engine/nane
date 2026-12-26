@@ -26,7 +26,48 @@ The glTF importer preserves emissive color, maps and
 their previous appearance. Material records occupy bounded, append-only aligned
 uniform-buffer slots; published records remain immutable until GPU retirement.
 
-## Game-controlled emission
+## Per-entity material parameters
+
+Use `EntityMaterialParameters` from `entity_material.hpp` for a model node.
+Its linear RGB base color and emission multipliers and its roughness and
+metallic multipliers default to one. They apply across the model's material
+slots and LODs. Other instances of the same asset keep their own values.
+Standard multipliers work with the built-in shaders. Author a nonzero
+emissive factor on a surface whose emission you want to modulate.
+
+The game module may export the following optional callback.
+
+```cpp
+NANE_GAME_MODULE_EXPORT void nane_entity_materials_v1(
+    nane::GameModuleInstanceId instance, const nane::SceneDocument* preview,
+    nane::EntityMaterialBatch& output) noexcept;
+```
+
+In Play, `instance` is the game instance and `preview` is null. Set
+`"editor_material_preview": true` in the project manifest to opt into Edit.
+Edit supplies the current scene and the V2 lighting preview instance if
+available, or zero for a standalone material preview. The callback runs after
+the project's frame update. Keep both spans alive until the next module call.
+The native renderer entry point is `Renderer::set_entity_materials(batch)`.
+
+Submit a replacement snapshot with at most one entry per live, visible
+model node. Each entry uses the full generational `SceneNodeId`. Omitting a
+node restores its authored values. An empty batch clears all overrides.
+Increment a nonzero revision whenever membership or values change. Revision
+zero forces submission. Reusing a revision skips CPU packing and each
+in-flight frame uploads the snapshot only once. A new scene snapshot
+invalidates the cache. Nodes missing from the current snapshot and stale
+generations are skipped. Invalid handles, duplicate entries, non-finite data,
+out-of-range multipliers (outside 0–65504) and batches exceeding the
+device storage buffer range are rejected and restore authored values.
+
+For project-specific inputs, attach a span of finite floats to `values`.
+The model fragment hook can read `entityMaterialValue(entityRecord, index, fallback)`.
+An absent entry or an out-of-range index returns the fallback. The project
+defines the data layout, indexing and policies. Updating entity parameters
+requires no shader compilation or material duplication.
+
+## Shared game-controlled emission
 
 Set `"runtime_emission": true` alongside `pbr.emissive` to multiply that
 material's radiance by the active game module's shared emission scale.

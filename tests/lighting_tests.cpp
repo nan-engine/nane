@@ -59,8 +59,10 @@ int main(int argc, char** argv) {
         requests->collect({}, lights, {}, {}, true, 40);
         expect(!requests->selected.count, "no stale requests after module unload");
         lights[8].spot_scale_offset.w = lights[30].spot_scale_offset.w = -2;
+        lights[8].direction_type = {1,0,0,1.75F};
         requests->collect({}, lights, {}, {}, true, 40);
-        expect(requests->selected.count == 2 && requests->selected.lights[0].index == 8,
+        expect(requests->selected.count == 2 && requests->selected.lights[0].index == 8 &&
+               requests->selected.lights[0].axis == glm::vec3(1,0,0),
                "authored spots cast shadows without a project selector");
         auto previous = std::make_unique<nane::SpotShadowSet>();
         previous->assign(requests->selected);
@@ -104,6 +106,19 @@ int main(int argc, char** argv) {
         spots->lights[1].position_range.x += 1.F;
         tick(1);
         expect(regions[0].empty() && regions[1].right == 512, "moved light refreshes one complete layer");
+        auto& rotated = spots->lights[0];
+        rotated.orient({1,0,0});
+        tick(1);
+        expect(regions[0].right == 512 && regions[1].empty(), "rotation refreshes only its own layer");
+        tick(1);
+        expect(regions[0].empty(), "stationary horizontal light reuses its depth");
+        const nane::Bounds front{{8,10,0},{.3F,.4F,.5F}}, behind{{-8,10,0},{.3F,.4F,.5F}};
+        const auto footprint = nane::spot_region(rotated,front,512);
+        expect(nane::intersects_spot(rotated,front) && !nane::intersects_spot(rotated,behind) &&
+               footprint.left<256 && footprint.right>256 && footprint.top<256 && footprint.bottom>256 &&
+               nane::spot_region(rotated,behind,512).empty(), "forward and rear caster culling");
+        rotated.orient({0,0,-1});
+        expect(nane::intersects_spot(rotated,{{0,10,-8},{1,1,1}}), "negative Z uses a nondegenerate basis");
         tick(1,2);
         expect(regions[0].right == 512 && regions[1].right == 512, "scene rebuild drops history");
         history->initialized = false;
@@ -316,6 +331,19 @@ int main(int argc, char** argv) {
                gpu.spot_scale_offset.w == -2.F && gpu.spot_scale_offset.z == 1.F && gpu.direction_type.w == 2.F,
                "spot shadows are independent of GI and night settings");
         expect(!gpu.contributes_to_voxel_gi(), "direct-only spots do not invalidate voxel lighting");
+        spot.scattering_percent = 0;
+        expect(make_gpu_punctual_light(spot,PunctualLightType::spot,world,gpu) &&
+               gpu.direction_type.w == 1.75F && !gpu.contributes_to_voxel_gi() &&
+               gpu.color_intensity == photometry, "zero scattering preserves direct spot light");
+        spot.scattering_percent = 50;
+        spot.voxel_gi = true;
+        expect(make_gpu_punctual_light(spot,PunctualLightType::spot,world,gpu) &&
+               gpu.direction_type.w == .875F && gpu.contributes_to_voxel_gi(),
+               "volume control preserves indirect lighting");
+        spot.scattering_percent = 101;
+        expect(!valid_punctual_light(spot,PunctualLightType::spot), "reject excessive scattering");
+        spot.scattering_percent = 100;
+        spot.voxel_gi = false;
         expect(make_gpu_punctual_light(spot,PunctualLightType::point,world,gpu) &&
                gpu.spot_scale_offset.w == 0.F && gpu.direction_type.w == -1.F, "direct-only point retains its type and cannot request a spot map");
         expect(!gpu.contributes_to_voxel_gi(), "direct-only points do not invalidate voxel lighting");
@@ -1340,6 +1368,28 @@ int main(int argc, char** argv) {
         case_u.sun_direction_intensity.y = 0.02F; // -200 + 150000*0.02 = 2800 < deck_top (4920)
         expect(!cloud_deck_blocks_range(case_u, -200.0F, 200.0F), "grazing ray below deck top not blocked");
         expect(!cloud_deck_blocks_range(overcast, 300.0F, 100.0F), "inverted range rejected");
+    }
+    {
+        expect(default_snow_mesh_distance_m == 72.0F && valid_snow_mesh_distance(default_snow_mesh_distance_m),
+               "default snow mesh distance is 72 m");
+        expect(valid_snow_mesh_distance(36.0) && valid_snow_mesh_distance(200.0) &&
+                   valid_snow_mesh_distance(300.0) && valid_snow_mesh_distance(600.0),
+               "snow mesh distance accepts valid range endpoints");
+        for (const double invalid : {35.9, 600.1, -1.0,
+                 std::numeric_limits<double>::quiet_NaN(),
+                 std::numeric_limits<double>::infinity()}) {
+            expect(!valid_snow_mesh_distance(invalid), "invalid snow mesh distance rejected");
+        }
+        SnowTile scaled{{-100.0F, 100.0F}, 200.0F / float(2 * ContactSnowGrid::extent), 0, {}, true, true};
+        expect(scaled.valid(), "empty scaled tile valid");
+        std::array<SnowTile::Sample, 1> one{};
+        SnowTile wide_spacing{{-300.0F, 300.0F}, 0.50F, 0, one, true, true};
+        expect(!wide_spacing.valid(), "partial row count rejected");
+        std::vector<SnowTile::Sample> full(ContactSnowGrid::count);
+        wide_spacing.samples = full;
+        expect(wide_spacing.valid(), "SnowTile accepts spacing up to 0.50 m");
+        wide_spacing.spacing = 0.51F;
+        expect(!wide_spacing.valid(), "SnowTile rejects spacing above 0.50 m");
     }
     std::puts("Lighting invariants passed");
 }

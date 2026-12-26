@@ -124,6 +124,7 @@ public:
     }
     [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept;
     [[nodiscard]] bool set_surface_data(SurfaceData map) noexcept;
+    [[nodiscard]] bool set_entity_materials(EntityMaterialBatch batch);
     [[nodiscard]] bool set_snow_tile(SnowTile tile) noexcept;
     [[nodiscard]] std::uint32_t local_light_count() const noexcept {
         return static_cast<std::uint32_t>(local_lights_.size());
@@ -1296,6 +1297,8 @@ private:
     std::uint32_t runtime_shadow_count_ = 0;
     float runtime_emission_ = 0.F;
     std::vector<std::byte> surface_data_;
+    std::vector<std::uint32_t> entity_material_words_{0U};
+    std::uint64_t entity_material_revision_ = 1, submitted_material_revision_ = 0;
     std::size_t surface_header_size_ = 0;
     std::uint64_t surface_revision_ = 1, surface_tail_revision_ = 1;
     std::uint64_t local_light_revision_ = 1U;
@@ -1575,6 +1578,12 @@ private:
     VkDescriptorPool editor_material_descriptor_pool_ =
         VK_NULL_HANDLE;
     std::vector<SceneGpuInstance> editor_scene_instances_{};
+    // Anonymous placements must not inherit parameters from a node with
+    // the same numeric index. Keep the low coverage/LOD seed bits intact.
+    static float material_instance_key(SceneNodeId id, std::uint32_t source) noexcept {
+        static_assert(max_scene_nodes <= lod_visibility_source_mask + 1U);
+        return static_cast<float>(id ? id.index : source + lod_visibility_source_mask + 1U);
+    }
     struct SceneInstanceMetadata {
         SceneNodeId id{};
         Bounds local_bounds{};

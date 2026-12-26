@@ -88,6 +88,7 @@ struct GameplayRendererBridge {
     Precipitation (*precipitation)(const void*) noexcept = nullptr;
     bool (*set_surface_data)(void*, SurfaceData) noexcept = nullptr;
     bool (*set_snow_tile)(void*, SnowTile) noexcept = nullptr;
+    float (*snow_mesh_distance_m)(const void*) noexcept = nullptr;
 };
 
 struct GameplayFrameInput {
@@ -128,6 +129,7 @@ struct GameplayUpdateContext {
     [[nodiscard]] Precipitation precipitation() const noexcept;
     [[nodiscard]] bool set_surface_data(SurfaceData map) const noexcept;
     [[nodiscard]] bool set_snow_tile(SnowTile tile) const noexcept;
+    [[nodiscard]] float snow_mesh_distance_m() const noexcept;
     // Replaces the game's emitters and the scale of opt-in emissive materials.
     [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) const noexcept;
     [[nodiscard]] const GameVideoControls* video_controls() const noexcept;

@@ -16,6 +16,16 @@ The supported build trees are `build/windows-release`, `build/windows-debug`, `b
 
 ## Reusable engine features
 
+### «Мимо крокодил»
+
+Use game development to discover missing engine capabilities as you work.
+When a feature seems to require a workaround, trace the existing public path
+and describe the gap in terms a second project could use. Within the scope
+of the user's authorization, fix the underlying limitation, migrate the
+calling project and remove the obsolete workaround. Leave game decisions
+with the caller. Flag unrelated findings separately and obtain any required
+permission before changing the engine.
+
 Before design, during implementation and before delivery, check the existing common path and verify the following.
 
 - MUST keep game names, object selection, tuning, limits chosen for gameplay, asset paths, project settings and their persistence in the project. Expose capabilities, hardware limits and reusable data interfaces in the engine. A different project must be able to use the same feature without editing engine code or shaders.

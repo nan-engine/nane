@@ -2376,6 +2376,7 @@ int main(int argc, char** argv) {
                 .inner_cone_degrees = 12.0F,
                 .outer_cone_degrees = 27.0F,
                 .cast_shadows = true, .voxel_gi = false,
+                .scattering_percent = 7,
             };
             source_scene.mark_content_changed();
         }
@@ -2464,6 +2465,7 @@ int main(int argc, char** argv) {
                 loaded_records[4].value.kind == nane::SceneNodeKind::spot_light &&
                 loaded_records[4].value.light.inner_cone_degrees == 12.0F &&
                 loaded_records[4].value.light.outer_cone_degrees == 27.0F &&
+                loaded_records[4].value.light.scattering_percent == 7 &&
                 !loaded_records[3].value.light.voxel_gi && !loaded_records[4].value.light.voxel_gi &&
                 loaded_records[4].value.light.cast_shadows && !loaded_records[3].value.light.cast_shadows &&
                 loaded_scene.tone_mapper == nane::ToneMapper::gt7 &&
@@ -2532,6 +2534,7 @@ int main(int argc, char** argv) {
             local["impostor_diameter_pixels"] = 120.F;
             local["vegetation_aa"] = true;
             local["foliage_alpha"] = {{"mode", "distance"}, {"distance_m", 135.F}};
+            local["snow_mesh_distance_m"] = 200.F;
             local["nodes"][5].erase("ocean");
             local["nodes"][5]["water"] = {{"sound_volume",0.23}, {"bend",-0.8}, {"flow_speed",2.1}};
             { std::ofstream output(invalid_material_file); output << local; }
@@ -2544,6 +2547,8 @@ int main(int argc, char** argv) {
                    "saved spherical impostors and switch diameter round-trip");
             expect(stream_scene.foliage_alpha == nane::FoliageAlphaSettings{nane::FoliageAlphaMode::distance, 135.F},
                    "saved leaf alpha mode and distance round-trip");
+            expect(stream_scene.snow_mesh_distance_m == 200.F,
+                   "saved snow mesh distance round-trips");
             expect(stream_scene.vegetation_aa, "saved vegetation AA round-trips");
             expect(stream_scene.lod_error_pixels == 4.75F, "saved polygon reduction round-trips");
             stream_scene.build_node_records(water_records);
@@ -2587,6 +2592,15 @@ int main(int argc, char** argv) {
                    "legacy ocean without settings still loads");
             expect(legacy_scene.impostor_diameter_pixels == 48.F, "legacy scenes use the original impostor switch diameter");
             expect(legacy_scene.foliage_alpha == nane::FoliageAlphaSettings{}, "legacy scenes use the authored leaf alpha mask");
+            expect(legacy_scene.snow_mesh_distance_m == nane::default_snow_mesh_distance_m, "legacy scenes use default snow mesh distance");
+            for (const auto& invalid : {nlohmann::json(35), nlohmann::json(601), nlohmann::json("200")}) {
+                auto bad = legacy;
+                bad["snow_mesh_distance_m"] = invalid;
+                { std::ofstream output(invalid_material_file); output << bad; }
+                expect(!nane::load_scene_file(invalid_material_file, legacy_scene, error) &&
+                       legacy_scene.snow_mesh_distance_m == nane::default_snow_mesh_distance_m,
+                       "invalid snow mesh distance is rejected transactionally");
+            }
             for (const nlohmann::json& invalid : {nlohmann::json{{"mode", "typo"}}, nlohmann::json{{"mode", "distance"}, {"distance_m", 0}}}) {
                 auto bad = legacy;
                 bad["foliage_alpha"] = invalid;
@@ -2743,6 +2757,14 @@ int main(int argc, char** argv) {
                "explicit automatic GI distance overrides only the authored range");
         const char *bad_range_args[]{"test", "--gi-distance=1537"};
         expect(!nane::parse_cli_options(2, bad_range_args), "reject excessive CLI GI distance");
+        const char *snow_args[]{"test", "--snow-mesh-distance=200"};
+        const auto snow_options = nane::parse_cli_options(2, snow_args);
+        expect(snow_options && snow_options.options.snow_mesh_distance_m == 200.F,
+               "CLI parses snow mesh distance override");
+        for (const char *bad_snow : {"--snow-mesh-distance=35", "--snow-mesh-distance=601", "--snow-mesh-distance=abc"}) {
+            const char *args[]{"test", bad_snow};
+            expect(!nane::parse_cli_options(2, args), "reject invalid CLI snow mesh distance");
+        }
         const char *legacy_args[]{"test", "--lighting=legacy"};
         const auto legacy_options = nane::parse_cli_options(2, legacy_args);
         const auto legacy_lighting = nane::resolve_scene_lighting(legacy_options.options, source_scene.lighting);

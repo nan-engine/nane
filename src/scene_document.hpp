@@ -9,6 +9,7 @@
 #include "lighting_settings.hpp"
 #include "lod_transition.hpp"
 #include "foliage_alpha.hpp"
+#include "snow_mesh_settings.hpp"
 #include "model_lod_limits.hpp"
 #include "object_lod.hpp"
 #include "ocean_settings.hpp"
@@ -20,6 +21,7 @@
 #include "tone_mapping.hpp"
 
 #include <glm/mat4x4.hpp>
+#include <nlohmann/json_fwd.hpp>
 #include <glm/vec3.hpp>
 #include <glm/vec4.hpp>
 
@@ -173,6 +175,10 @@ struct SceneNode {
     std::optional<ObjectLod> lod{};
     // Immutable snapshots keep inspector undo and duplication cheap.
     std::shared_ptr<const std::vector<PlacementLod>> placement_lods{};
+    // Stable, namespaced type IDs -> sparse authored properties. Snapshots,
+    // prefabs and duplicates share the data until a component is edited.
+    std::shared_ptr<const nlohmann::json> project_components{};
+    [[nodiscard]] const nlohmann::json* component(std::string_view type) const noexcept;
     [[nodiscard]] ObjectLod resolve_placement(PlacementId id, ObjectLod inherited) const noexcept {
         return placement_lods ? placement_lod(*placement_lods, id).value_or(inherited) : inherited;
     }
@@ -331,6 +337,7 @@ public:
     void set_model_impostor(std::string_view path, std::optional<ImpostorType> choice);
     float impostor_diameter_pixels = default_impostor_diameter_pixels;
     FoliageAlphaSettings foliage_alpha{};
+    float snow_mesh_distance_m = default_snow_mesh_distance_m;
     bool vegetation_aa = false;
     std::optional<ExposureSettings> exposure{};
     std::optional<SubsurfaceMode> subsurface{};
@@ -375,6 +382,9 @@ public:
         node(SceneNodeId id) const noexcept;
     [[nodiscard]] SceneNodeId parent(SceneNodeId id) const noexcept;
 
+    // Returns true when the document changed. Replacement is copy-on-write.
+    [[nodiscard]] bool set_component(SceneNodeId id, std::string_view type, const nlohmann::json& properties);
+    [[nodiscard]] bool remove_component(SceneNodeId id, std::string_view type);
     [[nodiscard]] bool set_collider(
         SceneNodeId id,
         const ColliderComponent& collider);

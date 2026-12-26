@@ -97,6 +97,7 @@ private:
     std::optional<float> preview_light_scale_{};
     bool dynamic_lights_ready_ = false;
     bool preview_load_pending_ = true;
+    bool material_error_ = false;
     bool snow_ready_ = false, snow_active_ = false;
     std::optional<GameUiFontAtlas> project_overlay_font_{};
     GameplaySession gameplay_{};

@@ -165,6 +165,9 @@ namespace nane {
         .set_snow_tile = +[](void* ctx, SnowTile tile) noexcept {
             return static_cast<Renderer*>(ctx)->set_snow_tile(tile);
         },
+        .snow_mesh_distance_m = +[](const void* const ctx) noexcept -> float {
+            return static_cast<const Renderer*>(ctx)->visibility_settings().snow_mesh_distance_m;
+        },
     };
 #else
     (void)renderer;

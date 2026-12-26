@@ -1,4 +1,5 @@
 #include "editor_scene_tools.hpp"
+#include "scene_component_json.hpp"
 #include "vegetation_layer.hpp"
 
 #include <algorithm>
@@ -226,6 +227,7 @@ SceneNodeId duplicate_scene_subtree(
         }
     };
     for (std::size_t idx = 0U; idx < copies.size(); ++idx) {
+        component_json::remap_project_entities(scene.node(copies[idx])->get().project_components,remap_uuid);
         if (const auto gp_opt = scene.gameplay_mut(copies[idx])) {
             remap_uuid(gp_opt->get().target_node_uuid);
         }

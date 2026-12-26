@@ -1,5 +1,6 @@
 #include "editor_ui.hpp"
 #include "editor_panels.hpp"
+#include "editor_components.hpp"
 #ifdef NANE_TEAM_UI
 #include "drop.hpp"
 #endif
@@ -1978,6 +1979,8 @@ void EditorUi::shutdown() noexcept {
     saved_content_revision_ = 0U;
     saved_structure_revision_ = 0U;
     selected_asset_.reset();
+    focus_assets_ = false;
+    scroll_to_asset_.reset();
     sequencer_ui_.reset();
     navigation_ui_.reset();
     audio_input_ui_.reset();
@@ -2334,10 +2337,12 @@ void EditorUi::update_selection_highlight(const SceneDocument& scene, Renderer& 
 }
 
 bool EditorUi::request_viewport_pick(const SceneDocument& scene, Renderer& renderer, glm::vec2 uv,
-                                     bool extend, SceneNodeId restrict_to, std::uint64_t token) const {
+                                     bool extend, SceneNodeId restrict_to, std::uint64_t token,
+                                     bool context_menu) const {
     return play_state_ == EditorPlayState::edit && renderer.request_viewport_pick({
         .uv = uv, .document = scene.instance_id(), .revision = scene.content_revision(),
-        .selection_epoch = selection_epoch_, .token = token, .restrict_to = restrict_to, .extend = extend});
+        .selection_epoch = selection_epoch_, .token = token, .restrict_to = restrict_to, .extend = extend,
+        .context_menu = context_menu});
 }
 
 bool EditorUi::apply_viewport_pick(SceneDocument& scene, const ViewportPick& pick) {
@@ -2348,7 +2353,27 @@ bool EditorUi::apply_viewport_pick(SceneDocument& scene, const ViewportPick& pic
     const auto hit = *pick.result;
     if (hit.node && !scene.valid(hit.node)) return false;
     if (pick.restrict_to && (pick.restrict_to != hit.node || !hit.placement)) return true;
-    if (pick.extend) pick_node(scene, hit.node, true);
+    if (pick.context_menu) {
+        // Right-clicking the background leaves the selection alone. Keep a group
+        // selected when clicking one of its members, with that node as the target.
+        if (!hit.node) return true;
+        if (hit.node != selected_node_) {
+            const auto member = std::ranges::find(additional_selection_, hit.node);
+            if (group_anchor_ != selected_node_ || member == additional_selection_.end()) {
+                if (!select_node(scene, hit.node, hit.placement)) return false;
+            } else {
+                std::swap(*member, selected_node_);
+                group_anchor_ = selected_node_;
+                placement_pick_ = hit;
+                name_buffer_node_ = {};
+                inspector_edit_snapshot_.reset();
+                gizmo_edit_snapshot_.reset();
+            }
+        }
+        focus_inspector_ = false;
+        viewport_menu_node_ = hit.node;
+        open_viewport_menu_ = true;
+    } else if (pick.extend) pick_node(scene, hit.node, true);
     else if (!select_node(scene, hit.node, hit.placement)) return false;
     selection_epoch_ = pick.selection_epoch;
     return true;
@@ -2635,6 +2660,9 @@ void EditorUi::begin_frame(
     } else {
         build_workspace(scene, renderer, camera, performance, now);
     }
+    open_viewport_menu_ = false;
+    // A node can be deleted from either view, even with the other tab hidden.
+    draw_delete_confirmation(scene);
 #ifdef NANE_TEAM_UI
     if (team_ui.enabled()) {
         if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F2,false))
@@ -3517,7 +3545,107 @@ void EditorUi::handle_scene_delete_shortcut(const SceneDocument& scene) {
     pending_delete_ = selected_node_;
 }
 
+void EditorUi::draw_node_menu(SceneDocument& scene, SceneNodeId id, bool from_viewport) {
+    const auto node = scene.node(id);
+    if (!node) return;
+    const bool editable = play_state_ == EditorPlayState::edit;
+    if (from_viewport && ImGui::MenuItem("Показать в иерархии сцены")) {
+        if (set_scene_fullscreen(false)) {
+            for (auto parent = scene.parent(id); parent; parent = scene.parent(parent))
+                scene.set_expanded(parent, true);
+            hierarchy_filter_.fill(0);
+            focus_inspector_ = false;
+            reveal_in_hierarchy_ = id;
+        } else {
+            asset_error_ = SDL_GetError();
+        }
+    }
+    const auto& asset_path = node->get().asset_path;
+    const bool has_model = uses_model_asset(node->get().kind) && valid_scene_asset_path(asset_path);
+    if (ImGui::MenuItem("Показать в ассетах", nullptr, false, has_model)) {
+        if (set_scene_fullscreen(false)) {
+            focus_assets_ = true;
+            scroll_to_asset_.reset();
+            const auto path = path_from_utf8(asset_path);
+            if (asset_browser_.navigate_to(path.parent_path(), asset_error_)) {
+                thumbnails_dirty_ = true;
+                const auto entries = asset_browser_.entries();
+                const auto model = std::ranges::find(entries, path, &AssetEntry::relative_path);
+                if (model != entries.end() && model->kind == AssetEntryKind::model) {
+                    selected_asset_ = *model;
+                    scroll_to_asset_ = static_cast<std::size_t>(model - entries.begin());
+                } else {
+                    selected_asset_.reset();
+                    asset_error_ = "Model not found in Assets: " + asset_path;
+                }
+            }
+        } else {
+            asset_error_ = SDL_GetError();
+        }
+    }
+    if (ImGui::MenuItem("Duplicate", "Ctrl+D", false, editable)) pending_duplicate_ = id;
+#ifdef NANE_TEAM_UI
+    if (team_ui.enabled() && ImGui::MenuItem("Add note", "F2") && select_node(scene, id))
+        show_team(team::Action::annotate);
+#endif
+    if (ImGui::MenuItem("Focus", "F")) {
+        static_cast<void>(select_node(scene, id));
+        focus_selection_requested_ = true;
+    }
+    ImGui::Separator();
+    if (ImGui::MenuItem("Delete", "Delete", false, editable)) {
+        delete_confirmation_ = id;
+        delete_popup_requested_ = true;
+    }
+}
+
+void EditorUi::draw_delete_confirmation(const SceneDocument& scene) {
+    if (delete_popup_requested_) {
+        ImGui::OpenPopup("Delete subtree?");
+        delete_popup_requested_ = false;
+    }
+    if (ImGui::BeginPopupModal(
+            "Delete subtree?",
+            nullptr,
+            ImGuiWindowFlags_AlwaysAutoResize)) {
+        const auto candidate = scene.node(delete_confirmation_);
+        if (candidate) {
+            if (delete_confirmation_ == selected_node_ && !additional_selection().empty()) {
+                ImGui::Text("Delete all %zu selected nodes and their children?", additional_selection().size() + 1U);
+            } else {
+                ImGui::Text("Delete \"%s\" and all of its children?", candidate->get().name.c_str());
+            }
+            ImGui::TextDisabled(
+                "The deleted subtree can be restored with Undo.");
+            if (ImGui::Button("Delete")) {
+                pending_delete_ = delete_confirmation_;
+                delete_confirmation_ = {};
+                ImGui::CloseCurrentPopup();
+            }
+            ImGui::SameLine();
+            if (ImGui::Button("Cancel")) {
+                delete_confirmation_ = {};
+                ImGui::CloseCurrentPopup();
+            }
+        } else {
+            delete_confirmation_ = {};
+            ImGui::CloseCurrentPopup();
+        }
+        ImGui::EndPopup();
+    }
+    if (delete_confirmation_ &&
+        !ImGui::IsPopupOpen("Delete subtree?")) {
+        delete_confirmation_ = {};
+    }
+}
+
 void EditorUi::build_hierarchy(SceneDocument& scene) {
+    if (reveal_in_hierarchy_ && (reveal_in_hierarchy_ != selected_node_ || !scene.valid(reveal_in_hierarchy_)))
+        reveal_in_hierarchy_ = {};
+    if (reveal_in_hierarchy_) {
+        ImGui::SetNextWindowCollapsed(false);
+        ImGui::SetNextWindowFocus();
+    }
     ImGui::SetNextWindowSize(
         ImVec2(310.0F, 570.0F), ImGuiCond_FirstUseEver);
     if (!editor_panels::begin("Scene Hierarchy", nullptr, panel_flags())) {
@@ -3572,6 +3700,14 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, {4.F, 1.F});
     ImGuiListClipper clipper;
     clipper.Begin(static_cast<int>(hierarchy_rows_.size()));
+    // Keep the request until the dock tab is visible. Submit the target even
+    // when the list clipper would normally skip it outside the current page.
+    const auto reveal = std::exchange(reveal_in_hierarchy_, {});
+    if (reveal) {
+        const auto row = std::ranges::find(hierarchy_rows_, reveal, &SceneHierarchyRow::id);
+        if (row != hierarchy_rows_.end())
+            clipper.IncludeItemByIndex(static_cast<int>(row - hierarchy_rows_.begin()));
+    }
     while (clipper.Step()) {
         for (int row_index = clipper.DisplayStart;
              row_index < clipper.DisplayEnd;
@@ -3606,6 +3742,7 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
                     node.expanded,
                     selected,
                     node.visible));
+            if (row.id == reveal) ImGui::SetScrollHereY(0.5F);
             if (row_result.eye_hovered) {
                 if (play_state_ != EditorPlayState::edit || sequencer_preview_active()) {
                     ImGui::SetTooltip("Visibility can only be changed in Edit mode outside Sequencer preview.");
@@ -3651,30 +3788,7 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
                 ImGui::EndDragDropTarget();
             }
             if (ImGui::BeginPopupContextItem()) {
-                if (ImGui::MenuItem(
-                        "Duplicate",
-                        "Ctrl+D",
-                        false,
-                        play_state_ == EditorPlayState::edit)) {
-                    pending_duplicate_ = row.id;
-                }
-#ifdef NANE_TEAM_UI
-                if (team_ui.enabled() && ImGui::MenuItem("Add note","F2") && select_node(scene,row.id))
-                    show_team(team::Action::annotate);
-#endif
-                if (ImGui::MenuItem("Focus", "F")) {
-                    static_cast<void>(select_node(scene, row.id));
-                    focus_selection_requested_ = true;
-                }
-                ImGui::Separator();
-                if (ImGui::MenuItem(
-                        "Delete",
-                        "Delete",
-                        false,
-                        play_state_ == EditorPlayState::edit)) {
-                    delete_confirmation_ = row.id;
-                    delete_popup_requested_ = true;
-                }
+                draw_node_menu(scene, row.id, false);
                 ImGui::EndPopup();
             }
             ImGui::PopID();
@@ -3689,43 +3803,6 @@ void EditorUi::build_hierarchy(SceneDocument& scene) {
 #endif
     ImGui::PopStyleVar();
     ImGui::EndChild();
-    if (delete_popup_requested_) {
-        ImGui::OpenPopup("Delete subtree?");
-        delete_popup_requested_ = false;
-    }
-    if (ImGui::BeginPopupModal(
-            "Delete subtree?",
-            nullptr,
-            ImGuiWindowFlags_AlwaysAutoResize)) {
-        const auto candidate = scene.node(delete_confirmation_);
-        if (candidate) {
-            if (delete_confirmation_ == selected_node_ && !additional_selection().empty()) {
-                ImGui::Text("Delete all %zu selected nodes and their children?", additional_selection().size() + 1U);
-            } else {
-                ImGui::Text("Delete \"%s\" and all of its children?", candidate->get().name.c_str());
-            }
-            ImGui::TextDisabled(
-                "The deleted subtree can be restored with Undo.");
-            if (ImGui::Button("Delete")) {
-                pending_delete_ = delete_confirmation_;
-                delete_confirmation_ = {};
-                ImGui::CloseCurrentPopup();
-            }
-            ImGui::SameLine();
-            if (ImGui::Button("Cancel")) {
-                delete_confirmation_ = {};
-                ImGui::CloseCurrentPopup();
-            }
-        } else {
-            delete_confirmation_ = {};
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
-    }
-    if (delete_confirmation_ &&
-        !ImGui::IsPopupOpen("Delete subtree?")) {
-        delete_confirmation_ = {};
-    }
     char hierarchy_status[96]{};
     std::snprintf(
         hierarchy_status,
@@ -4006,6 +4083,7 @@ void EditorUi::build_inspector(
         ui_kit_.end_property_grid();
     }
 
+    if (object_page) changed |= editor_components::draw(scene,selected_node_,node);
     const bool scatter_group = node.kind == SceneNodeKind::vegetation_layer || node.kind == SceneNodeKind::vegetation_preset;
     if (object_page && (node.kind == SceneNodeKind::folder || node.kind == SceneNodeKind::model || scatter_group)) {
         ui_kit_.section_header(EditorIcon::cube, "Level of detail");
@@ -4247,8 +4325,16 @@ void EditorUi::build_inspector(
                 ui_kit_.property_row("Cast shadows");
                 changed |= ImGui::Checkbox("##SpotCastShadows", &node.light.cast_shadows);
                 if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
-                    ImGui::SetTooltip("Dynamic shadows for vertical downlights (outer cone 0.82 to 69.5 degrees). "
+                    ImGui::SetTooltip("Dynamic shadows along the spot axis (outer cone 0.82 to 69.5 degrees). "
                                       "A project selector can override which lights are active.");
+                ui_kit_.property_row("Scattering");
+                int scattering = node.light.scattering_percent;
+                if (ImGui::DragInt("##SpotScattering", &scattering, 1.F, 0, 100, "%d%%", ImGuiSliderFlags_AlwaysClamp)) {
+                    node.light.scattering_percent = static_cast<std::uint8_t>(scattering);
+                    changed = true;
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+                    ImGui::SetTooltip("Light scattered by the weather volume. Zero leaves surface lighting unchanged.");
                 ui_kit_.property_row("Inner cone");
                 changed |= ImGui::DragFloat(
                     "##SpotInner", &node.light.inner_cone_degrees, 0.1F,
@@ -7869,14 +7955,17 @@ void EditorUi::draw_viewport_content(
         if (canvas_hit) viewport_hovered_ = false;
     }
 #endif
-    if (viewport_clicked && !canvas_hit && editable && !placing_piece && !gizmo_over && !gizmo_using &&
-        image_width > 1.F && image_height > 1.F) {
+    const bool can_pick = editable && !canvas_hit && !placing_piece && !gizmo_using &&
+                          image_width > 1.F && image_height > 1.F;
+    const bool context_click = viewport_context_click(viewport_context_pressed_, can_pick && viewport_hovered_now);
+    if (can_pick && ((viewport_clicked && !gizmo_over) || context_click)) {
         const auto current = scene.node(selected_node_);
-        const bool within = io.KeyAlt && current && (current->get().planting || current->get().vegetation);
+        const bool within = !context_click && io.KeyAlt && current && (current->get().planting || current->get().vegetation);
         const glm::vec2 uv{(io.MousePos.x - image_minimum.x) / image_width,
                            (io.MousePos.y - image_minimum.y) / image_height};
-        static_cast<void>(request_viewport_pick(scene, renderer, uv, !within && (io.KeyShift || io.KeyCtrl),
-                                                within ? selected_node_ : SceneNodeId{}));
+        static_cast<void>(request_viewport_pick(scene, renderer, uv,
+            !context_click && !within && (io.KeyShift || io.KeyCtrl),
+            within ? selected_node_ : SceneNodeId{}, 0, context_click));
     }
     if (ImGui::BeginDragDropTarget()) {
 #ifdef NANE_TEAM_UI
@@ -8048,6 +8137,16 @@ void EditorUi::draw_viewport_content(
         }
         ImGui::EndChild();
     }
+
+    const bool menu_valid = editable && !placing_piece && viewport_menu_node_ == selected_node_ &&
+                            scene.valid(viewport_menu_node_);
+    if (open_viewport_menu_ && menu_valid && viewport_focused_)
+        ImGui::OpenPopup("SceneNodeMenu");
+    if (ImGui::BeginPopup("SceneNodeMenu")) {
+        if (menu_valid) draw_node_menu(scene, viewport_menu_node_, true);
+        else ImGui::CloseCurrentPopup();
+        ImGui::EndPopup();
+    }
 }
 
 void EditorUi::build_external_game_window(
@@ -8122,10 +8221,15 @@ void EditorUi::build_assets(
     }
     ImGui::SetNextWindowSize(
         ImVec2(720.0F, 270.0F), ImGuiCond_FirstUseEver);
+    if (focus_assets_) {
+        ImGui::SetNextWindowCollapsed(false);
+        ImGui::SetNextWindowFocus();
+    }
     if (!editor_panels::begin("Assets", nullptr, panel_flags())) {
         ImGui::End();
         return;
     }
+    const bool revealing = std::exchange(focus_assets_, false);
 #ifdef NANE_TEAM_UI
     if (team_ui.enabled()) {
         if (ImGui::Button("Canvas assets")) show_team(team::Action::canvas_list);
@@ -8353,6 +8457,15 @@ void EditorUi::build_assets(
     const int count = static_cast<int>(entry_count);
     ImGuiListClipper clipper;
     clipper.Begin((count + columns - 1) / columns);
+    // A newly opened folder can gain a scrollbar on the next frame, changing
+    // the number of columns. Recenter once with the settled grid width.
+    int reveal_index = -1;
+    if (scroll_to_asset_ && *scroll_to_asset_ < entries.size() && selected_asset_ &&
+        entries[*scroll_to_asset_].relative_path == selected_asset_->relative_path) {
+        reveal_index = static_cast<int>(*scroll_to_asset_);
+        clipper.IncludeItemByIndex(reveal_index / columns);
+    }
+    if (!revealing || !workspace_.asset_grid) scroll_to_asset_.reset();
     while (clipper.Step()) {
         for (int index = clipper.DisplayStart * columns;
              index < std::min(count, clipper.DisplayEnd * columns); ++index) {
@@ -8401,6 +8514,7 @@ void EditorUi::build_assets(
                             entry.relative_path,
                     workspace_.asset_grid ? tile_width : 0.0F,
                     preview ? thumbnail_atlas_.imgui_id() : ImTextureID{}, uv, ImVec2(uv.x + step, uv.y + step));
+            if (index == reveal_index) ImGui::SetScrollHereY(0.5F);
             if (row_result.activated) {
                 selected_asset_ = entry;
 #ifdef NANE_TEAM_UI
@@ -13574,6 +13688,13 @@ void EditorUi::commit_foliage_alpha(SceneDocument& scene, FoliageAlphaSettings s
     scene.mark_content_changed();
 }
 
+void EditorUi::commit_snow_mesh_distance(SceneDocument& scene, float distance_m) {
+    if (play_state_ != EditorPlayState::edit || scene.snow_mesh_distance_m == distance_m) return;
+    checkpoint_scene(scene);
+    scene.snow_mesh_distance_m = distance_m;
+    scene.mark_content_changed();
+}
+
 void EditorUi::commit_tree_impostors(SceneDocument& scene, const VisibilitySettings& settings) {
     if (play_state_ != EditorPlayState::edit || (scene.spherical_impostors == settings.spherical_impostors &&
         scene.impostor_type == settings.impostor_type &&
@@ -13951,6 +14072,17 @@ void EditorUi::build_performance(
     if (ImGui::IsItemDeactivatedAfterEdit()) commit_foliage_alpha(scene, lod_settings.foliage_alpha);
     ImGui::SetItemTooltip("Leaf cards become solid at this distance from the camera.");
     ImGui::EndDisabled();
+    if (ImGui::SliderFloat("Snow mesh distance", &lod_settings.snow_mesh_distance_m,
+                           min_snow_mesh_distance_m, max_snow_mesh_distance_m, "%.0f m",
+                           ImGuiSliderFlags_AlwaysClamp)) {
+        renderer.set_visibility_settings(lod_settings);
+    }
+    if (ImGui::IsItemDeactivatedAfterEdit()) commit_snow_mesh_distance(scene, lod_settings.snow_mesh_distance_m);
+    ImGui::SetItemTooltip("Total width of the detailed snow geometry mesh (default 72 m, +/-36 m from camera/player).");
+    if (const unsigned snow_tris = renderer.snow_grid_triangles(); snow_tris > 0U) {
+        ImGui::TextDisabled("Snow mesh: %u triangles (%.0f m, +/-%.0f m)",
+                            snow_tris, lod_settings.snow_mesh_distance_m, lod_settings.snow_mesh_distance_m * 0.5F);
+    }
     ImGui::BeginDisabled(!lod_settings.lod);
     const auto mesh_stats = renderer.mesh_shader_stats();
     if (mesh_stats.mode != MeshShaderMode::off) {
@@ -14663,6 +14795,9 @@ void EditorUi::update_camera_input() {
         ImGui::IsKeyDown(ImGuiKey_Q) ||
         ImGui::IsKeyDown(ImGuiKey_LeftCtrl) ||
         ImGui::IsKeyDown(ImGuiKey_RightCtrl);
+    if (camera_input_.forward || camera_input_.backward || camera_input_.left ||
+        camera_input_.right || camera_input_.up || camera_input_.down)
+        viewport_context_pressed_ = false;
     camera_input_.boost =
         ImGui::IsKeyDown(ImGuiKey_LeftShift) ||
         ImGui::IsKeyDown(ImGuiKey_RightShift);

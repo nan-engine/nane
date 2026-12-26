@@ -404,6 +404,16 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
             result.options.cluster_error_pixels = static_cast<float>(pixels);
             continue;
         }
+        if (argument.name == "--snow-mesh-distance") {
+            if (!take_value(argument, index, argc, argv, value, result.error)) return result;
+            double meters = 0;
+            if (!parse_nonnegative_double(value, meters) || !valid_snow_mesh_distance(meters)) {
+                result.error = invalid_value(argument.name, value);
+                return result;
+            }
+            result.options.snow_mesh_distance_m = static_cast<float>(meters);
+            continue;
+        }
         if (argument.name == "--mesh-shaders") {
             if (!take_value(argument, index, argc, argv, value, result.error)) return result;
             result.options.mesh_shaders = parse_mesh_shader_mode(value);
@@ -1383,6 +1393,7 @@ std::string cli_usage(std::string_view executable_name) {
                   "  --bg-gi on|off             Async compute Voxel GI queue when available (on)\n"
                   "  --bg-clouds on|off         Async compute cloud caches when available (on)\n"
                   "  --bg-snow on|off           Async compute snow geometry when available (on)\n"
+                  "  --snow-mesh-distance 36..600 Detailed snow mesh width in metres (72)\n"
                   "  --time-of-day 0..24         Initial hour (14)\n"
                   "  --day-cycle on|off          Advance time (on)\n"
                   "  --day-length SECONDS        Full day duration (600)\n"

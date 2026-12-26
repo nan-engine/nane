@@ -18,6 +18,23 @@ public:
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
 
+    template<class Visitor>
+    static void components(Visitor visit) {
+        const auto* scope = static_cast<const Scope*>(ImGui::GetIO().UserData);
+        if (!scope) return;
+        constexpr std::string_view prefix{NANE_EDITOR_COMPONENT_PREFIX};
+        for (const auto services : {scope->plugins_,scope->module_}) {
+            if (!services.at) continue;
+            for (uint32_t i = 0; const auto* s = services.at(services.context,i); ++i) {
+                if (!s->name || !std::string_view(s->name).starts_with(prefix) || !s->table ||
+                    s->version != NANE_EDITOR_COMPONENT_VERSION || s->bytes < sizeof(NaneEditorComponentV1)) continue;
+                const auto& type = *static_cast<const NaneEditorComponentV1*>(s->table);
+                const char* key = s->name + prefix.size();
+                if (*key && type.label && type.fields) visit(key, type);
+            }
+        }
+    }
+
     static void draw(const char* panel, const char* tab = nullptr) {
         const auto* scope = static_cast<const Scope*>(ImGui::GetIO().UserData);
         if (!scope) return;

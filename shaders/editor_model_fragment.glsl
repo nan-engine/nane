@@ -13,6 +13,7 @@
 #define NANE_SNOWFALL 1
 #endif
 #include "surface_lighting_common.glsl"
+#include "entity_material.glsl"
 #ifdef NANE_PROJECT_SURFACE
 #include "project_surface.glsl"
 #endif
@@ -513,7 +514,13 @@ void main()
     if (model == 4u && (strandCoverage >= kHairOpaqueCoreThreshold || strandCoverage < 1.0/255.0)) discard;
 #endif
 
-    vec3 clampedBaseColor = clamp(baseColor.rgb, vec3(0.0), vec3(1.0));
+    const uint entityRecord = entityMaterialRecord(inInstanceIndex);
+    vec4 tintRoughness = vec4(1.0), emissionMetallic = vec4(1.0);
+    if (entityRecord != 0u) {
+        tintRoughness = entityMaterialFactors(entityRecord, 0u);
+        emissionMetallic = entityMaterialFactors(entityRecord, 4u);
+    }
+    vec3 clampedBaseColor = clamp(baseColor.rgb * tintRoughness.rgb, vec3(0.0), vec3(1.0));
     vec3 shadedColor = clampedBaseColor;
     vec3 surfaceMaterialParameters = inMaterialParameters.xyz;
 #ifdef NANE_PROJECT_SURFACE
@@ -527,8 +534,8 @@ void main()
             textureGrad(materialMetallicRoughnessTexture, materialSampleUv, uvDx, uvDy);
         if (litImpostor) subsurfaceStrength *= sampledMetallicRoughness.a;
         surfaceMaterialParameters = vec3(
-            inMaterialParameters.x * sampledMetallicRoughness.b,
-            inMaterialParameters.y * sampledMetallicRoughness.g,
+            min(1.0, inMaterialParameters.x * sampledMetallicRoughness.b * emissionMetallic.w),
+            min(1.0, inMaterialParameters.y * sampledMetallicRoughness.g * tintRoughness.w),
             inMaterialParameters.z * ((pushConstants.padding & 4u) != 0u
                 ? sampledMetallicRoughness.r : 1.0));
 #ifdef NANE_PROJECT_SURFACE
@@ -612,7 +619,7 @@ void main()
     vec3 emittedRadiance = vec3(0.0);
     if (any(greaterThan(materialEmission.emissiveFactor.rgb, vec3(0.0)))) {
         emittedRadiance = textureGrad(materialEmissiveTexture, materialSampleUv, uvDx, uvDy).rgb
-            * materialEmission.emissiveFactor.rgb;
+            * materialEmission.emissiveFactor.rgb * emissionMetallic.rgb;
 #ifdef NANE_PROJECT_SURFACE
         emittedRadiance *= surfaceExposure;
 #endif

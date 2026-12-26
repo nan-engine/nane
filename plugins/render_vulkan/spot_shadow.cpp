@@ -6,19 +6,19 @@
 
 namespace nane {
 
-static bool intersects_spot(const SpotShadowSet::Light& light, const Bounds& bounds) noexcept {
-    const auto& lamp = light.position_range;
-    const auto d = glm::vec3(lamp) - bounds.center;
-    const float axial_distance = std::min(lamp.w, d.y + bounds.extent.y);
-    if (axial_distance < .04F || d.y - bounds.extent.y > lamp.w) return false;
-    const auto gap = glm::max(glm::abs(d) - bounds.extent, glm::vec3(0));
-    const float width = axial_distance * light.slope;
-    return gap.x*gap.x + gap.z*gap.z <= width*width && glm::dot(gap,gap) <= lamp.w*lamp.w;
-}
+struct SpotProjection {
+    glm::vec4 lamp_inv_slope, axis;
+    explicit SpotProjection(const SpotShadowSet::Light& light) noexcept
+        : lamp_inv_slope(glm::vec3(light.position_range),1.F/light.slope), axis(light.axis,0.F) {}
 
-static bool same_spot_projection(const SpotShadowSet::Light& a, const SpotShadowSet::Light& b) noexcept {
-    return a.index == b.index && a.position_range == b.position_range && a.slope == b.slope;
-}
+    void bind(VkCommandBuffer cmd, VkPipelineLayout layout) const noexcept {
+        // A grazing receiver can span metres of axial depth in one texel.
+        // Push sloping casters away in reverse Z across the PCF footprint.
+        // Preserve the original vertical projection and its contact bias.
+        vkCmdSetDepthBias(cmd, 0.F, 0.F, -1.65F * (1.F - std::abs(axis.y)));
+        vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(*this), this);
+    }
+};
 
 static VkImageMemoryBarrier2 make_layer_barrier(
     VkImage image, VkImageLayout old_layout, VkImageLayout new_layout,
@@ -162,7 +162,7 @@ void VulkanRenderer::create_spot_depth_pipeline() {
         return;
     }
     const auto device = context_->device();
-    const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(glm::vec4)};
+    const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(SpotProjection)};
     const VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
                                              0, nullptr, 1, &push};
     VK_CHECK(vkCreatePipelineLayout(device, &layout, nullptr, p.depth_layout.put(device, vkDestroyPipelineLayout)));
@@ -180,11 +180,13 @@ void VulkanRenderer::create_spot_depth_pipeline() {
         nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
     const VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
         nullptr, 0, 1, nullptr, 1, nullptr};
-    const VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE};
+    const VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
+                                  VK_DYNAMIC_STATE_DEPTH_BIAS};
     const VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
-        nullptr, 0, 3, states};
+        nullptr, 0, 4, states};
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.depthBiasEnable = VK_TRUE;
     raster.cullMode = VK_CULL_MODE_NONE;
     raster.lineWidth = 1.F;
     const VkPipelineMultisampleStateCreateInfo samples{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
@@ -274,6 +276,7 @@ void VulkanRenderer::create_spot_depth_pipeline() {
     restore_info.pVertexInputState = &empty_vertices;
     restore_info.pInputAssemblyState = &assembly;
     restore_info.pViewportState = &viewport;
+    raster.depthBiasEnable = VK_FALSE;
     restore_info.pRasterizationState = &raster;
     restore_info.pMultisampleState = &samples;
     restore_info.pDepthStencilState = &restore_depth;
@@ -329,7 +332,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
         return f.spots.same_layers(f.depth_cache.previous) &&
                std::equal(f.spots.lights.begin(), f.spots.lights.begin() + f.spots.count,
                           f.depth_cache.previous.lights.begin(), [](const auto& a, const auto& b) {
-                              return a.position_range == b.position_range;
+                              return a.same_projection(b);
                           });
     };
 
@@ -393,7 +396,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
         for (unsigned i = 0; i < f.spots.count; ++i) {
             const bool stale = static_scene_changed || i >= p.static_spots.count ||
                                p.static_layer_layouts[i] == VK_IMAGE_LAYOUT_UNDEFINED ||
-                               !same_spot_projection(f.spots.lights[i], p.static_spots.lights[i]);
+                               !f.spots.lights[i].same_projection(p.static_spots.lights[i]);
             p.stale_layers[i] = stale ? 1U : 0U;
             any_static_bake |= stale;
         }
@@ -558,8 +561,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                 attachment.imageView = p.static_layer_views[i].get();
                 vkCmdBeginRendering(cmd, &rendering);
                 const auto& lamp = f.spots.lights[i];
-                const glm::vec4 projection{glm::vec3(lamp.position_range), 1.F / lamp.slope};
-                vkCmdPushConstants(cmd, p.depth_layout.get(), VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(projection), &projection);
+                SpotProjection(lamp).bind(cmd, p.depth_layout.get());
                 unsigned first = 0, count = 0, source = 0, instances = 0;
                 int vertex_offset = 0;
                 const auto flush = [&] {
@@ -569,7 +571,8 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                 for (const auto& draw : p.static_raster_draws) {
                     if (!intersects_spot(lamp, draw.bounds)) continue;
                     const VkCullModeFlags cull = draw.closed &&
-                        lamp.position_range.y - draw.bounds.center.y > draw.bounds.extent.y + .04F
+                        glm::dot(lamp.axis,draw.bounds.center-glm::vec3(lamp.position_range)) >
+                            glm::dot(glm::abs(lamp.axis),draw.bounds.extent) + .04F
                         ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
                     if (instances && last_cull == cull && last_vertex == draw.vertex && last_index == draw.index &&
                         first == draw.first && count == draw.count && vertex_offset == draw.offset && source + instances == draw.source) {
@@ -718,9 +721,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                 vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.depth_pipeline.get());
                 vkCmdBindVertexBuffers(cmd, 1, 1, &transforms, &base);
                 vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
-                const glm::vec4 projection{glm::vec3(lamp.position_range), 1.F / lamp.slope};
-                vkCmdPushConstants(cmd, p.depth_layout.get(), VK_SHADER_STAGE_VERTEX_BIT,
-                                   0, sizeof(projection), &projection);
+                SpotProjection(lamp).bind(cmd, p.depth_layout.get());
                 VkBuffer last_vertex{}, last_index{};
                 for (unsigned r = 0; r < dirty.count; ++r) {
                     const auto rect = dirty.rects[r];
@@ -904,8 +905,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
         attachment.imageView = f.layer_views[i].get();
         vkCmdBeginRendering(cmd, &rendering);
         const auto& lamp = f.spots.lights[i];
-        const glm::vec4 projection{glm::vec3(lamp.position_range), 1.F/lamp.slope};
-        vkCmdPushConstants(cmd, p.depth_layout.get(), VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(projection), &projection);
+        SpotProjection(lamp).bind(cmd, p.depth_layout.get());
         unsigned first = 0, count = 0, source = 0, instances = 0;
         int vertex_offset = 0;
         const auto flush = [&] {
@@ -916,7 +916,8 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
             if (!intersects_spot(lamp, draw.bounds) ||
                 !area.intersects(spot_region(lamp,draw.bounds,edge))) continue;
             const VkCullModeFlags cull = draw.closed &&
-                lamp.position_range.y - draw.bounds.center.y > draw.bounds.extent.y + .04F
+                glm::dot(lamp.axis,draw.bounds.center-glm::vec3(lamp.position_range)) >
+                    glm::dot(glm::abs(lamp.axis),draw.bounds.extent) + .04F
                 ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
             if (instances && last_cull == cull && last_vertex == draw.vertex && last_index == draw.index &&
                 first == draw.first && count == draw.count && vertex_offset == draw.offset && source + instances == draw.source) {

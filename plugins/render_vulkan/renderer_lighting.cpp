@@ -105,8 +105,8 @@ void VulkanRenderer::create_lighting_resources() {
     const auto &limits = context_->properties().limits;
     if (limits.maxStorageBufferRange < std::max({
             local_light_buffer_size, local_light_cluster_buffer_size, surface_buffer_size}) ||
-        limits.maxPerStageDescriptorStorageBuffers < 6U ||
-        limits.maxDescriptorSetStorageBuffers < (surface_buffer_size ? 10U : 9U) ||
+        limits.maxPerStageDescriptorStorageBuffers < 7U ||
+        limits.maxDescriptorSetStorageBuffers < (surface_buffer_size ? 11U : 10U) ||
         limits.maxComputeWorkGroupInvocations < 64U ||
         limits.maxComputeWorkGroupSize[0] < 64U ||
         limits.maxComputeWorkGroupCount[0] < maximum_local_lights) {
@@ -452,6 +452,7 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
         VkDescriptorSetLayoutBinding{17, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         VkDescriptorSetLayoutBinding{18, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{19, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{22, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         // Optional project resources form the tail of the bindings and writes.
         VkDescriptorSetLayoutBinding{20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
@@ -475,7 +476,7 @@ void VulkanRenderer::create_lighting_pipelines() {
     const std::array sizes{
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2U * sets},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets * (surface_data_.empty() ? 6U : 9U)},
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, sets * (surface_data_.empty() ? 6U : 7U)},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, sets * (surface_data_.empty() ? 7U : 8U)},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4U * sets},
     };
     const VkDescriptorPoolCreateInfo pool{
@@ -502,6 +503,7 @@ void VulkanRenderer::create_lighting_pipelines() {
                                                      nullptr, lighting_pool_.get(), 1, &layout};
         VK_CHECK(vkAllocateDescriptorSets(context_->device(), &allocation,
                                           &frame.lighting_descriptor_set));
+        frame.entity_material_revision = 0;
         context_->set_debug_name(VK_OBJECT_TYPE_DESCRIPTOR_SET,
                                  handle_value(frame.lighting_descriptor_set),
                                  "lighting frame descriptors");
@@ -1120,6 +1122,31 @@ void VulkanRenderer::update_rain_shelters(const SceneDocument& scene, glm::vec3 
 
 void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view, VkExtent2D extent,
                                       SpotShadowSelector spot_selector) {
+    // Only this retired frame owns the descriptor being updated. Keep the
+    // high-water allocation across revisions and release it with the frame.
+    if (frame.entity_material_revision != entity_material_revision_) {
+        const auto bytes = std::as_bytes(std::span{entity_material_words_});
+        auto& buffer = frame.entity_material_buffer;
+        const bool grow = buffer.size() < bytes.size();
+        if (grow) {
+            GpuBuffer replacement;
+            const auto size = std::min<VkDeviceSize>(context_->properties().limits.maxStorageBufferRange,
+                std::max<VkDeviceSize>(bytes.size(), 2 * buffer.size()));
+            replacement.create(*context_, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO,
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                "entity material parameters");
+            buffer = std::move(replacement);
+        }
+        if (grow || !frame.entity_material_revision) {
+            const VkDescriptorBufferInfo info{buffer.handle(), 0, buffer.size()};
+            const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = frame.lighting_descriptor_set, .dstBinding = 22, .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &info};
+            vkUpdateDescriptorSets(context_->device(), 1, &write, 0, nullptr);
+        }
+        buffer.write(bytes);
+        frame.entity_material_revision = entity_material_revision_;
+    }
     // The frame fence has retired all reads of this copy. A new snapshot
     // reaches each in-flight slot independently, even when the clock stops.
     if (!surface_data_.empty() && frame.surface_revision != surface_revision_) {
@@ -2600,6 +2627,8 @@ void VulkanRenderer::destroy_lighting() noexcept {
         frame.voxel_dirty_buffer.destroy();
         frame.local_light_buffer.destroy();
         frame.surface_buffer.destroy();
+        frame.entity_material_buffer.destroy();
+        frame.entity_material_revision = 0;
         frame.local_light_cluster_buffer.destroy();
         frame.local_light_statistics_readback.destroy();
         frame.local_light_revision = 0U;
