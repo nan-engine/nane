@@ -34,6 +34,7 @@ namespace nane {
     }
     const auto& font = storage ? *storage : default_game_ui_font_atlas();
     session.overlay_canvas().set_font_atlas(&font);
+    session.overlay_canvas().set_image_paths(renderer.game_ui_image_paths());
     renderer.set_game_ui_font_atlas(font);
     return true;
 }
@@ -118,8 +119,9 @@ namespace nane {
             };
         },
         .submit_overlay_vertices = +[](void* const ctx,
-                                       const std::span<const GameUiVertex> verts) {
-            static_cast<Renderer*>(ctx)->set_game_overlay_vertices(verts);
+                                       const std::span<const GameUiVertex> verts,
+                                       const std::span<const GameUiBatch> batches) {
+            static_cast<Renderer*>(ctx)->set_game_overlay_vertices(verts, batches);
         },
         .clear_skinned_poses = +[](void* const ctx) noexcept {
             static_cast<Renderer*>(ctx)->clear_skinned_model_poses();

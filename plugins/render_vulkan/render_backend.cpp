@@ -71,6 +71,7 @@ void Renderer::set_mesh_shader_drawing(bool enabled) noexcept { state_->renderer
 
 MeshShaderStats Renderer::mesh_shader_stats() const noexcept { return state_->renderer.mesh_shader_stats(); }
 unsigned Renderer::snow_grid_triangles() const noexcept { return state_->renderer.snow_grid_triangles(); }
+SurfaceVisibilityStats Renderer::surface_visibility() const noexcept { return state_->renderer.surface_visibility(); }
 
 ModelVertexFormat Renderer::model_vertex_format_actual() const noexcept {
     return state_->renderer.model_vertex_format_actual();
@@ -606,8 +607,13 @@ RenderExtent Renderer::output_extent() const noexcept {
     return {extent.width, extent.height};
 }
 
-void Renderer::set_game_overlay_vertices(std::span<const GameUiVertex> vertices) {
-    state_->renderer.set_game_overlay_vertices(vertices);
+void Renderer::set_game_overlay_vertices(std::span<const GameUiVertex> vertices,
+                                         std::span<const GameUiBatch> batches) {
+    state_->renderer.set_game_overlay_vertices(vertices, batches);
+}
+
+std::span<const std::string> Renderer::game_ui_image_paths() const noexcept {
+    return state_->renderer.game_ui_image_paths();
 }
 
 void Renderer::set_game_ui_font_atlas(const GameUiFontAtlas& atlas) {

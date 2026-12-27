@@ -39,6 +39,28 @@ namespace {
 
 using Json = nlohmann::json;
 
+// Dev publishes a fresh catalog even for a save of the open scene. The live
+// document already drives rendering. Compare the whole non-scene inventory
+// because the watcher can coalesce a scene save with another asset edit.
+bool only_scene_documents_changed(const AssetIndex& before, const AssetIndex& after) {
+    if (before.build != after.build || before.binary != after.binary ||
+        before.profile != after.profile || before.rules != after.rules) return false;
+    auto a = before.assets.begin(), b = after.assets.begin();
+    for (;;) {
+        while (a != before.assets.end() && a->second.kind == "scene") ++a;
+        while (b != after.assets.end() && b->second.kind == "scene") ++b;
+        if (a == before.assets.end() || b == after.assets.end())
+            return a == before.assets.end() && b == after.assets.end();
+        const auto& old_entry = a->second;
+        const auto& new_entry = b->second;
+        if (a->first != b->first || old_entry.kind != new_entry.kind ||
+            old_entry.hash != new_entry.hash || old_entry.derived != new_entry.derived ||
+            old_entry.size != new_entry.size || old_entry.dependencies != new_entry.dependencies) return false;
+        ++a;
+        ++b;
+    }
+}
+
 [[nodiscard]] std::string_view scene_kind_token(
     const SceneNodeKind kind) noexcept {
     switch (kind) {
@@ -728,11 +750,8 @@ EditorApplication::~EditorApplication() {
 int EditorApplication::run(const int argc, char** argv) {
     std::vector<char*> arguments;
     bool share_editor = false;
-    bool explicit_size = false;
     for (int i = 0; i < argc; ++i) {
         const std::string_view arg(argv[i]);
-        if (arg == "--width" || arg == "--height" || arg.starts_with("--width=") || arg.starts_with("--height="))
-            explicit_size = true;
         if (i > 0 && arg == "--agent-host") share_editor = true;
         else arguments.push_back(argv[i]);
     }
@@ -764,7 +783,7 @@ int EditorApplication::run(const int argc, char** argv) {
         }
     }
     initialize(options_);
-    ui_.load_workspace(!explicit_size, options_.mcp_stdio);
+    ui_.load_workspace(scene_, options_.mcp_stdio, arguments);
     if (share_editor) ui_.start_agent_host();
     if (options_.mcp_stdio) {
 #ifdef NANE_TEAM_UI
@@ -1045,13 +1064,16 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
         if (dev_updates_ && !renderer_.assets_pending()) {
             std::string error;
             if (auto next=dev_updates_->take(error);next && next->index().generation!=content_mount_->index().generation) {
+                const bool scenes_only = only_scene_documents_changed(content_mount_->index(), next->index());
                 publish_assets(dev_asset_path_,next);
-                if (plugins.reload_bindings(error)) {
+                if (scenes_only || plugins.reload_bindings(error)) {
                     content_mount_=std::move(next);
                     ui_.storage_generation_changed();
                     // Preserve unsaved edits. The next Play/scene load sees the new document.
-                    if (ui_.play_state()!=EditorPlayState::playing) ui_.model_bindings_changed=true;
-                    submitted_scene_revision_=0;
+                    if (!scenes_only) {
+                        if (ui_.play_state()!=EditorPlayState::playing) ui_.model_bindings_changed=true;
+                        submitted_scene_revision_=0;
+                    }
                 } else publish_assets(dev_asset_path_,content_mount_);
             }
             if (!error.empty()) ui_.report_asset_error(std::move(error));
@@ -1093,6 +1115,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
             const auto provider = make_renderer_skeletal_provider(&renderer_);
             edit_animator_preview_.clear(&provider);
             renderer_.reset_editor_asset_cache();
+            ++editor_asset_resets_;
             submitted_scene_instance_id_ = 0;
         }
         if (ui_.consume_startup_camera_requested()) {
@@ -1992,6 +2015,7 @@ void EditorApplication::execute_mcp_command(
         succeed("performance metrics reset", Json{{"reset", true}});
         return;
     case McpCommandType::editor_get_state: {
+        const auto surface = renderer_.surface_visibility();
         const char* play_state = "edit";
         if (ui_.play_state() == EditorPlayState::playing) {
             play_state = "playing";
@@ -2005,7 +2029,9 @@ void EditorApplication::execute_mcp_command(
             "live editor state",
             Json{
                 {"protocol_version", "2025-11-25"},
-                {"storage",{{"mounted",bool(content_mount_)},{"reads",io.reads},{"opens",io.opens},
+                {"storage",{{"mounted",bool(content_mount_)},
+                            {"generation",content_mount_ ? content_mount_->index().generation : 0U},
+                            {"editor_asset_resets",editor_asset_resets_},{"reads",io.reads},{"opens",io.opens},
                             {"bytes",io.bytes},{"failed",io.failed},{"repeated",io.repeated},
                             {"served_from_memory",io.served_from_memory}}},
                 {"mode", play_state},
@@ -2024,6 +2050,12 @@ void EditorApplication::execute_mcp_command(
                 {"mesh_shader_draws", renderer_.mesh_shader_stats().draw_commands},
                 {"mesh_shader_terrain_draws", renderer_.mesh_shader_stats().terrain_commands},
                 {"snow_grid_triangles", renderer_.snow_grid_triangles()},
+                {"snow_grid_visibility_valid", surface.valid},
+                {"snow_grid_hiz_active", surface.hiz_active},
+                {"snow_grid_generated_triangles", surface.generated},
+                {"snow_grid_frustum_rejected_triangles", surface.frustum_rejected},
+                {"snow_grid_occlusion_rejected_triangles", surface.occlusion_rejected},
+                {"snow_grid_submitted_triangles", surface.submitted},
                 {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
                 {"impostor_type", impostor_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_type)]},
                 {"impostor_debug", impostor_debug_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_debug)]},

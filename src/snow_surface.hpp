@@ -2,6 +2,7 @@
 
 #include "snow_settings.hpp"
 #include "project_surface.hpp"
+#include "surface_stream.hpp"
 #include <glm/geometric.hpp>
 #include <glm/vec3.hpp>
 
@@ -18,11 +19,7 @@
 
 namespace nane {
 
-struct TerrainVertex {
-    float position[3];
-    std::int16_t normal_x, normal_z;
-};
-static_assert(sizeof(TerrainVertex) == 16);
+using TerrainVertex = SurfaceVertex;
 
 // Triangle strip rows run from +Z to -Z.
 // The CPU field supplies both the rendered height and synchronous sole contact queries.
@@ -115,30 +112,42 @@ public:
         std::uint64_t revision{};
         // configure() reserves the bounded packet. set_work() rejects any
         // update that would allocate in the noexcept submission callback.
-        void set(std::span<const std::byte> bytes,unsigned count) noexcept {
+        void set(std::span<const std::byte> bytes,unsigned patch_total) noexcept {
             data.assign(bytes.begin(),bytes.end());
-            patches=count;
+            patches=patch_total;
             ++revision;
         }
     };
     [[nodiscard]] const auto& packets() const noexcept { return packets_; }
     [[nodiscard]] bool programmed() const noexcept {return programmed_;}
+    [[nodiscard]] bool streamed() const noexcept { return tiled_ && streamed_; }
+    [[nodiscard]] std::array<std::uint64_t,3> depth_revision() const noexcept {
+        if (!streamed()) return {};
+        return {revision_,packets_[1].patches?packets_[1].revision:0U,
+                          packets_[2].patches?packets_[2].revision:0U};
+    }
+    [[nodiscard]] const SurfaceStream& stream() const noexcept { return stream_; }
     [[nodiscard]] bool drawable() const noexcept { return enabled() || patch_count(); }
     [[nodiscard]] unsigned patch_count() const noexcept {
         return batches_[0].size()+batches_[1].size()+packets_[1].patches+packets_[2].patches;
     }
     [[nodiscard]] unsigned triangle_count() const noexcept {
         const auto side = tile_side()-1;
-        const auto grid = computed() ? computed_triangles_ : !detail_.order.empty() ? detail_.triangles :
+        const auto grid = streamed() ? stream_.triangles() : computed() ? computed_triangles_ : !detail_.order.empty() ? detail_.triangles :
                           tiled_ ? 2U*side*side : settings_.enabled ? triangles : 0U;
         return grid + patch_count()*2U*(SnowPatch::side-1)*(SnowPatch::side-1);
     }
 
-    void configure(const SnowSurfaceSettings& settings, bool allow_tile = false,bool allow_work=false) {
+    void configure(const SnowSurfaceSettings& settings, bool allow_tile = false,bool allow_work=false,
+                   bool allow_topology=false) {
         if (!settings.valid()) return;
         if (tiled_) { tiled_ = false; ++revision_; }
-        tile_ready_ = allow_tile && !settings.enabled;
+        // Direct project meshes only need a free scene surface. The grid and
+        // packet paths additionally use resources provisioned by the family.
+        geometry_ready_ = !settings.enabled;
+        tile_ready_ = allow_tile && geometry_ready_;
         work_ready_=tile_ready_ && allow_work;
+        topology_ready_=tile_ready_ && allow_topology;
         clear_work();
         if(work_ready_) for(unsigned i=0;i<3;++i) packets_[i].data.reserve(SnowWork::capacity[i]);
         detail_.clear();
@@ -186,6 +195,9 @@ public:
     [[nodiscard]] glm::vec2 tile_corner() const noexcept { return corner_; }
     [[nodiscard]] float tile_pitch() const noexcept { return spacing_.x; }
     void completed_mesh(unsigned faces) noexcept { computed_triangles_=faces; }
+    void completed_surface(std::uint64_t topology,std::uint64_t revision,unsigned faces) noexcept {
+        if (streamed()) stream_.complete(topology,revision,faces);
+    }
     [[nodiscard]] unsigned grid_triangles() const noexcept {
         return triangle_count()-patch_count()*2U*(SnowPatch::side-1)*(SnowPatch::side-1);
     }
@@ -199,6 +211,34 @@ public:
     }
 
     bool set_tile(SnowTile tile) noexcept {
+        if (tile.first_row==SnowTile::topology_update)
+            return topology_ready_ && tile.topology && set_uniform(tile.topology->grid,0,0,0,tile.topology);
+        if (tile.first_row==SnowTile::geometry_update) {
+            if (!geometry_ready_ || !tile.geometry) return false;
+            const auto& g=*tile.geometry;
+            const bool active=streamed() && stream_.partitioned();
+            if (!(std::abs(g.corner.x)<=100000.F && std::abs(g.corner.y)<=100000.F &&
+                  g.spacing>0 && std::isfinite(g.spacing)) || !valid_companions(g)) return false;
+            const auto before=stream_.revision();
+            if (!stream_.apply(g,active)) return false;
+            if (!active) activate_stream();
+            if (before!=stream_.revision()) ++revision_;
+            update_companions(g);
+            return true;
+        }
+        if (tile.first_row==SnowTile::cluster_update)
+            return tile_ready_ && tile.valid() && set_uniform(*tile.clusters.grid,tile.clusters.stride,
+                                                             tile.clusters.capacity,tile.clusters.factor());
+        if (tile.first_row==SnowTile::uniform_update)
+            return tile_ready_ && tile.uniform && set_uniform(*tile.uniform);
+        if (tile.first_row==SnowTile::surface_update) {
+            const bool active=streamed() && !stream_.width() && !stream_.partitioned();
+            const auto before=stream_.revision();
+            if (!geometry_ready_ || !tile.surface || !stream_.apply(*tile.surface,active)) return false;
+            if (!active) activate_stream();
+            if (stream_.revision()!=before) ++revision_;
+            return true;
+        }
         if(tile.first_row==SnowTile::work_update) return set_work(tile.layers);
         const bool custom=tile.first_row==SnowTile::mesh_update;
         const bool compute=tile.first_row==SnowTile::compute_update;
@@ -238,8 +278,48 @@ public:
     }
 
 private:
+    SurfaceStream stream_;
+    bool streamed_{};
+    void activate_stream() noexcept {
+        clear_work();
+        for (auto& batch:batches_) batch.replace({});
+        detail_.clear();
+        tiled_=streamed_=true;
+        computed_=wide_=fine_center_=false;
+    }
+    bool valid_companions(const auto& grid) const noexcept {
+        if (grid.update_fixed || grid.update_moving) {
+            if (!work_ready_ || !grid.work) return false;
+            const auto valid=[&](unsigned i,unsigned patch_total,unsigned limit) {
+                const auto bytes=grid.work->packets[i].size();
+                return patch_total<=limit && (!patch_total || bytes) && bytes%16==0 &&
+                       bytes<=SnowWork::capacity[i] && bytes<=packets_[i].data.capacity();
+            };
+            if ((grid.update_fixed && !valid(1,grid.work->fixed,SnowPatch::fixed_limit)) ||
+                (grid.update_moving && !valid(2,grid.work->moving,SnowPatch::moving_limit))) return false;
+        }
+        return true;
+    }
+    void update_companions(const auto& grid) noexcept {
+        corner_=grid.corner;
+        spacing_=glm::vec2(grid.spacing);
+        if (grid.update_fixed) packets_[1].set(grid.work->packets[1],grid.work->fixed);
+        if (grid.update_moving) packets_[2].set(grid.work->packets[2],grid.work->moving);
+        programmed_|=grid.update_fixed || grid.update_moving;
+    }
+    bool set_uniform(const UniformSnowGrid& grid,unsigned stride=0,unsigned capacity=0,unsigned factor=0,
+                     const SurfaceCompute* compute=nullptr) noexcept {
+        const bool start=!streamed() || !stream_.width();
+        const bool same=!start && grid.width==stream_.width() && grid.corner==corner_ && grid.spacing==spacing_.x;
+        const auto before=stream_.revision();
+        if (!valid_companions(grid) || !stream_.apply(grid,same,stride,capacity,factor,compute)) return false;
+        if (start) activate_stream();
+        if (before!=stream_.revision()) ++revision_;
+        update_companions(grid);
+        return true;
+    }
     std::array<Packet,3> packets_;
-    bool programmed_{},work_ready_{};
+    bool programmed_{},work_ready_{},topology_ready_{};
     void clear_work() noexcept {
         if(!programmed_) return;
         for(auto& packet:packets_) packet.set({},0);
@@ -248,7 +328,7 @@ private:
     bool set_work(const SnowLayers* layer) noexcept {
         if(!work_ready_ || !layer || !layer->work || layer->topology) return false;
         const auto& w=*layer->work;
-        const bool start=!programmed_;
+        const bool start=!programmed_ || streamed();
         if(start && !(layer->update_bed && layer->update_fixed && layer->update_moving)) return false;
         if(w.fixed>SnowPatch::fixed_limit || w.moving>SnowPatch::moving_limit) return false;
         for(unsigned i=0;i<3;++i)
@@ -285,9 +365,10 @@ private:
         const int side = tile.wide ? wide_width : tile_width;
         if (!tile_ready_ || !tile.valid() ||
             (tile.samples.size()!=static_cast<std::size_t>(side*side) &&
-             (!tiled_ || computed_!=compute || tile.wide!=wide_ || tile.fine_center!=fine_center_ || tile.corner!=corner_ || tile.spacing!=spacing_.x))) return false;
+             (!tiled_ || streamed_ || computed_!=compute || tile.wide!=wide_ || tile.fine_center!=fine_center_ || tile.corner!=corner_ || tile.spacing!=spacing_.x))) return false;
         for (const auto& s : tile.samples) if (!(std::abs(s.height) <= 100000.F)) return false;
         tiled_ = true;
+        streamed_=false;
         computed_=compute;
         wide_ = tile.wide;
         fine_center_ = tile.fine_center;
@@ -347,14 +428,15 @@ public:
     }
 
     [[nodiscard]] std::optional<float> height(glm::vec2 xz) const noexcept {
-        if (!enabled()) return {};
+        if (!enabled() || (streamed() && !stream_.width())) return {};
         const auto g = grid(xz);
         const int w = tiled_ ? tile_side() : columns, h = tiled_ ? tile_side() : rows;
         if (!(g.x >= 0 && g.y >= 0 && g.x <= w - 1 && g.y <= h - 1)) return {};
         const int x = std::min(static_cast<int>(g.x), w - 2), z = std::min(static_cast<int>(g.y), h - 2);
         const float u = g.x - x, v = g.y - z;
         const auto i = z*w+x;
-        const auto sample=[&](int k){return computed()?samples_[k].height:vertices_[k].position[1];};
+        const auto sample=[&](int k){return streamed()?stream_.samples()[k].height:
+                                           computed()?samples_[k].height:vertices_[k].position[1];};
         const float a=sample(i), b=sample(i+1), c=sample(i+w), d=sample(i+w+1);
         // Terrain strip has the diagonal from top-left to bottom-right.
         return u > v ? a + u*(b-a) + v*(d-b) : a + v*(c-a) + u*(d-c);
@@ -428,7 +510,7 @@ public:
 
     [[nodiscard]] std::uint64_t revision() const noexcept { return revision_; }
     [[nodiscard]] std::span<const TerrainVertex> changed_vertices(std::uint64_t since, std::size_t& first) const noexcept {
-        if (computed() || !enabled() || since == revision_) return {};
+        if (computed() || streamed() || !enabled() || since == revision_) return {};
         std::size_t begin = 0, end = tiled_ ? tile_side() : rows;
         while (begin < end && row_revision_[begin] <= since) ++begin;
         while (end > begin && row_revision_[end - 1] <= since) --end;
@@ -446,7 +528,7 @@ private:
             z0 = std::min(z0,r.z0); z1 = std::max(z1,r.z1);
         }
     };
-    int tile_side() const noexcept { return wide_ ? wide_width : tile_width; }
+    int tile_side() const noexcept { return streamed() ? stream_.width() : wide_ ? wide_width : tile_width; }
     glm::vec2 grid(glm::vec2 p) const noexcept {
         const glm::vec2 q{(p.x-corner_.x)/spacing_.x, (corner_.y-p.y)/spacing_.y};
         if (tiled_ && fine_center_) return {ContactSnowGrid::coordinate(q.x),ContactSnowGrid::coordinate(q.y)};
@@ -478,7 +560,7 @@ private:
         }
     }
     SnowSurfaceSettings settings_{};
-    bool tiled_ = false, tile_ready_ = false, wide_ = false, fine_center_ = false;
+    bool tiled_ = false, tile_ready_ = false, geometry_ready_ = false, wide_ = false, fine_center_ = false;
     glm::vec2 corner_{}, spacing_{1.0F};
     std::vector<float> rest_heights_;
     std::vector<TerrainVertex> vertices_;

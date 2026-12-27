@@ -12,22 +12,22 @@
 #include <locale>
 
 namespace nane {
-void TerrainCanvas::brush(float x, float z, float radius, float height_delta, int paint_layer) noexcept {
-    if (paint_layer > 2 || !std::isfinite(x) || !std::isfinite(z) || !std::isfinite(height_delta) ||
+void TerrainCanvas::brush(float x, float z, float radius, float height_delta, int paint_layer,
+                          float strength,float hardness) noexcept {
+    if (paint_layer>=0) {
+        paint.brush(x/cells,z/cells,radius/cells,static_cast<unsigned>(paint_layer),strength,hardness);
+        return;
+    }
+    if (!std::isfinite(x) || !std::isfinite(z) || !std::isfinite(height_delta) ||
         !std::isfinite(radius) || radius <= 0)
         return;
     for (std::size_t row = 0; row <= cells; ++row)
         for (std::size_t col = 0; col <= cells; ++col) {
-            const float offset = paint_layer >= 0 ? 0.5F : 0.F;
-            const float distance =
-                std::hypot(static_cast<float>(col) + offset - x, static_cast<float>(row) + offset - z);
+            const float distance = std::hypot(static_cast<float>(col)-x,static_cast<float>(row)-z);
             if (distance >= radius)
                 continue;
-            if (paint_layer < 0) {
-                auto& h = heights[row * (cells + 1) + col];
-                h = std::clamp(h + height_delta * (1.F - distance / radius), -128.F, 128.F);
-            } else if (row < cells && col < cells)
-                layers[row * cells + col] = static_cast<unsigned char>(paint_layer);
+            auto& h = heights[row * (cells + 1) + col];
+            h = std::clamp(h + height_delta * (1.F - distance / radius), -128.F, 128.F);
         }
 }
 
@@ -42,28 +42,28 @@ struct SurfaceSources {
     }
 };
 
-nlohmann::json terrain_recipe(const TerrainCanvas& grid) {
-    return {{"size", grid.size}, {"heights", grid.heights}, {"layers", grid.layers}};
+nlohmann::json terrain_recipe(const TerrainCanvas& grid,const std::filesystem::path& package) {
+    return {{"size", grid.size}, {"heights", grid.heights}, {"paint",terrain_paint_recipe(grid.paint,package)}};
 }
 
-void write_grid(std::ostream& out, const TerrainCanvas& grid, bool embed_recipe) {
+void write_grid(std::ostream& out, const TerrainCanvas& grid) {
     constexpr auto n = TerrainCanvas::cells;
-    if (embed_recipe) out << "# nane_terrain " << terrain_recipe(grid).dump() << '\n';
     for (std::size_t row = 0; row <= n; ++row)
         for (std::size_t col = 0; col <= n; ++col)
             out << "v " << grid.size * (static_cast<float>(col) / n - 0.5F) << ' '
                 << grid.heights[row * (n + 1) + col] << ' '
                 << grid.size * (static_cast<float>(row) / n - 0.5F) << '\n';
-    for (int layer = 0; layer < 3; ++layer) {
-        out << "usemtl layer" << layer << '\n';
-        for (std::size_t row = 0; row < n; ++row)
-            for (std::size_t col = 0; col < n; ++col) {
-                if (grid.layers[row * n + col] != layer)
-                    continue;
-                const auto a = row * (n + 1) + col + 1, b = a + n + 1;
-                out << "f " << a << ' ' << b << ' ' << a + 1 << "\nf " << a + 1 << ' ' << b << ' ' << b + 1
-                    << '\n';
-            }
+    // The model shader flips V. The first painted row is the minimum world Z.
+    for (unsigned row=0;row<=n;++row) for (unsigned col=0;col<=n;++col)
+        out<<"vt "<<float(col)/n<<' '<<1.F-float(row)/n<<'\n';
+    out<<"usemtl blend\n";
+    for (unsigned row=0;row<n;++row) for (unsigned col=0;col<n;++col) {
+        const auto a=row*(n+1)+col+1,b=a+n+1;
+        const auto face=[&](unsigned x,unsigned y,unsigned z) {
+            out<<"f "<<x<<'/'<<x<<' '<<y<<'/'<<y<<' '<<z<<'/'<<z<<'\n';
+        };
+        face(a,b,a+1);
+        face(a+1,b,b+1);
     }
 }
 
@@ -112,17 +112,15 @@ bool bake_world_surface(const std::filesystem::path& assets, const TerrainCanvas
         std::ofstream mtl(source.materials);
         obj.imbue(std::locale::classic());
         obj << std::setprecision(9) << "mtllib surface.mtl\ns 1\n";
-        mtl << "newmtl layer0\nKd 0.19 0.35 0.09\nnewmtl layer1\nKd 0.39 0.23 0.12\n"
-               "newmtl layer2\nKd 0.45 0.45 0.47\nnewmtl asphalt\nKd 0.12 0.12 0.13\n"
-               "newmtl water\nKd 0.08 0.35 0.52\nNs 110\n";
-        const bool separate_recipe = !spline && binary_store(assets.parent_path());
+        if (spline) mtl<<"newmtl asphalt\nKd 0.12 0.12 0.13\nnewmtl water\nKd 0.08 0.35 0.52\nNs 110\n";
+        else mtl<<"newmtl blend\nKd 1 1 1\n";
         if (spline) {
             if (!write_ribbon(obj, *spline, width, river)) {
                 error = "The spline needs a nonzero length and tangent.";
                 return false;
             }
         } else
-            write_grid(obj, terrain, !separate_recipe);
+            write_grid(obj, terrain);
         obj.close();
         mtl.close();
         if (!obj || !mtl) {
@@ -130,19 +128,37 @@ bool bake_world_surface(const std::filesystem::path& assets, const TerrainCanvas
             return false;
         }
         StudioAssetPublication publication;
-        if (separate_recipe && !publication.begin(assets, stem, error)) return false;
+        if (!spline && !publication.begin(assets, "terrain", error)) return false;
         const auto result = import_asset(source.mesh, {
-            .asset_root = separate_recipe ? publication.staging_root() : assets});
+            .asset_root = !spline ? publication.staging_root() : assets});
         if (!result) {
             error = result.error().message;
             return false;
         }
-        if (separate_recipe) {
+        if (!spline) {
             const auto package = result->primary_asset.parent_path();
-            std::ofstream recipe(publication.staging_root() / package / "terrain.studio.json", std::ios::binary);
-            recipe << terrain_recipe(terrain);
+            const auto folder=publication.staging_root()/package;
+            const auto metadata=publication.staging_root()/result->primary_asset;
+            std::ifstream input(metadata,std::ios::binary);
+            auto document=nlohmann::json::parse(input);
+            input.close();
+            write_terrain_material(assets,folder,terrain.paint);
+            // The cooker embeds the material index in the mesh as well as
+            // metadata. Preserve the importer's unused default slot, if any.
+            for (auto& submesh:document.at("submeshes")) {
+                const auto index=submesh.at("material_index").get<std::size_t>();
+                document.at("materials").at(index)="blend.nanematerial.json";
+                submesh["material"]="blend.nanematerial.json";
+            }
+            std::ofstream output(metadata,std::ios::binary);
+            output<<document;
+            output.close();
+            std::ofstream recipe(folder/"terrain.studio.json",std::ios::binary);
+            const auto json=terrain_recipe(terrain,package).dump();
+            if (json.size()>(2U<<20)) throw std::runtime_error("Terrain brush recipe exceeds 2 MiB.");
+            recipe<<json;
             recipe.close();
-            if (!recipe) {
+            if (!recipe || !output) {
                 error = "Cannot stage the terrain brush recipe.";
                 return false;
             }
@@ -172,7 +188,12 @@ bool load_terrain_canvas(const std::filesystem::path& assets, std::string_view m
         if (auto view = binary_view(assets)) {
             const auto key = content_name(directory.lexically_relative(assets) / "terrain.studio.json");
             if (const auto* entry = view->lookup(key); entry && entry->kind == "meta")
-                j = nlohmann::json::from_msgpack(view->read_all(*entry, 65536));
+                j = nlohmann::json::from_msgpack(view->read_all(*entry, 2U<<20));
+        } else if (std::filesystem::exists(directory/"terrain.studio.json")) {
+            const auto file=local_path(assets,content_name(directory.lexically_relative(assets)/"terrain.studio.json"),false,error);
+            std::vector<std::uint8_t> bytes;
+            if (file.empty() || !read_local_file(file,2U<<20,bytes,error)) return false;
+            j=nlohmann::json::parse(bytes);
         } else {
             std::ifstream input(directory / "source" / (stem + ".obj"));
             std::string line;
@@ -189,20 +210,26 @@ bool load_terrain_canvas(const std::filesystem::path& assets, std::string_view m
             }
         }
         TerrainCanvas loaded;
-        if (!j.is_object() || j.at("heights").size() != loaded.heights.size() ||
-            j.at("layers").size() != loaded.layers.size()) {
+        if (!j.is_object() || j.at("heights").size() != loaded.heights.size()) {
             error = "Brush terrain recipe is unavailable.";
             return false;
         }
         j.at("size").get_to(loaded.size);
         j.at("heights").get_to(loaded.heights);
-        for (std::size_t k = 0; k < loaded.layers.size(); ++k) {
-            const auto& layer = j.at("layers").at(k);
-            if (!layer.is_number_unsigned() || layer > 2) {
-                error = "Invalid terrain layer.";
-                return false;
+        if (j.contains("paint")) loaded.paint=read_terrain_paint(assets,j.at("paint"));
+        else {
+            // Preserve the original cell centers. Between centers, filtering
+            // now interpolates the neighboring one-hot weights.
+            const auto& layers=j.at("layers");
+            constexpr auto n=TerrainCanvas::cells;
+            if (!layers.is_array() || layers.size()!=n*n) throw std::runtime_error("Invalid terrain layer count.");
+            loaded.paint.width=loaded.paint.height=n;
+            loaded.paint.weights.assign(4*n*n,0);
+            for (std::size_t k=0;k<layers.size();++k) {
+                const auto& layer=layers[k];
+                if (!layer.is_number_unsigned() || layer>2) throw std::runtime_error("Invalid terrain layer.");
+                loaded.paint.weights[4*k+layer.get<unsigned>()]=255;
             }
-            loaded.layers[k] = layer.get<unsigned char>();
         }
         if (!std::isfinite(loaded.size) || loaded.size < 1 || loaded.size > 1024 ||
             !std::ranges::all_of(loaded.heights,
@@ -210,7 +237,7 @@ bool load_terrain_canvas(const std::filesystem::path& assets, std::string_view m
             error = "Invalid terrain dimensions or heights.";
             return false;
         }
-        canvas = loaded;
+        canvas = std::move(loaded);
         return true;
     } catch (const std::exception& e) {
         error = e.what();

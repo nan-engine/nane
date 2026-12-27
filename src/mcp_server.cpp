@@ -1379,7 +1379,7 @@ void append_performance_tools(Json& tools) {
         object_schema(), false, false, true));
     tools.push_back(tool_definition(
         "editor.scene.save", "Save authored scene",
-        "Atomically save the canonical editor/game scene JSON.",
+        "Save the authored scene, then save this editor session's layout. Each file is replaced atomically.",
         object_schema(), false, false, true));
     tools.push_back(tool_definition(
         "editor.history.undo", "Undo scene edit",

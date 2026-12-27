@@ -1,0 +1,77 @@
+#version 460
+// Project-replaceable vertex generation only. No topology or allocation counters.
+layout(local_size_x=8,local_size_y=8) in;
+layout(push_constant) uniform Region {
+    vec2 corner;
+    float spacing;
+    int width;
+    ivec2 first;
+    ivec2 end;
+} pc;
+layout(set=0,binding=0,std430) readonly buffer Source { uvec2 field[]; };
+layout(set=0,binding=1,std430) writeonly buffer Grid { uvec4 vertices[]; };
+
+float elevation(int k) { return uintBitsToFloat(field[k].x); }
+
+vec2 gridSlope(ivec2 p) {
+    int n=pc.width;
+    int k=p.y*n+p.x;
+    ivec2 a=min(p,ivec2(1)), b=min(ivec2(n-1)-p,ivec2(1));
+    return vec2(elevation(k-a.x)-elevation(k+b.x),
+                    elevation(k+b.y*n)-elevation(k-a.y*n))/(pc.spacing*vec2(a+b));
+}
+void vertex(int k,vec2 p,float y,vec2 slope,uint attributes) {
+    vec2 normal=slope*inversesqrt(1.+dot(slope,slope));
+    ivec2 v=ivec2(round(normal*vec2(511,1023)));
+    uint packed=(uint(v.x*64)&65535u)|(((attributes>>11)&31u)<<1)|1u|
+                (uint(v.y*32)<<16)|(((attributes>>3)&31u)<<16);
+    vec2 xz=pc.corner+pc.spacing*vec2(p.x,-p.y);
+    vertices[k]=uvec4(floatBitsToUint(vec3(xz.x,y,xz.y)),packed);
+}
+
+// Same monotone profile as snow_grid. Sample coordinates stay on the input
+// lattice at each original sample. Clamp the stencil at the outer border.
+float tangent(float a,float b) { return a*b>0.?2.*a*b/(a+b):0.; }
+vec2 curve(float a,float b,float c,float d,float t) {
+    float delta=c-b, m=tangent(b-a,delta), r=tangent(delta,d-c);
+    float s=3.*delta-2.*m-r,q=m+r-2.*delta;
+    return vec2(b+t*(m+t*(s+t*q)),m+t*(2.*s+3.*t*q));
+}
+int sampleAt(ivec2 p) {
+    p=clamp(p,ivec2(0),ivec2(pc.width-1));
+    return p.y*pc.width+p.x;
+}
+vec2 row(ivec2 p,float t) {
+    ivec2 dx=ivec2(1,0);
+    return curve(elevation(sampleAt(p-dx)),elevation(sampleAt(p)),
+                 elevation(sampleAt(p+dx)),elevation(sampleAt(p+2*dx)),t);
+}
+vec2 pigment(ivec2 p) {
+    uint bits=field[sampleAt(p)].y;
+    return vec2(bits&255u,(bits>>8)&255u);
+}
+void refine() {
+    // Older hosts leave the subdivision component zero.
+    int n=pc.width,factor=pc.end.x>0?pc.end.x:3,side=pc.first.y*factor+1;
+    ivec2 q=ivec2(gl_WorkGroupID.yz)*8+ivec2(gl_LocalInvocationID.xy);
+    if (any(greaterThanEqual(q,ivec2(side)))) return;
+    uvec2 job=field[n*n+gl_WorkGroupID.x];
+    int start=int(job.x);
+    ivec2 p=ivec2(start%n,start/n)+q/factor;
+    vec2 f=vec2(q%factor)/float(factor);
+    ivec2 dx=ivec2(1,0),dz=ivec2(0,1);
+    vec2 b=row(p,f.x), c=row(p+dz,f.x);
+    vec2 y=curve(row(p-dz,f.x).x,b.x,c.x,row(p+2*dz,f.x).x,f.y);
+    vec2 slope=vec2(-mix(b.y,c.y,f.y),y.y)/pc.spacing;
+    if (all(equal(q%factor,ivec2(0)))) slope=gridSlope(p);
+    vec2 color=mix(mix(pigment(p),pigment(p+dx),f.x),mix(pigment(p+dz),pigment(p+dx+dz),f.x),f.y);
+    uvec2 attributes=uvec2(round(color));
+    vertex(int(job.y)+q.y*side+q.x,vec2(p)+f,y.x,slope,attributes.x|(attributes.y<<8));
+}
+void main() {
+    if (pc.first.x<0) { refine(); return; }
+    ivec2 p=pc.first+ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p,pc.end))) return;
+    int k=p.y*pc.width+p.x;
+    vertex(k,vec2(p),elevation(k),gridSlope(p),field[k].y);
+}

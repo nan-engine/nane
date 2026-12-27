@@ -26,6 +26,9 @@ bool occludedBounds(vec3 center, vec3 extent, mat4 projection, vec4 params, vec2
     vec2 uvPad=guard+vec2(params.w*0.25);
     low-=uvPad; high+=uvPad;
     if (any(lessThan(low,vec2(0.0))) || any(greaterThanEqual(high,vec2(1.0)))) return false;
+#ifdef NANE_HIZ_HISTORY_MASK
+    if (invalidHistory(low,high)) return false;
+#endif
     uvec2 mip0Size=max(uvec2(1u),uvec2(params.xy));
     uint maxMip=uint(params.z);
     vec2 span=max((high-low)*vec2(mip0Size),vec2(1e-6));

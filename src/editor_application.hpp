@@ -112,6 +112,7 @@ private:
     std::shared_ptr<class AssetVfs> content_mount_;
     std::unique_ptr<struct DevUpdates> dev_updates_;
     std::filesystem::path dev_asset_path_;
+    std::uint64_t editor_asset_resets_ = 0;
     std::string project_name_{};
     McpControlPlane mcp_control_{};
     McpServer mcp_server_{mcp_control_, McpServerProfile::editor};

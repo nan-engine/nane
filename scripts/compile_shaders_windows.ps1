@@ -1,4 +1,4 @@
-param([switch]$SsilvbOnly, [switch]$LightVolumeOnly, [switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly, [switch]$DisplayOnly)
+param([switch]$SsilvbOnly, [switch]$LightVolumeOnly, [switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly, [switch]$DisplayOnly, [switch]$SurfaceGridOnly, [switch]$GameUiOnly)
 $ErrorActionPreference = "Stop"
 
 $rendererRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -37,7 +37,7 @@ $spirvOpt = Resolve-VulkanTool "spirv-opt.exe" -AllowMissing
 $spirvVal = Resolve-VulkanTool "spirv-val.exe" -AllowMissing
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
-if (!$SsilvbOnly -and !$LightVolumeOnly -and !$SpomOnly -and !$ModelOnly -and !$WeatherOnly -and !$DisplayOnly) {
+if (!$SsilvbOnly -and !$LightVolumeOnly -and !$SpomOnly -and !$ModelOnly -and !$WeatherOnly -and !$DisplayOnly -and !$SurfaceGridOnly -and !$GameUiOnly) {
     $dxc = Resolve-VulkanTool "dxc.exe"
     $tressfx = Join-Path $outputRoot 'tressfx.comp.spv'
     # DXC's Vulkan 1.2 target emits SPIR-V 1.5 as required by the engine.
@@ -56,6 +56,7 @@ function Compile-Shader {
         [string[]]$ExtraArguments = @()
     )
 
+    if ($SurfaceGridOnly -and $Source -notin @('surface_grid.comp','surface_draw.comp','surface_guard.comp')) { return }
     if ($SsilvbOnly -and $Source -notin @("ssilvb.frag","ssilvb_resolve.frag")) { return }
     if ($DisplayOnly -and $Source -notin @('tonemap.frag','composite.frag','motion_blur.frag',
             'smaa_edge.frag','smaa_neighborhood.frag','smaa_neighborhood_history.frag','smaa_temporal_resolve.frag')) { return }
@@ -109,6 +110,12 @@ function Compile-Shader {
     }
 }
 
+if ($GameUiOnly) {
+    Compile-Shader -Source 'game_ui.vert' -Output 'game_ui.vert.spv'
+    Compile-Shader -Source 'game_ui.frag' -Output 'game_ui.frag.spv'
+    return
+}
+
 # Every ordinary source must get fresh SPIR-V. SMAA's preset shaders are
 # compiled separately below; a hand-maintained subset previously missed sky.vert.
 $presetShaders = @(
@@ -130,6 +137,7 @@ foreach ($shader in $regularShaders) {
     }
     Compile-Shader -Source $shader.Name -Output ($shader.Name + '.spv') -ExtraArguments $extraArguments
 }
+Compile-Shader -Source 'surface_draw.comp' -Output 'surface_draw_hiz.comp.spv' -ExtraArguments @('-DNANE_SURFACE_HIZ=1')
 Compile-Shader -Source 'tressfx.vert' -Output 'tressfx_aa.vert.spv' -ExtraArguments @('-DNANE_TEMPORAL=1')
 Compile-Shader -Source 'fog.frag' -Output 'fog_trace.frag.spv' -ExtraArguments @('-DNANE_FOG_TRACE=1')
 Compile-Shader -Source 'fog.frag' -Output 'fog_resolve.frag.spv' -ExtraArguments @('-DNANE_FOG_RESOLVE=1')

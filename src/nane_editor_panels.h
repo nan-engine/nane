@@ -30,6 +30,27 @@ typedef struct NaneEditorPanelV1 {
     void (*draw)(void* context, const NaneEditorUiV1* ui);
 } NaneEditorPanelV1;
 
+// Standalone dockable window with an automatic Window menu entry. Use a
+// stable, unique service name. The host owns all layout state. The original
+// panel ABI above continues to edit values owned by the provider.
+#define NANE_EDITOR_WINDOW_PREFIX "nane.editor.window."
+#define NANE_EDITOR_WINDOW_VERSION 1u
+typedef struct NaneEditorWindowUiV1 {
+    NaneEditorUiV1 widgets;
+    // Return the current state, including any change from this frame.
+    int (*option)(const char* label, int default_on);
+    int (*section)(const char* label, int default_open);
+    // Returns the active index, or -1 when hidden.
+    int (*tabs)(const char* id, const char* const* labels, int count);
+} NaneEditorWindowUiV1;
+
+typedef struct NaneEditorWindowV1 {
+    const char* title;
+    int default_open;
+    void* context;
+    void (*draw)(void* context, const NaneEditorWindowUiV1* ui);
+} NaneEditorWindowV1;
+
 // A service's suffix is the persistent component type ID. The editor owns
 // authored values. Providers own behavior and optional live/default values.
 // No service pointers are retained across frames or module reloads.

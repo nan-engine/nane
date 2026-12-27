@@ -1386,6 +1386,324 @@ int main(int argc, char** argv) {
         expect(snow.height({0,0})==rest,"invalid bed preserves authored surface");
     }
     {
+        SnowSurface surface;
+        surface.configure({},true,true);
+        constexpr int n=70;
+        std::vector<SnowPrint> data(n*n,{.1F});
+        SnowRect full{0,0,n,n,data};
+        UniformSnowGrid grid{{-4,5},.125F,n,{&full,1}};
+        expect(grid.submission().valid() && surface.set_tile(grid.submission()) && surface.streamed() &&
+               surface.grid_triangles()==2*(n-1)*(n-1),"uniform grid with partial edge sections");
+        const auto& stream=surface.stream();
+        const auto initial=stream.revision(),topology=stream.topology();
+        unsigned faces=0;
+        for (const auto& section:stream.sections()) {
+            unsigned run=0;
+            for (auto v:stream.indices().subspan(section.first,section.count)) {
+                if (v==UINT32_MAX) { run=0; continue; }
+                expect(v+section.base<data.size(),"section addresses an existing vertex");
+                if (++run>=3) ++faces;
+            }
+        }
+        expect(faces==surface.grid_triangles() && stream.sections().size()==4,"strip coverage including tail");
+        std::array<SnowPrint,1> high{{{2.F,240,96}}};
+        std::array<SnowRect,2> rects{{{0,0,1,1,high},{64,64,1,1,high}}};
+        grid.rects=rects;
+        expect(surface.set_tile(grid.submission()) && surface.height({-4,5})==2.F &&
+               surface.height({4,-3})==2.F && surface.height({4.125F,-3})==.1F,
+               "disjoint rectangle edits and immediate height queries");
+        const auto changed=stream.changed_since(initial);
+        expect(changed.count==2 && changed.regions[0].x==63 && changed.regions[0].end_x==66 &&
+               changed.regions[1].x==0 && changed.regions[1].end_z==2,"clipped normal halo");
+        for (const auto& section:stream.sections())
+            expect(section.bounds.center.y+section.bounds.extent.y>=2.F,"shared corner updates all section bounds");
+        const auto first=stream.revision();
+        rects[0].x=65;
+        rects[0].z=64;
+        grid.rects=std::span{rects}.first(1);
+        expect(surface.set_tile(grid.submission()) && stream.changed_since(initial).count==2 &&
+               stream.changed_since(first).count==1 && stream.changed_since(stream.revision()).count==0 &&
+               stream.topology()==topology,"overlapping halos coalesce for each consumer without changing topology");
+        high[0].height=7.F;
+        rects[1].width=std::numeric_limits<int>::max();
+        grid.rects=rects;
+        const auto stable=stream.revision();
+        expect(!surface.set_tile(grid.submission()) && stream.revision()==stable &&
+               surface.height({4.125F,-3})==2.F,"late invalid rectangle rejects entire submission");
+        grid.rects=std::span{rects}.first(1);
+        high[0].height=std::numeric_limits<float>::quiet_NaN();
+        expect(!surface.set_tile(grid.submission()),"nonfinite uniform height rejected");
+        high[0].height=.2F;
+        grid.corner.x+=1;
+        expect(!surface.set_tile(grid.submission()),"partial update cannot move the window");
+        std::array<std::byte,16> bytes{};
+        SnowWork work{.packets={{ {},bytes,bytes }},.fixed=1,.moving=2};
+        grid.work=&work;
+        grid.update_fixed=grid.update_moving=true;
+        grid.rects={&full,1};
+        expect(surface.set_tile(grid.submission()) && stream.topology()==topology &&
+               surface.patch_count()==3 && surface.packets()[0].data.empty(),"window move retains topology and skips contacts");
+        const auto unmoved=stream.revision(),fixed=surface.packets()[1].revision;
+        work.moving=0;
+        grid.update_fixed=false;
+        grid.rects={};
+        expect(surface.set_tile(grid.submission()) && surface.patch_count()==1 && stream.revision()==unmoved &&
+               surface.packets()[1].revision==fixed,"patch clear leaves grid and stationary packet untouched");
+        grid.rects=std::span{rects}.first(1);
+        work.moving=SnowPatch::moving_limit+1;
+        expect(!surface.set_tile(grid.submission()) && stream.revision()==unmoved,"bad packet blocks grid mutation");
+        grid.update_moving=false;
+        for (unsigned i=0;i<SurfaceStream::history_limit+2;++i)
+            expect(surface.set_tile(grid.submission()),"bounded edit history");
+        expect(stream.changed_since(unmoved).regions[0].end_x==n &&
+               stream.changed_since(stream.revision()-1).regions[0].x==64 && stream.topology()==topology,
+               "expired consumer recovers from mirror, recent consumer remains incremental");
+        expect(surface.set_tile({}) && !surface.set_tile(grid.submission()),"clear invalidates window layout");
+        std::array<SurfaceVertex,4> points{{{{0,0,0},0,0},{{0,0,1},0,0},{{1,0,0},0,0},{{1,0,1},0,0}}};
+        std::array<unsigned,7> strip{0,1,2,UINT32_MAX,2,1,3};
+        SurfaceMesh mesh{points,strip};
+        expect(surface.set_tile(mesh.submission()) && surface.triangle_count()==2 && !surface.height({0,0}),
+               "project topology is independent of a height field");
+        const auto custom=stream.topology();
+        points[0].position[1]=5.F;
+        SurfaceVertexRange update{2,{points.data(),1}};
+        SurfaceMesh delta{.updates={&update,1}};
+        expect(surface.set_tile(delta.submission()) && stream.topology()==custom &&
+               stream.vertices()[2].position[1]==5.F && stream.vertices()[0].position[1]==0.F,
+               "custom vertex range preserves unrelated vertices and indices");
+        update.first=UINT32_MAX;
+        strip[6]=4;
+        expect(!surface.set_tile(delta.submission()) && !surface.set_tile(mesh.submission()) &&
+               stream.topology()==custom,"invalid project geometry preserves committed buffer");
+        grid.width=UniformSnowGrid::max_width+1;
+        expect(!surface.set_tile(grid.submission()),"reject oversize grid");
+        grid.width=UniformSnowGrid::max_width;
+        data.resize(grid.width*grid.width);
+        full={0,0,grid.width,grid.width,data};
+        grid.rects={&full,1};
+        expect(surface.set_tile(grid.submission()) && stream.sections().size()==SurfaceStream::section_limit &&
+               stream.indices().size() < 10000 && !surface.patch_count(),"maximum grid reuses one strip pattern");
+    }
+    {
+        using namespace nane;
+        SnowSurface snow;
+        snow.configure({},true,true);
+        constexpr int n=70;
+        std::vector<SnowPrint> samples(n*n);
+        const SnowRect all{0,0,n,n,samples};
+        SurfaceCompute job{.grid={{-4,4},.125F,n,{&all,1}},.block=32,.halo=1,.vertices=36,.indices=54};
+        expect(!snow.set_tile(job.submission()),"missing topology shader rejects the new mode");
+        snow.configure({},true,true,true);
+        const std::array<SurfaceAllocation,9> invalid_layout{};
+        job.allocations=invalid_layout;
+        expect(!snow.set_tile(job.submission()),"an all-zero explicit allocation table is invalid");
+        job.allocations={};
+        const auto& stream=snow.stream();
+        const auto& gen=stream.generator();
+        expect(snow.set_tile(job.submission()) && gen.count()==9 &&
+               gen.ranges().back()==SurfaceAllocation{32,48,4,6},"equal shares including a short last block");
+        const auto layout=stream.topology(),before=stream.revision();
+        std::array<unsigned,9> dirty{};
+        expect(gen.jobs_since(0,dirty)==9 && dirty[8]==8,"all blocks on first dispatch");
+        const std::array<SnowPrint,1> high{{{3.F,1,0,1}}};
+        const SnowRect edge{33,33,1,1,high};
+        job.grid.rects={&edge,1};
+        expect(snow.set_tile(job.submission()) && gen.jobs_since(before,dirty)==4 && dirty[0]==0 &&
+               dirty[1]==1 && dirty[2]==3 && dirty[3]==4 && snow.height({.125F,-.125F})==3.F &&
+               gen.boxes()[4].center.y==1.5F,"one sample halo crosses two block boundaries");
+        const auto stable=stream.revision();
+        job.grid.rects={};
+        expect(snow.set_tile(job.submission()) && stream.revision()==stable,"no work for idle projects");
+        auto ranges=std::vector<SurfaceAllocation>(gen.ranges().begin(),gen.ranges().end());
+        job.allocations=ranges;
+        ranges.back().first_index=1;
+        expect(!snow.set_tile(job.submission()) && stream.revision()==stable &&
+               gen.ranges().back().first_index==48,"overlapping index pool rejected atomically");
+        ranges.back().first_index=48;
+        ranges.back().first_vertex=UINT32_MAX;
+        expect(!snow.set_tile(job.submission()) && stream.revision()==stable,"overflowing pool offset");
+        ranges.back().first_vertex=32;
+        std::swap(ranges[8],ranges[0]);
+        expect(snow.set_tile(job.submission()) && gen.jobs_since(stable,dirty)==2 && dirty[0]==0 && dirty[1]==8 &&
+               stream.topology()==layout,"swapping two allocations touches just their owners");
+        const auto shared=stream.revision();
+        job.allocations={};
+        job.parameters[15]=1;
+        expect(snow.set_tile(job.submission()) && gen.jobs_since(shared,dirty)==9 && gen.ranges()[0]==ranges[0],
+               "opaque uniform change invalidates all jobs while retaining sparse ranges");
+        snow.completed_surface(layout,shared,7);
+        snow.completed_surface(layout,before,99);
+        expect(snow.grid_triangles()==7,"older asynchronous statistic cannot replace a newer one");
+        job.vertices=SurfaceCompute::vertex_limit+1;
+        job.grid.rects={&all,1};
+        expect(!snow.set_tile(job.submission()) && snow.grid_triangles()==7,"reject oversized output");
+        job.vertices=36;
+        job.halo=0;
+        expect(snow.set_tile(job.submission()),"zero halo");
+        const auto zero=stream.revision();
+        const SnowRect shared_vertex{32,32,1,1,high};
+        job.grid.rects={&shared_vertex,1};
+        expect(snow.set_tile(job.submission()) && gen.jobs_since(zero,dirty)==4,
+               "shared edge has two owners even at zero halo");
+        job.grid.rects={&all,1};
+        expect(snow.set_tile(job.grid.submission()) && !gen,"standard grid can replace GPU-generated topology");
+        snow.completed_surface(layout,zero,88);
+        expect(snow.grid_triangles()==2*(n-1)*(n-1),"stale result cannot corrupt a later mode");
+    }
+    {
+        SnowSurface snow;
+        snow.configure({},true,true);
+        constexpr int n=137;
+        std::vector<SnowPrint> samples(n*n);
+        SnowRect all{0,0,n,n,samples};
+        UniformSnowGrid grid{{-4,4},.0625F,n,{&all,1}};
+        const auto& stream=snow.stream();
+        const auto& fine=stream.clusters();
+        const auto verify=[&] {
+            std::vector<SurfaceClusters::Job> jobs(fine.capacity());
+            const auto count=fine.jobs_since(0,jobs);
+            expect(count==fine.active_count(),"every active cell has one job");
+            const int factor=static_cast<int>(fine.factor());
+            const unsigned side=fine.factor()*fine.stride()+1;
+            std::vector<std::array<int,2>> coords(samples.size()+fine.vertex_capacity());
+            for (unsigned i=0;i<samples.size();++i)
+                coords[i]={int(i%n)*factor,int(i/n)*factor};
+            for (auto job:std::span{jobs}.first(count)) {
+                expect(job.destination>=samples.size() && job.destination+side*side<=coords.size(),
+                       "refined vertices stay inside pool");
+                for (unsigned k=0;k<side*side;++k)
+                    coords[job.destination+k]={int(job.source%n)*factor+int(k%side),int(job.source/n)*factor+int(k/side)};
+            }
+            unsigned triangles=0,area=0,draws=0;
+            for (unsigned b=0;b<stream.sections().size();++b) {
+                const auto& section=stream.sections()[b];
+                const auto before_section=triangles;
+                fine.draws(b,section.first,section.count,section.base,[&](unsigned first,unsigned size,unsigned base) {
+                    ++draws;
+                    expect(first+size<=stream.indices().size(),"cluster draw within strip table");
+                    unsigned run=0,a=0,prev=0;
+                    for (unsigned i:stream.indices().subspan(first,size)) {
+                        if (i==UINT32_MAX) {run=0;continue;}
+                        i+=base;
+                        expect(i<coords.size(),"valid cluster vertex");
+                        if (++run>=3) {
+                            const auto p=coords[a],q=coords[prev],r=coords[i];
+                            const auto signed_area=((q[0]-p[0])*(r[1]-p[1])-(q[1]-p[1])*(r[0]-p[0]))*(run%2?1:-1);
+                            expect(signed_area>0,"consistent winding at transitions");
+                            area+=signed_area;
+                            ++triangles;
+                        }
+                        a=prev;prev=i;
+                    }
+                });
+                expect(triangles-before_section==stream.section_faces(b),"per-section visibility count");
+            }
+            expect(area==2*fine.factor()*fine.factor()*(n-1)*(n-1) && triangles==snow.grid_triangles() &&
+                   draws<=stream.sections().size()+2*count,"exact coverage, face count and indirect draw budget");
+        };
+        expect(!snow.set_tile(grid.clustered_submission(3,1)) && !snow.set_tile(grid.clustered_submission(4,0)) &&
+               !snow.set_tile(grid.clustered_submission(1,32,1)) && !snow.set_tile(grid.clustered_submission(4,32,0)) &&
+               !snow.set_tile(grid.clustered_submission(8,32,UINT32_MAX)),
+               "unsupported spacing and missing capacity fail");
+        for (const auto [step,factor]:std::array<std::array<unsigned,2>,5>{{{1,5},{2,1},{4,2},{4,6},{8,1}}}) {
+            grid.rects={&all,1};
+            samples[64*n+64].detail=1;
+            expect(snow.set_tile(grid.clustered_submission(step,32,factor)) && fine.factor()==factor &&
+                   fine.active_count()==(step==1?16U:4U),"project-selected refinement is independent of base sampling");
+            verify();
+            samples[64*n+64].detail=0;
+        }
+        for (const unsigned step:{2U,4U,8U}) {
+            const unsigned clean=2*((n-1)/step)*((n-1)/step);
+            grid.rects={&all,1};
+            expect(snow.set_tile(grid.clustered_submission(step,16)) && snow.grid_triangles()==clean,
+                   "undisturbed clusters use a fixed source stride");
+            verify();
+            const auto topology=stream.topology();
+            const std::array<SnowPrint,1> mark{{{-.05F,190,0,1}}},zero{};
+            SnowRect edits[]={{64,64,1,1,mark},{0,0,1,1,mark},{n-1,n-1,1,1,mark}};
+            grid.rects=edits;
+            expect(snow.set_tile(grid.clustered_submission(step,16)) && fine.active_count()==6 &&
+                   snow.grid_triangles()>clean && stream.topology()==topology,"independent corner marks and shared rim");
+            verify();
+            const auto revision=stream.revision();
+            const auto previous=snow.grid_triangles();
+            const std::vector<SnowPrint> dense(n*n,mark[0]);
+            SnowRect large{0,0,n,n,dense};
+            grid.rects={&large,1};
+            expect(!snow.set_tile(grid.clustered_submission(step,16)) && snow.grid_triangles()==previous &&
+                   revision==stream.revision() && fine.active_count()==6 && !stream.samples()[12].detail,
+                   "budget failure keeps prior surface and live pool");
+            verify();
+            edits[0].samples=zero;
+            grid.rects={edits,1};
+            expect(snow.set_tile(grid.clustered_submission(step,16)) && fine.active_count()==2,
+                   "clearing a mark returns slots without touching remote edits");
+            verify();
+            grid.rects={&all,1};
+            expect(snow.set_tile(grid.clustered_submission(step,16)) && snow.grid_triangles()==clean,
+                   "fully refilled terrain has only its base mesh");
+        }
+    }
+    {
+        SnowSurface snow;
+        snow.configure({},true,true);
+        const auto& stream=snow.stream();
+        std::array<SurfaceVertex,4> points{{{{0,0,0},0,0},{{0,0,1},0,0},{{1,0,0},0,0},{{1,0,1},0,0}}};
+        std::array<unsigned,4> strip{0,1,2,3};
+        const std::array<SurfaceReservation,2> sizes{{{3,3},{6,9,.5F}}};
+        SurfaceChange changes[]={{1,{points,strip}},{0,{std::span{points}.first(3),std::span{strip}.first(3)}}};
+        SurfaceGeometry g{.changes=changes};
+        expect(!snow.set_tile(g.submission()),"local edits require a layout");
+        g.layout=sizes;
+        expect(snow.set_tile(g.submission()) && stream.partitioned() && !snow.height({0,0}) &&
+               stream.sections()[1].base==3 && stream.sections()[1].first==3 && stream.triangles()==3,
+               "independent local indices, project-defined slot order and sizes");
+        const auto first=stream.revision(),layout=stream.topology();
+        g.layout={};
+        changes[0].mesh={.indices=std::span{strip}.first(3)};
+        changes[1].mesh={points,strip};
+        expect(!snow.set_tile(g.submission()) && stream.revision()==first && stream.triangles()==3,
+               "late oversized slot rejects the complete transaction");
+        changes[1]=changes[0];
+        expect(!snow.set_tile(g.submission()),"repeated slot is ambiguous");
+        g.changes={changes,1};
+        strip[2]=4;
+        expect(!snow.set_tile(g.submission()) && stream.revision()==first,"indices cannot access reserved slack");
+        strip[2]=2;
+        expect(snow.set_tile(g.submission()) && stream.triangles()==2 && stream.slots()[1].index_revision>first &&
+               stream.slots()[1].vertex_revision==first,"index-only edit");
+        const auto order=stream.revision();
+        const SurfaceVertexRange range{2,{points.data(),1}};
+        changes[0].mesh={.updates={&range,1}};
+        points[0].position[1]=std::numeric_limits<float>::infinity();
+        expect(!snow.set_tile(g.submission()) && stream.revision()==order,"nonfinite vertex rejected");
+        points[0].position[1]=6;
+        expect(snow.set_tile(g.submission()) && stream.vertices()[5].position[1]==6 &&
+               stream.sections()[1].bounds.extent.y>=3.5F && stream.slots()[1].index_revision==order &&
+               stream.slots()[0].vertex_revision==first && stream.topology()==layout,
+               "vertex edits preserve neighbours and pad culling bounds");
+        const SurfaceReservation invalid{UINT32_MAX,3};
+        g.layout={&invalid,1};
+        expect(!snow.set_tile(g.submission()) && stream.topology()==layout,"reject overflowing reservation");
+        g.layout={};
+        std::array<std::byte,16> bytes{};
+        SnowWork work{.packets={{ {},bytes,bytes }},.fixed=1,.moving=1};
+        g.work=&work;
+        g.update_fixed=g.update_moving=true;
+        changes[0].mesh={};
+        expect(snow.set_tile(g.submission()) && stream.triangles()==1 && !stream.sections()[1].count &&
+               snow.patch_count()==2,"removing one slot preserves the others and accepts independent work");
+        changes[0].mesh={.indices=strip};
+        expect(!snow.set_tile(g.submission()),"deleted vertices cannot be reactivated by index only");
+        changes[0].mesh={points,strip};
+        expect(snow.set_tile(g.submission()) && stream.triangles()==3 && stream.topology()==layout,
+               "reuse slot with new topology without replacing the buffer layout");
+        const SurfaceMesh legacy{points,strip};
+        expect(snow.set_tile(legacy.submission()) && !stream.partitioned() && !snow.patch_count() &&
+               !snow.set_tile(g.submission()),"stream mode change invalidates reservations");
+    }
+    {
         LightingUniforms overcast{};
         overcast.cloud_layer = {3930.0F, 1100.0F, 1.0F, 4.0F};
         overcast.cloud_wind_shadow = {0.0F, 0.0F, 1.0F, 1.0F};

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "editor_panels.hpp"
 #include "animation_controller.hpp"
 #include "scene_document.hpp"
 #include <imgui.h>
@@ -90,7 +91,7 @@ inline bool edit_source(Json& state, const std::vector<std::string>& clips) {
 // Commit the whole graph through the inspector's normal scene undo transaction.
 // Clips stay external. Only state and transition data is stored on the entity.
 inline bool draw(SceneNode& node, const std::vector<AnimationClip>* clips) {
-    if (!ImGui::CollapsingHeader("States and transitions")) return false;
+    if (!editor_panels::section("States and transitions")) return false;
     const auto* saved = node.component(animation_controller_type);
     if (saved && ImGui::SmallButton("Remove controller")) {
         auto data = *node.project_components;
@@ -125,7 +126,7 @@ inline bool draw(SceneNode& node, const std::vector<AnimationClip>* clips) {
     for (std::size_t i=0;i<states.size();++i) {
         auto& state = states[i];
         ImGui::PushID(int(i));
-        if (ImGui::TreeNodeEx("##State",ImGuiTreeNodeFlags_SpanAvailWidth,"%s",names[i].c_str())) {
+        if (editor_panels::tree("##State",ImGuiTreeNodeFlags_SpanAvailWidth,"%s",names[i].c_str())) {
             std::array<char,32> name{};
             std::memcpy(name.data(),names[i].data(),names[i].size());
             if (ImGui::InputText("Name",name.data(),name.size(),ImGuiInputTextFlags_EnterReturnsTrue) &&
@@ -171,7 +172,7 @@ inline bool draw(SceneNode& node, const std::vector<AnimationClip>* clips) {
     for (std::size_t i=0;i<rules.size();++i) {
         auto& rule = rules[i];
         ImGui::PushID(int(i+max_anim_state_machine_states));
-        if (ImGui::TreeNodeEx("##Transition",ImGuiTreeNodeFlags_SpanAvailWidth,"%s -> %s",
+        if (editor_panels::tree("##Transition",ImGuiTreeNodeFlags_SpanAvailWidth,"%s -> %s",
             rule.at("from").get_ref<const std::string&>().c_str(),rule.at("to").get_ref<const std::string&>().c_str())) {
             const auto old_source=rule.at("from");
             if (choose("From",rule.at("from"),from)) {

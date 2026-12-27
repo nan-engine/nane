@@ -1855,6 +1855,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
         const auto hair = renderer_.hair_render_settings();
         const auto hair_draws = renderer_.hair_draw_stats();
         const auto mesh = renderer_.mesh_shader_stats();
+        const auto surface = renderer_.surface_visibility();
         int window_width = 0;
         int window_height = 0;
         SDL_GetWindowSize(
@@ -2043,6 +2044,12 @@ void Application::execute_mcp_command(const McpCommand& command) {
                      {"task_shader_draws", mesh.tasks ? mesh.draw_commands : 0U},
                      {"hiz_dispatches", mesh.hiz_dispatches},
                      {"snow_grid_triangles", renderer_.snow_grid_triangles()},
+                     {"snow_grid_visibility_valid", surface.valid},
+                     {"snow_grid_hiz_active", surface.hiz_active},
+                     {"snow_grid_generated_triangles", surface.generated},
+                     {"snow_grid_frustum_rejected_triangles", surface.frustum_rejected},
+                     {"snow_grid_occlusion_rejected_triangles", surface.occlusion_rejected},
+                     {"snow_grid_submitted_triangles", surface.submitted},
                      {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
                      {"impostor_type", impostor_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_type)]},
                      {"impostor_debug", impostor_debug_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_debug)]},

@@ -1,0 +1,64 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "surface_visibility.glsl"
+layout(push_constant) uniform Push { uint blocks; uint flags; uint passIds; } pc;
+#ifdef NANE_SURFACE_HIZ
+layout(set=0,binding=8) uniform sampler2D hizPyramid;
+bool invalidHistory(vec2 low,vec2 high) {
+    if ((pc.flags&8u)==0u) return false;
+    uvec3 rows=maskRows(low,high);
+    for (uint y=rows.x;y<=rows.y;++y) if ((words[maskStart+y]&rows.z)!=0u) return true;
+    return false;
+}
+#define NANE_HIZ_HISTORY_MASK
+#include "hiz_occlusion.glsl"
+#endif
+// Per-block topology is entirely project-owned. Validate counts against the
+// reserved ranges before generating any indirect command. Pass 0 is the view,
+// followed by the active directional cascades.
+layout(local_size_x=64) in;
+layout(set=0,binding=3,std430) readonly buffer Results { uvec2 counts[]; };
+layout(set=0,binding=4,std430) readonly buffer Ranges { uvec4 ranges[]; };
+
+bool visible(uint id,uint pass) {
+    if ((pc.flags&1u)==0u) return true;
+    Box box=bounds[id];
+    for (uint i=0u;i<6u;++i) {
+        vec4 p=planes[pass*6u+i];
+        if (dot(p.xyz,box.center.xyz)+p.w+dot(abs(p.xyz),box.extent.xyz)<-1.e-4) return false;
+    }
+    return true;
+}
+void main() {
+    uint id=gl_GlobalInvocationID.x;
+    // Keep fixed list offsets even when only some cascades refresh.
+    uint pass=(pc.passIds>>(gl_WorkGroupID.y*4u))&15u;
+    if (id>=pc.blocks) return;
+    uvec4 range=ranges[id];
+    // A CPU section may own several strips sharing the same bounds. Only
+    // its first command carries the section's total for the camera counters.
+    bool strips=(pc.flags&4u)!=0u;
+    uint box=strips?range.z:id;
+    uvec2 result=counts[box];
+    bool valid=strips || (result.x>=3u && result.x<=range.w && result.y>0u && result.y<=result.x-2u);
+    uint category=0u;
+    if (valid && !visible(box,pass)) category=1u;
+#ifdef NANE_SURFACE_HIZ
+    if (valid && category==0u && pass==0u &&
+        occludedBounds(bounds[box].center.xyz,bounds[box].extent.xyz,previousView,hizParams,guard.xy))
+        category=2u;
+#endif
+    if (pass==0u && valid && (!strips || result.x==id)) atomicAdd(words[category],result.y);
+    bool draw=valid && category==0u;
+    uint slot=id;
+    if ((pc.flags&2u)!=0u) {
+        if (!draw) return;
+        slot=atomicAdd(words[3u+pass],1u);
+    }
+    uint start=commandStart+5u*(pass*pc.blocks+slot);
+    words[start]=draw?(strips?range.w:result.x):0u;
+    words[start+1]=1u;
+    words[start+2]=range.y;
+    words[start+3]=range.x;
+    words[start+4]=0u;
+}

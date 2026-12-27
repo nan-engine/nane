@@ -54,7 +54,10 @@ public:
     bool choose_shader(std::string& selected, float& parameter) const;
     bool draw_contacts(Json& entries, const AssetEntry* selection);
     void open(const std::filesystem::path& root);
-    bool open_model(std::string_view model, std::string& error);
+    bool open_model(std::string_view model, std::string& error, bool focus = true);
+    std::string_view open_model_path() const noexcept {
+        return model_open_ ? std::string_view(model_.target) : std::string_view{};
+    }
     bool model_window(Renderer& renderer, AudioEngine* audio, const AssetEntry* selection, bool editable);
     // MCP and Inspector share the saved catalog, validation and dirty-page ownership.
     bool access(std::string_view model, const Json& request, bool reload,

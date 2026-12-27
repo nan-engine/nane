@@ -859,6 +859,13 @@ void Panel::detail(Frame& frame) {
 }
 void Panel::render(Frame& frame) {
     const bool game = frame.mode == Mode::game;
+    auto* workspace = frame.mode == Mode::editor ? editor_panels::workspace() : nullptr;
+    if (workspace && !initialized) {
+        const auto saved = workspace->choice("Team.Page", Action::canvas_list);
+        if (saved == Action::notes || saved == Action::canvas_list) page = *saved;
+        straight = workspace->toggles.enabled("Team.Line");
+        properties = workspace->toggles.enabled("Team.Details");
+    }
     dispatch(frame);
     dialogs(frame);
     if (!frame.open && !error.empty() && !frame.dialog) frame.open = true;
@@ -924,6 +931,11 @@ void Panel::render(Frame& frame) {
     }
     ImGui::End();
     if (!frame.open && !save()) frame.open = true;
+    if (workspace) {
+        workspace->choices["Team.Page"] = static_cast<int>(page);
+        workspace->toggles("Team.Line") = straight;
+        workspace->toggles("Team.Details") = properties;
+    }
     if (dirty && !failed && !drawing && ImGui::GetTime() - changed > .5) save();
 }
 } // namespace nane::team

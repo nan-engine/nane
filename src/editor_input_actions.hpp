@@ -1,5 +1,6 @@
 #pragma once
 
+#include "editor_panels.hpp"
 #include "input_actions.hpp"
 #include <imgui.h>
 #include <algorithm>
@@ -104,7 +105,7 @@ class ProjectActionEditor {
 
 public:
     void draw(InputActionSystem& input, std::string& error) {
-        if (!ImGui::TreeNode("Project actions")) return;
+        if (!editor_panels::tree("Project actions")) return;
         ImGui::TextWrapped("Changes apply to this session. Use Save Bindings to keep them.");
         ImGui::InputText("New action ID",name_.data(),name_.size());
         if (ImGui::Button("Add project action")) {
@@ -165,7 +166,7 @@ public:
                 if (input.configure_actions(std::move(items),std::move(menu),error) && remove) select(nullptr);
             }
         }
-        if (ImGui::TreeNode("Settings menu")) {
+        if (editor_panels::tree("Settings menu")) {
             edit_menu(input,error);
             ImGui::TreePop();
         }

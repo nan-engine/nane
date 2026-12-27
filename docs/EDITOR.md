@@ -30,15 +30,21 @@ To test the plan, copy the output field `startup_trace` into `profiles.desktop.s
 
 ## Workspace
 
-The editor saves the workspace in the project's `imgui.ini` during use and on exit. **Window** reopens a closed panel. **Window → Reset editor layout** restores the default panel set and docking layout. It keeps the Material Editor open if it has unsaved changes.
+All scenes in a project share one workspace in the project's `imgui.ini`. Use **Save** (Ctrl+S) even if you changed only the layout. **Save As** and **Save & Exit** also capture the layout when they save the scene. Closing without saving or discarding changes leaves the previous snapshot intact.
+
+The editor writes the scene first. If that fails, the workspace stays untouched. If the scene succeeds but the workspace cannot be replaced, **Layout not saved** shows the error. Fix the write problem and use **Save** again.
+
+In a Dev project, saving a scene updates the asset catalog while keeping the loaded models and textures in memory. If other assets also change, the editor still processes those changes. Saving during Sequencer preview writes the underlying scene and keeps the preview running. On restart, the saved tab in each dock stays selected even when plugin windows open in the same dock.
+
+**Window** reopens a closed panel. **Window → Reset editor layout** restores the default panel set and docking layout. It keeps the Material Editor open if it has unsaved changes. Save the scene to keep the reset.
 
 New workspaces put **Scene Hierarchy** above the **Inspector** on the right. **Assets**, **Sequencer** and the other tools share the bottom dock. The main toolbar holds transform, coordinate space, snap, focus and Play controls. Choose **Window → Compact interface** to change spacing independently of the dock layout.
 
 Under **View**, **Auto (grid without sky)** adds a world-space ruler to the background when the scene has no visible sky. **Scene** keeps the authored background. **Studio grid** replaces the sky with a neutral backdrop and a metre grid with ten subdivisions. Opaque objects, including ground planes, occlude it. Hide the ground plane in the hierarchy if you need to see the ruler below it. The ruler is absent from Play and Sequencer preview. Toggle viewport statistics with **F9**.
 
-The workspace includes the main window's position, size and maximized state, open tabs, expanded tool sections, viewport overlays, wireframe, gizmo and snap options, the weather preview checkbox and Sequencer display settings. Play, fullscreen Scene View, sharing and unsaved edits do not resume. Scene data still requires **Save**.
+The workspace includes the main window's position, size and maximized state, dock layout, open panels, active tabs, expanded sections, viewport overlays, renderer preferences, gizmo and snap options, weather preview and Sequencer display settings. The editor restores the selected node when its UUID exists in the scene, the asset folder and available saved files for the Material Editor, model bindings and Sequencer. Play, fullscreen Scene View, sharing, temporary dialogs and unsaved edits do not resume.
 
-Older layouts record docking without visibility. On the first launch, previously docked Weather, Participants and White Box panels reopen. Later launches respect explicit closures. Passing `--width` or `--height` overrides window placement for that session. MCP stdio sessions use `imgui.ini` in their working directory so tests can run with isolated settings.
+The editor reads older workspaces. For layouts containing only dock positions it infers visibility of Weather, Participants and White Box until the next save records explicit choices. Passing `--width` or `--height` overrides window placement for that session. Explicit renderer command-line options take priority over saved preferences. MCP stdio sessions use `imgui.ini` in their working directory so tests can run with isolated settings.
 
 ## Measuring project startup
 

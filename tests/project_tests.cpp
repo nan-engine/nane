@@ -625,6 +625,10 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     const auto surfaces = std::filesystem::path("assets/shaders/custom");
     for (const auto variant : nane::surface_shader_files)
         write_bytes_file(project / surfaces / variant, read_binary_file(*bin / "shaders" / variant));
+    // Shipping validates the compute entry point. The separate Vulkan test
+    // supplies the full ABI for dispatch and drawing.
+    write_bytes_file(project / surfaces / nane::surface_topology_shader,
+                     read_binary_file(*bin / "shaders/surface_grid.comp.spv"));
     const auto stages = project / "assets/shaders/stages.json";
     const auto custom = project / "assets/shaders/local/volume.frag.spv";
     const auto binding = R"({"version":1,"stages":{"point_volume.frag.spv":"local/volume.frag.spv"}})";
@@ -706,6 +710,8 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     REQUIRE(read_binary_file(destination / "assets/shaders/stages.json") == read_binary_file(stages));
     REQUIRE(!std::filesystem::exists(destination / "assets/world/unused.bin"));
     REQUIRE(!std::filesystem::exists(destination / "ship_files.json"));
+    REQUIRE(read_binary_file(destination / surfaces / nane::surface_topology_shader) ==
+            read_binary_file(project / surfaces / nane::surface_topology_shader));
     for (const auto variant : nane::surface_shader_files)
         REQUIRE(read_binary_file(destination / surfaces / variant) ==
                 read_binary_file(project / surfaces / variant));

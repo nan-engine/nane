@@ -1,0 +1,43 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "surface_visibility.glsl"
+// Mark only the part of the old depth image that could have been written
+// by a removed or changed block or independent patch. The new bounds alone
+// cannot protect against a formerly tall occluder disappearing.
+layout(local_size_x=64) in;
+layout(push_constant) uniform Push {
+    uint blocks, changed, fixedCount, movingCount;
+    uint fixedStart, movingStart, patchSize;
+} pc;
+layout(set=0,binding=0,std430) readonly buffer PreviousVertices { vec4 points[]; };
+void main() {
+    uint id=gl_GlobalInvocationID.x;
+    if (id>=pc.changed+pc.fixedCount+pc.movingCount) return;
+    Box box;
+    if (id<pc.changed) {
+        box=bounds[pc.blocks+id];
+    } else {
+        uint i=id-pc.changed;
+        uint start=i<pc.fixedCount?pc.fixedStart+i*pc.patchSize:pc.movingStart+(i-pc.fixedCount)*pc.patchSize;
+        vec3 lo=vec3(1e30),hi=vec3(-1e30);
+        for (uint j=0u;j<pc.patchSize;++j) {
+            vec3 p=points[start+j].xyz;
+            lo=min(lo,p); hi=max(hi,p);
+        }
+        box.center=vec4((hi+lo)*.5,0);
+        box.extent=vec4((hi-lo)*.5,0);
+    }
+    // Clip-space intervals cover all eight corners, including boxes crossing
+    // the eye plane. Overestimation can only retain additional geometry.
+    vec3 extent=box.extent.xyz+vec3(.001);
+    vec4 center=previousView*vec4(box.center.xyz,1.);
+    vec4 radius=abs(previousView[0])*extent.x+abs(previousView[1])*extent.y+abs(previousView[2])*extent.z;
+    vec4 a=center-radius,b=center+radius;
+    if (b.w<=0.) return;
+    float nearW=max(a.w,1e-7);
+    vec2 low=min(a.xy/nearW,a.xy/b.w)*.5+.5-guard.xy;
+    vec2 high=max(b.xy/nearW,b.xy/b.w)*.5+.5+guard.xy;
+    if (any(lessThan(high,vec2(0))) || any(greaterThan(low,vec2(1)))) return;
+    uvec3 rows=maskRows(low,high);
+    for (uint y=rows.x;y<=rows.y;++y) atomicOr(words[maskStart+y],rows.z);
+}

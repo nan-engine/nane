@@ -141,11 +141,163 @@ Public scene, animation and runtime layouts require C++ module ABI stamp 28. Reb
 
 Publish a version 1 service named `nane.editor.panel.<unique-id>` from a V2 plugin. Its [NaneEditorPanelV1](../src/nane_editor_panels.h) table names the destination window and, optionally, the nested tab such as `Inspector` and `Physics`. Several services may target the same panel. The editor invokes each provider only while that area is visible and scopes its widget IDs. Use `editor_panels::begin` and `editor_panels::begin_tab` for new native panels.
 
-The same tables can be returned by an already loaded project module via the optional `nane_editor_service_v1` export. The instance ID identifies the gameplay or lighting preview instance, with zero if no such instance exists. Return null after the last table. The host borrows data only while drawing the current frame. Keep ranges, labels, application and persistence in the provider. Drag widgets return live changes and `committed()` reports deactivation after editing. A choice or toggle commits when it changes. No ImGui objects cross this API.
+For a standalone dockable window, publish a version 1 `nane.editor.window.<unique-id>` service with a [NaneEditorWindowV1](../src/nane_editor_panels.h) table. The editor adds it to **Window** and remembers its visibility by service name. Keep this name stable when changing the display title. In the draw callback, `ui->option`, `ui->section` and `ui->tabs` return the current state. The editor saves these choices with the [project workspace](EDITOR.md#workspace) on scene save. Give each control a stable label or a stable `###id` suffix. Use `ui->widgets` for provider-owned values and actions.
+
+For native tools, use the same `bool&` from `workspace_.panels("StableID", false)` for the menu item and `editor_panels::begin`. Use `workspace_.toggles` and `workspace_.choices` for menu preferences. The helpers `editor_panels::section`, `tree` and `begin_tab` persist state by scoped ImGui ID. These controls need no per-tool serializer changes.
+
+The same service tables can be returned by an already loaded project module via the optional `nane_editor_service_v1` export. The instance ID identifies the gameplay or lighting preview instance, with zero if no such instance exists. Return null after the last table. The host borrows data only while drawing the current frame. Keep ranges, labels, application and persistence of authored values in the provider. Drag widgets return live changes and `committed()` reports deactivation after editing. A choice or toggle commits when it changes. No ImGui objects cross this API.
 
 Projects opt into **Weather → Snow cover** with `"editor_snow_preview": true` and export `nane_get_snow_preview_v1`. The editor syncs visible model transforms on scene revisions and copies changed data and tile rows before the next call. It destroys the preview before loading gameplay. The [GameSnowPreview](../src/game_module_api.hpp) table can supply up to 16 additional named numeric controls. Use lowercase ASCII letters, digits and underscores in unique keys. The editor copies this schema so controls remain available while the preview module is unloaded. Read overrides with `settings.value(control)`. Scene files, undo and redo, `weather.get` and `weather.set` use the same flat `weather.snow_cover` keys. This preview interface was introduced in C++ module ABI 23.
 
-With a surface family and no authored test bed, `ctx.set_snow_tile` supplies absolute heights, compaction and soil in a [SnowTile](../src/project_surface.hpp). The first update and any move or layout change require a full tile. The uniform grid is 257 × 257 samples. The wide grid is 385 × 385 with `WideSnowGrid::offset` measured in multiples of the central spacing. X increases along a row and Z decreases between rows. Submit complete changed rows with the original layout, corner, spacing and `first_row`. The renderer rebuilds adjacent normals and uploads changed rows after the frame fence. Send an empty tile to remove it.
+With a surface family and no authored test bed, `ctx.set_snow_tile` supplies absolute heights, compaction and soil in a [SnowTile](../src/project_surface.hpp). The first update and any move or layout change require a full tile. The original uniform grid is 257 × 257 samples. The wide grid is 385 × 385 with `WideSnowGrid::offset` measured in multiples of the central spacing. X increases along a row and Z decreases between rows. Submit complete changed rows with the original layout, corner, spacing and `first_row`. The renderer rebuilds adjacent normals and uploads changed rows after the frame fence. Send an empty tile to remove it.
+
+#### Project-controlled surface geometry
+
+In Play use the gameplay context. For a snow preview in Edit, enable the scene snow cover and assign the same submission to the output tile in `GameSnowPreview::frame`. Leave the separate authored test field disabled. Keep the descriptor, rectangle or range list, and all referenced data alive through the synchronous call. Preview providers must store them in the preview instance until the next callback. A rejected update leaves the previous surface intact. An empty `SnowTile{}` clears the surface and both patch batches.
+
+Direct `SurfaceGeometry` and `SurfaceMesh` submissions work with the built-in surface material. No custom shader family is required for these paths. An optional [project surface family](#project-surface-shaders) provides custom shading and enables the regular height fields and project compute packets described below. The explicit GPU test accepts `--stock` to exercise the built-in path.
+
+##### Project-defined geometry and subdivision
+
+Use [SurfaceGeometry](../src/project_surface.hpp) to implement a surface generator entirely in a game module. The project chooses partition boundaries, topology, density, update triggers and persistence. It can replace its algorithm without a renderer change. For example, the project can keep a coarse, world-anchored tile until it receives a deformation, replace that tile with an irregular triangulation, and restore the original when the deformation disappears. Match the edges of adjacent tiles in the generator. The renderer accepts all affected tiles in one transaction.
+
+Each reservation defines maximum vertex and index counts and an optional world-space margin for shader displacement. A nonempty `layout` replaces the set of reservations, including any previous geometry. The first submission needs a layout. Later submissions address individual slots by their zero-based position. Reserve space once and omit the layout on ordinary updates. One renderer owns one set with up to `SurfaceGeometry::slot_limit` slots. The sums of their capacities must fit `SurfaceMesh::vertex_limit` and `SurfaceMesh::index_limit`.
+
+```cpp
+// In the module's first frame, reserve independent blocks in the shared buffers.
+const nane::SurfaceReservation layout[] = {
+    {a.max_vertices, a.max_indices}, {b.max_vertices, b.max_indices}
+};
+const nane::SurfaceChange initial[] = {
+    {0, {a.vertices, a.indices}}, {1, {b.vertices, b.indices}}
+};
+if (!ctx.set_surface_geometry({layout, initial})) return false;
+
+// Later, replace the second block, including its topology.
+const nane::SurfaceChange edit{1, {replacement.vertices, replacement.indices}};
+return ctx.set_surface_geometry({.changes = {&edit, 1}});
+```
+
+Use world-space `SurfaceVertex` positions and two signed 16-bit attributes passed to the vertex shader as SNORM. Indices are local to each slot. Use 32-bit triangle strips with `UINT32_MAX` separators, including strips of three indices for isolated triangles. When the vertex count changes, send new indices too. To change only connectivity, supply just `mesh.indices`. For a deformation, supply only `mesh.updates` with slot-local vertex ranges. A slot with an empty mesh is removed and can be reused. Omitted slots keep their previous contents. A repeated slot, invalid range or capacity overflow rejects the entire update.
+
+In Edit, return `geometry.submission()` as the preview tile. Both paths use the same renderer. GPU frames catch up independently, uploading the changed slots for each vertex or index stream. The renderer culls occupied slots separately for the view and each directional shadow cascade. The project owns surface queries and may supply independent `SnowWork` batches through `work`, `update_fixed` and `update_moving`. The optional `corner` and `spacing` are inputs to those compute stages only. Use the project surface shader family for appearance and `SurfaceData` for extra project data.
+
+##### Regular height fields
+
+For a square height field, the project chooses the window, pitch, resolution, deformation and history. Pass a single full rectangle on entry or after changing any layout field. Subsequent rectangles use vertex coordinates, tightly packed rows in +X, and successive rows toward −Z. Later rectangles win where they overlap. The supported width is 2 through `UniformSnowGrid::max_width` vertices and pitch is 0.02 through 0.50 metres. The physical side length is `(width - 1) * spacing`.
+
+```cpp
+nane::SnowRect all{0, 0, side, side, samples};
+nane::UniformSnowGrid grid{corner, spacing, side, {&all, 1}};
+if (!ctx.set_snow_tile(grid.submission())) return false;
+
+// Later, with the same layout and a tightly packed slice of SnowPrint records.
+nane::SnowRect edit{x, z, columns, rows, changed};
+grid.rects = {&edit, 1};
+return ctx.set_snow_tile(grid.submission());
+```
+
+CPU height queries see edits immediately. Each graphics frame consumes outstanding changes after its fence. The renderer includes a one-vertex border for normals, merges touching regions and reuses strip indices across window moves. A frame more than 256 edits behind can refresh from the mirror. Camera and shadow frustums select sections independently. Triangle statistics count the entire bed before visibility tests. This path runs on the graphics queue even when background adaptive meshing is requested.
+
+Optionally set `grid.work` to a `SnowWork` and toggle `update_fixed` or `update_moving` independently. An empty rectangle list updates only packets. A flagged zero count clears that batch. Moving the window retains both batches until explicitly changed. Only stages 4 and 5 run, with their existing packet bindings and vertex addresses. These stages must rely on their packets and push constants for input. The uniform grid does not populate the adaptive field or contact packet. A grid without packet updates works without a project compute shader.
+
+##### Stable clusters and local subdivision
+
+Use `grid.clustered_submission(stride, capacity, subdivisions)` to decouple the render mesh from the full input resolution. This works in Edit and Play with the same rectangles, CPU samples and independent fixed and moving work packets. It returns a `SnowTile::cluster_update` with the descriptor in `tile.clusters.grid`. Supply one complete rectangle when entering this mode or changing any of the three arguments. The regular `grid.submission()` still renders every input cell.
+
+Choose a positive integer stride that divides both `width - 1` and `SnowGridClusters::block`. The positive integer subdivision factor defaults to 3. Their product must be between 2 and `SnowGridClusters::max_segments` inclusive. An unmarked cell covers `stride` input intervals along each axis. A nonzero `SnowPrint::detail` requests local subdivision. The affected cells use a spacing of `grid.spacing / subdivisions` with the same monotone height interpolation as the adaptive bed. The outer edge of a patch joins the adjacent base cell directly. The influence area includes one input sample beyond the cell to account for the interpolation stencil. Clear the mark in the replacement samples when the extra detail is no longer needed. Height queries keep their source-grid resolution throughout.
+
+The project chooses where to request detail and how long to retain it. Keep the lattice anchored in world space. Shift the window by whole multiples of `stride * spacing` on each axis and submit the marks again with the same terrain samples when a region returns. The camera and each shadow cascade cull clusters independently. No camera distance participates in the subdivision decision. Near the outside boundary the interpolation stencil clamps to the available samples.
+
+The project reserves a maximum number of simultaneously refined cells. Use 1 through `SnowGridClusters::capacity_limit(stride, subdivisions)`. Each slot requires `(subdivisions * stride + 1)²` extra 16-byte vertices per frame in flight. Overlapping marks share slots. If the new set would exceed capacity the entire submission fails without evicting previous marks. The caller can reduce the marked area or resubmit the full window with a different budget. The engine counts the actual bed triangles before culling, including transitions.
+
+```cpp
+const auto tile = grid.clustered_submission(stride, capacity, subdivisions);
+if (!ctx.set_snow_tile(tile)) return false;
+```
+
+Use **Renderer → Snow mesh distance** for coverage. Projects can compute spacing from `ctx.snow_mesh_distance_m() / (width - 1)` or the preview frame equivalent. Changing the coverage, input sampling and contact policy requires no renderer rebuild.
+
+The optional Windows target `nane_surface_gpu_tests` checks partial edits, cluster seams, window shifts and removal. Run it with `--compare` from an empty temporary directory for a synthetic comparison with the original adaptive renderer and the full regular grid. It saves color and wireframe captures and reports three rounds of timings. The moving camera uses a stationary field to isolate rendering cost.
+
+##### Project compute topology
+
+For variable GPU-generated geometry, place an optional `surface_topology.comp.spv` in the project's `assets/shaders/<surface_shader>/` directory. Ship includes this file when present. Reopen the host after replacing a shader. The project chooses its workgroup size, sampling pattern, subdivision, edge stitching, overflow strategy and output budget. The same descriptor works through `ctx.set_snow_tile` in Play and `GameSnowPreview::frame` in Edit. A missing generator or unsupported storage limits reject the submission so the project can fall back to another representation.
+
+```cpp
+nane::SurfaceCompute surface{
+    .grid = grid,                       // UniformSnowGrid, including optional work packets
+    .block = cells_per_side,
+    .halo = stencil_radius,
+    .vertices = total_vertex_capacity,
+    .indices = total_index_capacity,
+    .bounds_margin = maximum_extra_displacement,
+    .parameters = project_words
+};
+if (!ctx.set_snow_tile(surface.submission())) return false;
+```
+
+Use a full field on entry, rebase, grid resize, block size change or pool size change. For subsequent calls keep the descriptor and replace `surface.grid.rects` with just the edited source rectangles. Each set of updates is copied synchronously. An empty rectangle span can change packets, parameters or allocations. Source height queries remain available independently of GPU completion.
+
+Blocks cover `block` input intervals along each axis. The number per row is `across = ceil((width - 1) / block)`. For row-major block `id`, the first vertex is `(id % across, id / across) * block` and the inclusive opposite corner is clamped to `width - 1`. Both blocks sharing a boundary are dirty when a boundary vertex changes. `halo` extends the affected region in input samples. Include any neighbour dependencies of your edge stitching algorithm. Changes to `parameters`, `halo` or `bounds_margin` regenerate all blocks. Bounds use the source height range of the block and the additional world-space margin on every axis.
+
+The two capacities describe one shared device-local output pool. Each vertex takes 16 bytes, each index 4 bytes. The pool grows to the requested capacity and reuses the high-water allocation. The renderer keeps per-frame input, descriptors, indirect lists and statistics. Earlier vertex and index reads on the graphics queue finish before the next dispatch can overwrite the same geometry. No project workgroup runs for an unchanged block. The limits are `SurfaceCompute::vertex_limit`, `index_limit` and `block_limit`. This path requires eight storage bindings and at least 128 MiB per storage buffer range.
+
+On entry, omit `allocations` to divide both capacities evenly among all blocks. For a sparse budget, submit one `SurfaceAllocation{first_vertex, first_index, vertices, indices}` per block in row-major order. Values are element offsets and capacities. Every range must fit three or more elements and stay disjoint from other blocks in the same pool. Later submissions can omit the table to keep the previous ranges, or supply a new complete table. Only blocks whose ranges changed need regeneration in addition to the dirty input regions. An invalid table rejects the whole transaction.
+
+The generator runs one workgroup per dirty block, with `id = dirty[gl_WorkGroupID.x]`. Use these set 0 storage buffers and push constants.
+
+```glsl
+layout(push_constant) uniform Config {
+    vec2 corner; float spacing; uint width;
+    uint block; uint across; uint vertices; uint indices;
+    uvec4 parameters[4];
+} pc;
+layout(std430,binding=0) readonly buffer Field   { uvec2 samples[];  };
+layout(std430,binding=1) writeonly buffer Points { uvec4 vertices[]; };
+layout(std430,binding=2) writeonly buffer Order  { uint  indices[];  };
+layout(std430,binding=3) writeonly buffer Sizes  { uvec2 counts[];   };
+layout(std430,binding=4) readonly buffer Slots   { uvec4 ranges[];   };
+layout(std430,binding=5) readonly buffer Jobs    { uint  dirty[];    };
+```
+
+Read `samples[z * pc.width + x]` as the two words of a `SnowPrint`. Write the world position bits in the first three vertex words and the packed SNORM attributes in the fourth. See [surface_grid.comp](../shaders/surface_grid.comp) for packing. Write vertices starting at `ranges[id].x` and indices starting at `ranges[id].y`. The local strip indices start at zero within each block. Use `0xffffffffu` for restart. The renderer adds the base vertex. Stay within `ranges[id].zw`, reference only initialized vertices, and write `counts[id] = uvec2(indexCount, triangleCount)` every time, including zero for an empty block. Count restart words in the index count only. The renderer discards invalid counts, but it cannot protect against out-of-range stores in a project shader. Use a coarser local fallback before exceeding capacity.
+
+Bindings 6 through 8 are reserved for the renderer. It builds indexed indirect commands on the GPU. Devices without indirect-count support use zero-length commands for rejected blocks. `SnowWork` stages 4 and 5 retain their own bindings and offsets.
+
+##### Camera visibility for streamed surfaces
+
+`SurfaceCompute`, regular and clustered grids, `SurfaceGeometry` slots and individual `SurfaceMesh` strips share the scene's Hi-Z depth pyramid when GPU scene visibility and occlusion are active and compatible depth is available. No project shader changes are required. Each block, section, slot or whole mesh must fit its declared bounds, including shader displacement. The view list is reused for camera passes. Each shadow cascade has an independent frustum and never uses the camera depth test.
+
+The renderer keeps geometry when a bound crosses the near plane or leaves the previous image. A camera cut, a replaced layout, a complete rebuild or unavailable history falls back to ordinary visibility. During partial compute updates a conservative bitmap excludes the previous footprint of each dirty block and changed auxiliary patch from occlusion. Other blocks can still use depth. Edits to CPU strip geometry invalidate the camera test until fresh depth is available. The legacy adaptive bed and separate patch draws have their own paths.
+
+`Renderer::surface_visibility()` returns a single completed camera list. The GPU path copies three 32-bit counters and reads them only after the existing frame fence. Visibility and allocation decisions stay on the GPU. The editor displays the submitted and generated counts and both rejection counts. In `editor.get_state` or the `render` object of `debug.get_state`, check `snow_grid_visibility_valid` and `snow_grid_hiz_active`. The following counts exclude auxiliary patches and shadow passes. The original `snow_grid_triangles` still reports the grid total before culling.
+
+```text
+snow_grid_generated_triangles = snow_grid_frustum_rejected_triangles
+                              + snow_grid_occlusion_rejected_triangles
+                              + snow_grid_submitted_triangles
+```
+
+On an unchanged view the renderer reuses a frame slot's indirect list when its surface, visibility mode and depth generation still match. Moving the camera refreshes camera visibility without regenerating geometry. Only directional cascades scheduled for an update need fresh shadow lists.
+
+Build `nane_surface_gpu_tests` and run `python -B tests/surface_gpu_smoke.py build/windows-debug/bin/nane_surface_gpu_tests.exe` with the Vulkan SDK tools on PATH. The fixture compiles an independent project generator and patch program in a temporary directory. Use the Release executable with `--profile-topology` to compare full and one-block updates on identical geometry. Use `--profile-hiz` for three rounds at 1280 × 720 on an open plane and behind an opaque wall, stationary and moving. Mode 0 disables scene Hi-Z, mode 1 shares the scene pyramid with surfaces, and control mode 2 substitutes the frustum-only surface shader while retaining scene Hi-Z. Compare 1 with 2 to isolate the cost of surface occlusion. The test also compares pixels across camera motion, geometry changes and patch removal.
+
+##### Project vertex generation
+
+To change the vertex calculation in the project, override [surface_grid.comp.spv](../shaders/surface_grid.comp) in `assets/shaders/stages.nane`. Use 8 × 8 groups, storage binding 0 for row-major `SnowPrint` input and binding 1 for 16-byte output vertices. The 32-byte push block holds `vec2 corner, float spacing, int width, ivec2 first, ivec2 end`. The upper bound is exclusive. For clustered mode also implement the `first.x == -1` branch. The stride is in `first.y` and the subdivision factor is in `end.x`. Binding 0 has a trailing list of `uvec2(sourceIndex, destinationIndex)` jobs after the square field. Workgroup X identifies the job and workgroup Y/Z tiles its refined vertices. Keep positions consistent with CPU heights and bounds. Include extra affected samples in project updates if a filter needs a wider border.
+
+For arbitrary geometry, use a named `SurfaceMesh` descriptor. The project supplies world-space `SurfaceVertex` positions and two signed 16-bit attributes for its vertex shader. Use 32-bit triangle-strip indices and `UINT32_MAX` for restart. On subsequent frames supply only `updates`, a list of `SurfaceVertexRange{first, vertices}`. Send a new full mesh to replace topology. Limits are `SurfaceMesh::vertex_limit` and `index_limit`. Gameplay owns contact queries for this representation, which has no unique height at an XZ coordinate.
+
+```cpp
+nane::SurfaceMesh mesh{vertices, indices};
+if (!ctx.set_snow_tile(mesh.submission())) return false;
+nane::SurfaceVertexRange range{first, replacement};
+nane::SurfaceMesh next{.updates = {&range, 1}};
+return ctx.set_snow_tile(next.submission());
+```
+
+#### Layered and adaptive tiles
 
 To draw several levels at the same XZ, keep a [SnowLayers](../src/project_surface.hpp) descriptor alive through submission and pass `layers.submission()` to the same callback. Set `update_bed`, `update_fixed` and `update_moving` independently. An empty updated batch clears just that batch. A plain empty tile clears all three. Submit up to 2048 fixed and 256 moving patches of 7 × 7 vertices in world space. Supply the XZ components of the unit normal and mark downward-facing vertices with `downward`. The project vertex hook decodes X from signed bits 6–15 and Z from signed bits 5–15. For patches, X bit 0 is clear and bit 1 indicates negative Y. Patches share the material, depth and directional shadow passes and leave ground height queries unchanged. The editor preview borrows the descriptor and both spans until it copies the result before the next callback.
 
@@ -190,6 +342,43 @@ Headers: [`src/physics_world.hpp`](../src/physics_world.hpp), [`src/input_action
 - **UI Overlay Canvas** ([`src/game_overlay.hpp`](../src/game_overlay.hpp)):
   - `GameOverlayCanvas`: zero steady-state allocation 2D HUD renderer with `512x512` R8 SDF font atlas (`GameUiFontAtlas`, ASCII + Cyrillic + UI glyphs, `.nanefont.json` + PNG I/O), `draw_rect`, `draw_rect_outline`, `draw_rounded_panel`, `draw_line`, `draw_progress_bar`, `draw_arc`, `draw_crosshair`, `draw_text_px`, `draw_text_shadowed`, `draw_text_wrapped`, `measure_text_px`, `measure_text_wrapped`, and `project_world_indicator`.
   - Submitted automatically at the end of Stage 5 via `Renderer::set_game_overlay_vertices` with `VK_FILTER_LINEAR` and `GameUiPushConstants` SDF antialiasing (`shaders/game_ui.vert`, `shaders/game_ui.frag`).
+
+### Full-colour overlay images
+
+List project-relative texture paths in the optional `assets/config/overlay_images.json`.
+
+```json
+{"images":["ui/example.nanetexture.json"]}
+```
+
+Import an ordinary **Base color** texture or place an RGBA PNG beside `assets/ui/example.nanetexture.json` with this metadata.
+
+```json
+{
+  "schema":"nane.asset", "version":1, "kind":"texture", "name":"example",
+  "source":"example.png", "decode":"deferred", "usage":"base_color",
+  "color_space":"srgb", "clamp_to_edge":true
+}
+```
+
+Use the same UTF-8 path, including case and forward slashes, when drawing in `on_camera_audio_overlay`.
+
+```cpp
+auto& canvas = session.overlay_canvas();
+using V = nane::GameUiVertex;
+const std::array vertices{
+    V{{20, 16}, {0, 0}}, V{{84, 16}, {1, 0}}, V{{84, 80}, {1, 1}},
+    V{{20, 16}, {0, 0}}, V{{84, 80}, {1, 1}}, V{{20, 80}, {0, 1}}
+};
+if (!canvas.draw_image_triangles("ui/example.nanetexture.json", vertices))
+    canvas.draw_rect({20, 16}, {84, 80}, nane::pack_rgba8(128, 128, 128));
+```
+
+Each triangle uses three vertices. Positions are in output pixels with the origin at the top left. Normalized UVs run from the top left to the bottom right with linear filtering and edge clamping. Rotate positions around any pivot. To crop, supply the visible triangles and interpolate UVs and tint at the cut edges. The optional third vertex field is a packed sRGB tint with straight alpha, defaulting to opaque white. The fragment colour is the product of the sampled colour and tint in linear space.
+
+The canvas copies the span during the call and preserves draw order with text and shapes. Only adjacent draws using the same texture merge. An unavailable path, an empty or incomplete triangle list, non-finite coordinates or insufficient vertex capacity returns `false` without submitting any part of the image. Capacity failures also set `truncated()`. All overlay draws share `game_ui_max_vertices` per frame.
+
+The renderer loads each distinct path once at startup through the same texture loader in Dev and Ship. Missing or incompatible textures produce a startup diagnostic. No manifest is needed for text and shapes alone. After changing the list or its textures, restart the host and rebuild any Ship package. Rebuild C++ game modules against the matching SDK for ABI revision 30.
 
 ---
 

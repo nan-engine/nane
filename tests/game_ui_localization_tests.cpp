@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -95,6 +96,76 @@ void write_text_file(const std::filesystem::path& path, const std::string_view t
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(text.data(), static_cast<std::streamsize>(text.size()));
     REQUIRE(out.good());
+}
+
+void test_overlay_images() {
+    const ScopedTempDir temp;
+    const auto root = temp.path() / "assets";
+    const auto file = root / "config/overlay_images.json";
+    std::filesystem::create_directories(root);
+    std::string error;
+    REQUIRE(nane::load_game_ui_image_paths(root, error).empty() && error.empty());
+    for (const auto invalid : {R"({"images":["../bad.nanetexture.json"]})", R"({"images":[3]})",
+                              R"({"images":["raw.png"]})", R"({"images":{}})"}) {
+        write_text_file(file, invalid);
+        REQUIRE(nane::load_game_ui_image_paths(root, error).empty() && !error.empty());
+    }
+    write_text_file(file, R"({"images":["ui/b.nanetexture.json","ui/a.nanetexture.json","ui/b.nanetexture.json"]})");
+    const auto paths = nane::load_game_ui_image_paths(root, error);
+    REQUIRE_MSG(error.empty(), error);
+    REQUIRE((paths == std::vector<std::string>{"ui/a.nanetexture.json", "ui/b.nanetexture.json"}));
+    if (paths.size() != 2U) return;
+
+    using V = nane::GameUiVertex;
+    std::array triangle{
+        V{{-2, 7}, {.5F, 0}, nane::pack_rgba8(32, 64, 128, 192)},
+        V{{15, 2}, {1, .25F}}, V{{10, 24}, {0, 1}}};
+    nane::GameOverlayCanvas canvas;
+    REQUIRE(!canvas.draw_image_triangles(paths[0], triangle));
+    canvas.set_image_paths(paths);
+    canvas.draw_rect({0, 0}, {32, 32}, 0xFFFFFFFFU);
+    REQUIRE(canvas.draw_image_triangles(paths[0], triangle));
+    REQUIRE(canvas.draw_image_triangles(paths[0], triangle));
+    REQUIRE(canvas.draw_image_triangles(paths[1], triangle));
+    canvas.draw_text_px({0, 0}, "A", 20, 0xFFFFFFFFU);
+    canvas.draw_rect({0, 0}, {32, 32}, 0xFFFFFFFFU);
+    REQUIRE(canvas.draw_image_triangles(paths[0], triangle));
+    const auto batches = canvas.batches();
+    REQUIRE(batches.size() == 5U);
+    if (batches.size() != 5U) return;
+    REQUIRE(batches[0].image == 0U && batches[0].vertex_count == 6U);
+    REQUIRE(batches[1].image == 1U && batches[1].vertex_count == 6U);
+    REQUIRE(batches[2].image == 2U && batches[2].vertex_count == 3U);
+    REQUIRE(batches[3].image == 0U && batches[3].vertex_count == 12U);
+    REQUIRE(batches[4].image == 1U && batches[4].vertex_count == 3U);
+    REQUIRE(canvas.vertices()[6].rgba8 == triangle[0].rgba8);
+    REQUIRE(canvas.vertices()[6].pos_px == triangle[0].pos_px);
+    REQUIRE(canvas.vertices()[7].uv == triangle[1].uv);
+    REQUIRE(!canvas.draw_image_triangles("ui/missing.nanetexture.json", triangle));
+    REQUIRE(!canvas.draw_image_triangles(paths[0], {}));
+    REQUIRE(!canvas.draw_image_triangles(paths[0], std::span{triangle}.first(2)));
+    auto invalid = triangle;
+    invalid[1].uv.x = std::numeric_limits<float>::quiet_NaN();
+    REQUIRE(!canvas.draw_image_triangles(paths[1], invalid));
+    REQUIRE(canvas.vertex_count() == 30U && canvas.batches().size() == 5U && !canvas.truncated());
+
+    canvas.clear();
+    canvas.reserve(64);
+    for (unsigned i = 0; i < 21; ++i) REQUIRE(canvas.draw_image_triangles(paths[i%2], triangle));
+    REQUIRE(!canvas.draw_image_triangles(paths[1], triangle));
+    REQUIRE(canvas.truncated() && canvas.vertex_count() == 63U && canvas.batches().size() == 21U);
+    canvas.clear();
+    REQUIRE(canvas.batches().empty() && !canvas.truncated());
+    REQUIRE(canvas.draw_image_triangles(paths[0], triangle));
+    REQUIRE(canvas.draw_image_triangles(paths[1], canvas.vertices()));
+    REQUIRE(canvas.vertex_count() == 6U && canvas.batches().size() == 2U);
+    auto snapshot = canvas;
+    if (!snapshot.draw_image_triangles(paths[0], snapshot.vertices())) {
+        REQUIRE(snapshot.truncated() && snapshot.vertex_count() == 6U);
+        snapshot.reserve(64);
+        REQUIRE(snapshot.draw_image_triangles(paths[0], snapshot.vertices()));
+    }
+    REQUIRE(snapshot.vertex_count() == 12U && snapshot.vertices()[6].uv == triangle[0].uv);
 }
 
 void test_sdf_font_atlas_and_canvas() {
@@ -862,6 +933,7 @@ void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
 } // namespace
 
 int main() {
+    test_overlay_images();
     test_sdf_font_atlas_and_canvas();
     test_ui_scaler_anchors_and_world_projection();
     test_localization_system();

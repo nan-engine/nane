@@ -42,9 +42,17 @@ bool snow_hides_footprint(std::uint64_t cells, const Bounds& local, const glm::v
 bool VulkanRenderer::set_snow_tile(SnowTile tile) noexcept {
     const auto previous = snow_surface_.revision();
     if (!snow_surface_.set_tile(tile)) return false;
-    shadow_dirty_ |= previous != snow_surface_.revision() ||
-                     tile.first_row == SnowTile::layer_update || tile.first_row == SnowTile::mesh_update ||
-                     tile.first_row == SnowTile::compute_update || tile.first_row == SnowTile::work_update || tile.samples.empty();
+    shadow_dirty_ |= previous != snow_surface_.revision();
+    if (tile.first_row == SnowTile::topology_update)
+        shadow_dirty_ |= tile.topology->grid.update_fixed || tile.topology->grid.update_moving;
+    else if (tile.first_row == SnowTile::geometry_update)
+        shadow_dirty_ |= tile.geometry->update_fixed || tile.geometry->update_moving;
+    else if (tile.first_row == SnowTile::cluster_update)
+        shadow_dirty_ |= tile.clusters.grid->update_fixed || tile.clusters.grid->update_moving;
+    else if (tile.first_row == SnowTile::uniform_update)
+        shadow_dirty_ |= tile.uniform->update_fixed || tile.uniform->update_moving;
+    else if (tile.first_row != SnowTile::surface_update)
+        shadow_dirty_ |= tile.first_row < 0 || tile.samples.empty();
     return true;
 }
 

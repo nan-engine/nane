@@ -1,3 +1,4 @@
+#include "editor_panels.hpp"
 #include "host.hpp"
 #include "drop.hpp"
 #include <algorithm>
@@ -26,7 +27,7 @@ void Host::hierarchy(std::string_view filter) {
         if (pin.scene != scene_name || !pin.title.contains(filter)) continue;
         if (first) {
             first = false;
-            if (!ImGui::CollapsingHeader("Canvases", ImGuiTreeNodeFlags_DefaultOpen)) break;
+            if (!editor_panels::section("Canvases", ImGuiTreeNodeFlags_DefaultOpen)) break;
         }
         ImGui::PushID(pin.id.c_str());
         if (ImGui::Selectable(pin.title.c_str())) {

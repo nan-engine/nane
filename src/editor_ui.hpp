@@ -131,8 +131,8 @@ public:
     [[nodiscard]] BindingEditor* binding_editor() noexcept { return binding_editor_.get(); }
 #ifdef NANE_TEAM_UI
     team::Host team_ui;
-    void show_team(team::Action action) noexcept {
-        workspace_.panels.team = true;
+    void show_team(team::Action action) {
+        workspace_.panels("Team") = true;
         team_ui.show(action);
     }
 #endif
@@ -153,7 +153,7 @@ public:
         std::string_view explicit_project_path = {},
         GameplaySession* gameplay_session = nullptr,
         AnimatorRuntimeSystem* edit_animator_preview = nullptr);
-    void load_workspace(bool restore_placement, bool automation);
+    void load_workspace(SceneDocument& scene, bool automation, std::span<char* const> arguments);
     void toggle_wireframe(Renderer& renderer);
     void shutdown() noexcept;
     void process_event(const SDL_Event& event);
@@ -198,7 +198,7 @@ public:
     [[nodiscard]] bool weather_playback_enabled() const noexcept {
         return play_state_ != EditorPlayState::edit || weather_preview_;
     }
-    [[nodiscard]] bool weather_panel_visible() const noexcept;
+    [[nodiscard]] bool weather_panel_visible() const;
     void set_weather_preview(bool enabled, Renderer& renderer);
     bool has_snow_preview = false, project_snow_enabled = false;
     std::vector<SnowControl> snow_controls;
@@ -500,7 +500,8 @@ private:
         std::string_view relative_path,
         std::string_view display_name);
     [[nodiscard]] bool import_activity_pending() const noexcept;
-    void save_scene(SceneDocument& scene);
+    bool save_scene(const SceneDocument& scene, const std::filesystem::path& target, std::string& error);
+    bool save_workspace(const SceneDocument& scene, std::string& error);
     void open_scene(SceneDocument& scene);
     void push_undo_snapshot(SceneDocument snapshot);
     void apply_deferred_scene_commands(SceneDocument& scene);
@@ -529,8 +530,8 @@ private:
             (workspace_.backdrop == EditorBackdrop::automatic && !scene_sky_visible_);
     }
     EditorWorkspace workspace_{};
-    EditorWorkspace previous_workspace_{};
-    std::string workspace_filename_{};
+    std::filesystem::path workspace_filename_;
+    std::string workspace_error_;
     bool track_window_ = false;
     std::unique_ptr<EditorAgents> agents_;
     [[nodiscard]] bool selection_reserved(const SceneDocument& scene, bool subtree = false) const;
@@ -640,7 +641,6 @@ private:
         viewport_extent_changed_at_{};
 
     AssetBrowser asset_browser_{};
-    bool storage_open_{};
     std::string storage_message_,storage_summary_;
     std::vector<char> storage_rules_;
     SlotRevision storage_revision_;
@@ -679,6 +679,7 @@ private:
     TerrainCanvas terrain_canvas_{};
     SceneUuid terrain_edit_target_{};
     int terrain_brush_mode_ = 0, terrain_layer_ = 0;
+    float terrain_paint_strength_ = .65F, terrain_hardness_ = .25F;
     float terrain_radius_ = 3.F, terrain_strength_ = 4.F, ribbon_width_ = 4.F;
     bool draw_vegetation_layer(SceneNode& node);
     bool draw_vegetation_preset(SceneDocument& scene, SceneNode& node);

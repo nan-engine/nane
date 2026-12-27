@@ -45,6 +45,9 @@ def run(exe, root):
             assert time.monotonic() < deadline, (target, app.tool("editor.get_state"))
             time.sleep(.05)
 
+    layout = root / "imgui.ini"
+    original = b"[Nane][Workspace]\nSnap=1\nAudioInput=0\nPanel.UnloadedTool=1\n"
+    layout.write_bytes(original)
     with host(exe, root, shared=False) as app:
         tools = {item["name"] for item in app.request("tools/list", {})["tools"]}
         assert {"editor.bindings.get", "editor.bindings.set", "editor.bindings.reload",
@@ -113,8 +116,43 @@ def run(exe, root):
         assert spot["project_components"]["nane.emitter"] == emitter
         point = app.tool(patch, {"id": node["id"], "use_cone": False})["node"]
         assert point["kind"] == "point_light" and point["uuid"] == node["uuid"]
+        assert layout.read_bytes() == original
+        app.tool("editor.selection.set", {"id": node["id"]})
+        # A directory in place of the target makes the scene replace fail.
+        target = assets / "scenes/editor_scene.json"
+        target.mkdir()
+        try:
+            app.tool("editor.scene.save", error="Unable to replace the scene file")
+            assert layout.read_bytes() == original
+        finally:
+            target.rmdir()
         app.tool("editor.scene.save")
+        # Save returns only after publishing the layout. Closing the editor
+        # later must not replace it with a different selection or model.
+        saved = layout.read_bytes()
+        assert b"[Docking][Data]" in saved and b"Panel.UnloadedTool=1" in saved
+        assert b"Panel.AudioInput=0" in saved and ("ModelPath=" + rig).encode() in saved
+        assert ("SelectedNode=" + node["uuid"]).encode() in saved
+        app.tool("editor.selection.set", {"id": None})
+        app.tool(panel, dict(model=model))
+    assert layout.read_bytes() == saved
     with host(exe, root, shared=False) as app:
+        restored = app.tool("editor.get_state")
+        assert restored["gizmo"]["snap"] and restored["selection"] == app.tool(
+            "editor.scene.find_by_uuid", {"uuid": node["uuid"]})["node"]["id"]
+        # Updating a clean scene still saves changed layout. A failed layout
+        # publication reports partial success and leaves the old file intact.
+        app.tool("editor.selection.set", {"id": None})
+        lock = root / "imgui.ini.writing"
+        lock.touch(exist_ok=False)
+        try:
+            app.tool("editor.scene.save", error="Scene saved, but layout")
+            assert layout.read_bytes() == saved
+        finally:
+            lock.unlink()
+        app.tool("editor.scene.save")
+        assert b"SelectedNode=" not in layout.read_bytes()
+        assert ("ModelPath=" + rig).encode() in layout.read_bytes()
         assert app.tool(read)["names"] == ["audio.primary"]
         assert app.tool(read, dict(model=model, name="paint"))["value"] == texture
         assert app.tool(read, dict(model=model, name="finish"))["value"] == material

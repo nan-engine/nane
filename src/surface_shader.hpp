@@ -6,6 +6,7 @@ namespace nane {
 // Surface family for alternate draw and AA paths. A sparse stages.json
 // manifest may also replace individual stages, including these.
 inline constexpr std::string_view snow_work_shader="snow_work.comp.spv";
+inline constexpr std::string_view surface_topology_shader="surface_topology.comp.spv";
 inline constexpr std::array<std::string_view, 53> surface_shader_files{
     "editor_model.frag.spv",
     "editor_model_aa.frag.spv",

@@ -1,5 +1,6 @@
 #pragma once
 #include "scene_document.hpp"
+#include "terrain_paint.hpp"
 
 #include <array>
 #include <filesystem>
@@ -9,8 +10,9 @@ struct TerrainCanvas {
     static constexpr unsigned cells = 32;
     float size = 32.F;
     std::array<float, (cells + 1) * (cells + 1)> heights{};
-    std::array<unsigned char, cells * cells> layers{};
-    void brush(float x, float z, float radius, float height_delta, int paint_layer) noexcept;
+    TerrainPaint paint;
+    void brush(float x, float z, float radius, float height_delta, int paint_layer,
+               float strength=1.F,float hardness=.25F) noexcept;
 };
 
 // Editor operations. Each bake produces a new cooked model so existing scene

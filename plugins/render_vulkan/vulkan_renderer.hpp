@@ -99,6 +99,9 @@ public:
                     const std::filesystem::path& project_assets = {});
     void set_mesh_shader_drawing(bool enabled) noexcept { mesh_drawing_enabled_ = enabled; }
     [[nodiscard]] unsigned snow_grid_triangles() const noexcept { return snow_surface_.grid_triangles(); }
+    [[nodiscard]] SurfaceVisibilityStats surface_visibility() const noexcept {
+        return snow_mesher_.topology.statistics(snow_surface_);
+    }
     [[nodiscard]] MeshShaderStats mesh_shader_stats() const noexcept {
         return {mesh_shader_mode_, mesh_draws_, mesh_terrain_draws_, mesh_shader_mode_ != MeshShaderMode::off && mesh_drawing_enabled_,
                 use_tasks_ && mesh_draws_ != 0, static_batches_, static_groups_, hiz_dispatches_};
@@ -468,7 +471,11 @@ public:
         return scene_output_extent();
     }
 #if NANE_EDITOR_ENABLED
-    void set_game_overlay_vertices(std::span<const GameUiVertex> vertices);
+    void set_game_overlay_vertices(std::span<const GameUiVertex> vertices,
+                                   std::span<const GameUiBatch> batches);
+    [[nodiscard]] std::span<const std::string> game_ui_image_paths() const noexcept {
+        return game_ui_image_paths_;
+    }
     void set_game_ui_font_atlas(const GameUiFontAtlas& atlas);
 #endif
     [[nodiscard]] bool fsr3_available() const noexcept {
@@ -937,7 +944,9 @@ private:
     }
     [[nodiscard]] bool bg_snow_supported() const noexcept;
     [[nodiscard]] bool bg_snow_enabled() const noexcept {
-        return bg_snow_supported() && lighting_settings_.background_snow;
+        // Streamed surfaces and their patch packets share the graphics frame
+        // fence. Switch ownership through sync_bg_snow_mode before reusing slots.
+        return !snow_surface_.streamed() && bg_snow_supported() && lighting_settings_.background_snow;
     }
     void poll_bg_cloud(bool wait);
     void wait_bg_cloud_idle();
@@ -1086,7 +1095,9 @@ private:
 #if NANE_EDITOR_ENABLED
     void create_editor_viewport(VkExtent2D extent);
     void destroy_editor_viewport() noexcept;
-    void create_game_ui_resources();
+    void create_game_ui_resources(const std::filesystem::path& asset_root);
+    void upload_game_ui_images(const std::filesystem::path& asset_root);
+    void write_game_ui_descriptor(std::size_t slot, const GpuTexture& texture);
     void destroy_game_ui_resources() noexcept;
     void create_editor_material_resources();
     [[nodiscard]] std::optional<std::uint32_t>
@@ -1821,6 +1832,10 @@ private:
     std::array<VkDescriptorSet, max_hiz_mips> hiz_mip_sets_{};
     bool hiz_valid_ = false;
     bool packet_used_hiz_ = false;
+    SurfaceOcclusion surface_occlusion_{};
+    std::array<std::uint64_t,3> hiz_surface_revision_{};
+    std::uint64_t hiz_surface_topology_{},hiz_stream_revision_{},hiz_generation_{};
+    unsigned hiz_surface_slot_{};
     glm::mat4 hiz_view_projection_{1.0F};
     glm::vec3 hiz_camera_{0.0F};
     VkExtent2D hiz_source_extent_{};
@@ -2012,13 +2027,16 @@ private:
     bool authored_scene_enabled_ = false;
     bool editor_output_enabled_ = false;
     GpuTexture game_ui_atlas_{};
+    std::vector<std::string> game_ui_image_paths_{};
+    std::vector<GpuTexture> game_ui_images_{};
     DeviceObject<VkDescriptorSetLayout> game_ui_set_layout_{};
     DeviceObject<VkDescriptorPool> game_ui_pool_{};
-    VkDescriptorSet game_ui_set_ = VK_NULL_HANDLE;
+    std::vector<VkDescriptorSet> game_ui_sets_{};
     DeviceObject<VkPipelineLayout> game_ui_pipeline_layout_{};
     GraphicsPipeline* game_ui_direct_pipeline_{};
     GraphicsPipeline* game_ui_post_pipeline_{};
     std::vector<GameUiVertex> game_ui_pending_vertices_{};
+    std::vector<GameUiBatch> game_ui_pending_batches_{};
     bool game_ui_sdf_enabled_ = true;
 #endif
 };

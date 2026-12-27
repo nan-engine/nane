@@ -396,6 +396,12 @@ if(WIN32 AND TARGET nane_editor)
         add_test(NAME nane_editor_bindings COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_bindings_smoke.py" "$<TARGET_FILE:nane_editor>")
         set_tests_properties(nane_editor_bindings PROPERTIES TIMEOUT 180)
+        if(TARGET nane_content_cooker)
+            add_test(NAME nane_editor_scene_save COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_scene_save.py"
+                "$<TARGET_FILE:nane_editor>" "$<TARGET_FILE:nane_content_cooker>")
+            set_tests_properties(nane_editor_scene_save PROPERTIES TIMEOUT 120)
+        endif()
         find_program(NANE_TEST_GLSLANG glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin")
         find_program(NANE_TEST_SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/Bin")
         if(NANE_TEST_GLSLANG AND NANE_TEST_SPIRV_VAL)

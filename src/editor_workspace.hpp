@@ -1,6 +1,12 @@
 #pragma once
 
+#include "motion_blur.hpp"
+
 #include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
 
 struct SDL_Window;
 
@@ -19,19 +25,21 @@ enum class EditorGizmoSpace : std::uint8_t {
     local,
 };
 
-struct EditorPanels {
-    bool animation_gameplay = true;
-    bool ui_localization = true;
-    bool weather = false;
-    bool participants = false;
-    bool sequencer = true;
-    bool navigation_ai = true;
-    bool material = false;
-    bool audio_input = true;
-    bool white_box = false;
-    bool team = false;
+// A window and its menu item share the same flag. References stay valid when
+// another panel is registered during drawing. Keep IDs stable across renames.
+struct WorkspaceFlags {
+    std::map<std::string, bool, std::less<>> values;
 
-    bool operator==(const EditorPanels&) const = default;
+    bool& operator()(std::string_view id, bool initial = false) {
+        const auto it = values.find(id);
+        if (it != values.end()) return it->second;
+        return values.emplace(id, initial).first->second;
+    }
+    bool enabled(std::string_view id) const {
+        const auto it = values.find(id);
+        return it != values.end() && it->second;
+    }
+    bool operator==(const WorkspaceFlags&) const = default;
 };
 
 // Only workspace preferences belong here. Document data, active tools and
@@ -41,7 +49,24 @@ struct EditorWorkspace {
     static constexpr float max_camera_speed_multiplier = 100.0F;
 
     bool has_section = false;
-    EditorPanels panels{};
+    static WorkspaceFlags default_panels() {
+        return {{{"AnimationGameplay", true}, {"UiLocalization", true}, {"Sequencer", true},
+                 {"NavigationAI", true}, {"AudioInput", true}}};
+    }
+    WorkspaceFlags panels = default_panels();
+    WorkspaceFlags toggles;
+    std::map<std::string, int, std::less<>> choices;
+    template<class T>
+    std::optional<T> choice(std::string_view id, T maximum) const {
+        auto it = choices.find(id);
+        if (it == choices.end() || it->second < 0 || it->second > static_cast<int>(maximum))
+            return std::nullopt;
+        return static_cast<T>(it->second);
+    }
+    MotionBlurSettings motion_blur{};
+    std::map<std::uint32_t, bool> sections;
+    std::map<std::uint32_t, std::uint32_t> tabs;
+    std::string asset_folder, material_path, model_path, sequence_path, selected_uuid;
     bool skeleton = true;
     bool splines = true;
     bool navigation = true;
@@ -74,12 +99,14 @@ struct EditorWorkspace {
     int x = 0, y = 0, width = 0, height = 0;
     bool maximized = false;
 
-    [[nodiscard]] bool weather_panel_visible(bool available) const noexcept {
-        return available && panels.weather;
+    [[nodiscard]] bool weather_panel_visible(bool available) const {
+        return available && panels.enabled("Weather");
     }
     bool operator==(const EditorWorkspace&) const = default;
     // The workspace must outlive the ImGui context.
     void register_settings();
+    // Borrowed from the current ImGui context until its next settings update.
+    [[nodiscard]] std::string_view serialize_settings() const;
     void remember_window(SDL_Window* window) noexcept;
     void restore_window(SDL_Window* window) const noexcept;
 };

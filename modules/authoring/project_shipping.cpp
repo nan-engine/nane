@@ -1567,10 +1567,11 @@ bool ship_project(
         }
         if (!copy_shaders(manifest.ocean_shader, ocean_shader_files) ||
             !copy_shaders(manifest.surface_shader, surface_shader_files)) return false;
-        if(!manifest.surface_shader.empty() &&
-           std::filesystem::exists(inspection.assets_directory/"shaders"/manifest.surface_shader/snow_work_shader) &&
-           !copy_shaders(manifest.surface_shader,std::array{snow_work_shader})) return false;
         if (!manifest.surface_shader.empty()) {
+            for (const auto stage : {snow_work_shader,surface_topology_shader}) {
+                if (std::filesystem::exists(inspection.assets_directory / "shaders" / manifest.surface_shader / stage) &&
+                    !copy_shaders(manifest.surface_shader, std::array{stage})) return false;
+            }
             for (const auto stage : precipitation_shader_files) {
                 if (std::filesystem::exists(inspection.assets_directory / "shaders" / manifest.surface_shader / stage) &&
                     !copy_shaders(manifest.surface_shader, std::array{stage})) return false;

@@ -1,6 +1,7 @@
 #pragma once
 #include "scene_draw_capacity.hpp"
 #include "project_surface.hpp"
+#include "surface_visibility.hpp"
 #include "entity_material.hpp"
 #include "mesh_shader_mode.hpp"
 
@@ -135,6 +136,7 @@ public:
     void set_mesh_shader_drawing(bool enabled) noexcept;
     [[nodiscard]] MeshShaderStats mesh_shader_stats() const noexcept;
     [[nodiscard]] unsigned snow_grid_triangles() const noexcept;
+    [[nodiscard]] SurfaceVisibilityStats surface_visibility() const noexcept;
     [[nodiscard]] ModelVertexFormat model_vertex_format_actual() const noexcept;
     // In editor output mode a null UI packet renders only the scene texture.
     [[nodiscard]] bool draw_frame(
@@ -155,6 +157,9 @@ public:
     [[nodiscard]] bool set_surface_data(SurfaceData map) noexcept;
     [[nodiscard]] bool set_entity_materials(EntityMaterialBatch batch);
     [[nodiscard]] bool set_snow_tile(SnowTile tile) noexcept;
+    [[nodiscard]] bool set_surface_geometry(const SurfaceGeometry& geometry) noexcept {
+        return set_snow_tile(geometry.submission());
+    }
     [[nodiscard]] std::uint32_t local_light_count() const noexcept;
     [[nodiscard]] bool set_local_light_backend(LocalLightBackend backend) noexcept;
     [[nodiscard]] LocalLightBackend local_light_backend() const noexcept;
@@ -282,7 +287,9 @@ public:
     [[nodiscard]] std::string_view msaa_depth_format_name() const noexcept;
     [[nodiscard]] RenderExtent render_extent() const noexcept;
     [[nodiscard]] RenderExtent output_extent() const noexcept;
-    void set_game_overlay_vertices(std::span<const GameUiVertex> vertices);
+    void set_game_overlay_vertices(std::span<const GameUiVertex> vertices,
+                                   std::span<const GameUiBatch> batches = {});
+    [[nodiscard]] std::span<const std::string> game_ui_image_paths() const noexcept;
     void set_game_ui_font_atlas(const GameUiFontAtlas& atlas);
     [[nodiscard]] bool fsr3_available() const noexcept;
     [[nodiscard]] std::string_view fsr3_version() const noexcept;

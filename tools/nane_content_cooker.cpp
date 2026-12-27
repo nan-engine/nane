@@ -6,6 +6,7 @@
 #include "asset_importer.hpp"
 #include "content_manifest.hpp"
 #include "texture_compression.hpp"
+#include "terrain_paint.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -45,6 +46,7 @@ void print_usage(const char* const program_name) {
     std::cout << "Usage: " << program_name
               << " --export-dir <path> --cooked-dir <path> [--dry-run] [--help]\n\n"
               << "       " << program_name << " --encode-texture <asset-root> <texture.nanetexture.json> <new.nanetex> [alpha-cutoff]\n\n"
+              << "       " << program_name << " --paint-material <asset-root> <recipe.json> <new-package>\n"
               << "       --migrate-storage <project> --dry-run|--apply|--resume|--binary|--verify|--rollback <id>\n"
               << "       --storage-report <project> [--inventory] | --compact-ddc <dev>\n"
               << "       --shader-slots <project>\n"
@@ -248,6 +250,22 @@ int encode_texture(int argc, char* argv[]) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    if (argc>1 && std::string_view(argv[1])=="--paint-material") {
+        if (argc!=5) { print_usage(argv[0]); return 1; }
+        try {
+            const auto assets=std::filesystem::absolute(argv[2]);
+            const std::filesystem::path package=argv[4];
+            if (auto view=nane::binary_view(assets)) nane::publish_assets(assets,view);
+            if (std::filesystem::file_size(argv[3])>(2U<<20)) throw std::runtime_error("Paint recipe exceeds 2 MiB.");
+            std::ifstream input(argv[3],std::ios::binary);
+            const auto recipe=Json::parse(input);
+            const auto paint=nane::read_terrain_paint(assets,recipe.contains("paint")?recipe.at("paint"):recipe);
+            std::string error;
+            if (!nane::publish_terrain_material(assets,package,paint,error)) throw std::runtime_error(error);
+            std::cout<<(package/"blend.nanematerial.json").generic_string()<<'\n';
+            return 0;
+        } catch (const std::exception& e) { std::cerr<<e.what()<<'\n'; return 1; }
+    }
     if (argc == 3 && std::string_view(argv[1]) == "--shader-slots") {
         try {
             const auto assets = std::filesystem::absolute(argv[2]) / "assets";

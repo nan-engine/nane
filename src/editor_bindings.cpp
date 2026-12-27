@@ -133,7 +133,7 @@ bool edit_value(const Json& entry, Json& v, const std::string& id) {
     }
 }
 bool edit_descriptor(Json& item) {
-    if (!ImGui::TreeNodeEx("Properties",ImGuiTreeNodeFlags_SpanAvailWidth)) return false;
+    if (!editor_panels::tree("Properties",ImGuiTreeNodeFlags_SpanAvailWidth)) return false;
     bool changed = false;
     const auto label = [&](const char* name, std::size_t size, std::string_view key) {
         auto value = item.value(key,std::string{});
@@ -209,7 +209,7 @@ bool edit_descriptor(Json& item) {
 }
 
 bool edit_events(Json& entry, const Json& project) {
-    if (!ImGui::TreeNodeEx("Events",ImGuiTreeNodeFlags_SpanAvailWidth)) return false;
+    if (!editor_panels::tree("Events",ImGuiTreeNodeFlags_SpanAvailWidth)) return false;
     bool dirty = false;
     if (!entry.contains("events")) {
         ImGui::TextWrapped("Using events embedded in the clip.");
@@ -348,7 +348,7 @@ bool BindingEditor::load(Page& page, std::string_view model) {
     return true;
 }
 
-bool BindingEditor::open_model(std::string_view model, std::string& error) {
+bool BindingEditor::open_model(std::string_view model, std::string& error, bool focus) {
     if (model.empty()) {
         error = "Choose a model asset.";
         return false;
@@ -365,7 +365,8 @@ bool BindingEditor::open_model(std::string_view model, std::string& error) {
             return false;
         }
     }
-    model_open_ = focus_model_ = true;
+    model_open_ = true;
+    focus_model_ = focus;
     error.clear();
     return true;
 }
@@ -474,7 +475,7 @@ void BindingEditor::register_types(const SceneNode& node,
 }
 
 void BindingEditor::edit_schemas(const AssetEntry* selection) {
-    if (!ImGui::TreeNodeEx("Component types and defaults",ImGuiTreeNodeFlags_SpanAvailWidth)) return;
+    if (!editor_panels::tree("Component types and defaults",ImGuiTreeNodeFlags_SpanAvailWidth)) return;
     auto& doc = project_.draft;
     auto& dirty = project_.dirty;
     ImGui::TextWrapped("Shared defaults. On an object use Add Component and edit only its overrides.");
@@ -490,7 +491,7 @@ void BindingEditor::edit_schemas(const AssetEntry* selection) {
     std::string removed;
     if (doc.contains("components")) for (auto& [id, spec] : doc.at("components").items()) {
         ImGui::PushID(id.c_str());
-        if (ImGui::TreeNodeEx("##Type",ImGuiTreeNodeFlags_SpanAvailWidth,"%s",id.c_str())) {
+        if (editor_panels::tree("##Type",ImGuiTreeNodeFlags_SpanAvailWidth,"%s",id.c_str())) {
             auto& fields = spec.at("fields");
             auto label = spec.at("label").get<std::string>();
             label.resize(256,'\0');
@@ -544,7 +545,7 @@ void BindingEditor::edit_schemas(const AssetEntry* selection) {
 }
 
 bool BindingEditor::draw_contacts(Json& entries, const AssetEntry* selection) {
-    if (!ImGui::CollapsingHeader("Contact properties")) return false;
+    if (!editor_panels::section("Contact properties")) return false;
     ImGui::PushID("contact");
     bool changed = false;
     ImGui::TextWrapped("The project can read these values from a collision hit on this material.");
@@ -685,7 +686,7 @@ bool BindingEditor::draw(Renderer& renderer, AudioEngine* audio, const AssetEntr
     if (!local) edit_schemas(picked ? selection : nullptr);
     auto& entries = page.draft.at("slots");
     const auto* clips = local ? renderer.find_model_animations(model) : nullptr;
-    if (!local && ImGui::TreeNode("Built-in gameplay settings")) {
+    if (!local && editor_panels::tree("Built-in gameplay settings")) {
         ImGui::TextWrapped("Add missing settings, then Save slots and restart Play. Native game code can override defaults.");
         const auto focus_group = [&](const char* prefix) {
             page.first = 0;
@@ -706,7 +707,7 @@ bool BindingEditor::draw(Renderer& renderer, AudioEngine* audio, const AssetEntr
         }
         ImGui::TreePop();
     }
-    if (ImGui::TreeNodeEx("Add slot",entries.empty()? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
+    if (editor_panels::tree("Add slot",entries.empty()? ImGuiTreeNodeFlags_DefaultOpen : 0)) {
         if (local && !page.metadata.skinned) {
             int choice = std::max(0,page.kind-1);
             constexpr std::array maps{"material","texture"};

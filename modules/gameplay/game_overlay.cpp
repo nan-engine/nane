@@ -1,3 +1,4 @@
+#include "asset_pak.hpp"
 #include "asset_vfs.hpp"
 #include "metadata_io.hpp"
 #include "local_storage.hpp"
@@ -19,6 +20,7 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <stdexcept>
 
 namespace nane {
 
@@ -1169,18 +1171,66 @@ WorldScreenProjection project_world_indicator(
     return out;
 }
 
+std::vector<std::string> load_game_ui_image_paths(
+    const std::filesystem::path& asset_root, std::string& error) {
+    constexpr std::string_view key = "config/overlay_images.json";
+    constexpr std::size_t limit = 1U << 20;
+    error.clear();
+    if (asset_root.empty()) return {};
+    try {
+        AssetBytes bytes;
+        bool binary = false;
+        if (const auto mount = mounted_assets(asset_root)) {
+            const auto* entry = mount->lookup(key);
+            if (!entry) return {};
+            bytes = mount->read_all(*entry, limit);
+            binary = entry->kind == "meta";
+        } else {
+            const auto status = try_read_asset_pak_file(asset_root, key, limit, bytes, &error);
+            if (status == AssetPakReadStatus::not_found) {
+                const auto file = asset_root / key;
+                if (!std::filesystem::exists(file)) return {};
+                if (!read_local_file(file, limit, bytes, error)) return {};
+            } else if (status != AssetPakReadStatus::ok) {
+                return {};
+            }
+        }
+        using Json = nlohmann::json;
+        const auto doc = binary ? Json::from_msgpack(bytes) : Json::parse(bytes);
+        const auto& images = doc.at("images");
+        if (!images.is_array()) throw std::runtime_error("Expected an images array");
+        std::vector<std::string> paths;
+        paths.reserve(images.size());
+        for (const auto& item : images) {
+            const auto& path = item.get_ref<const std::string&>();
+            if (!canonical_asset_name(path) || !path.ends_with(".nanetexture.json"))
+                throw std::runtime_error("Expected a project-relative .nanetexture.json path");
+            paths.push_back(path);
+        }
+        std::ranges::sort(paths);
+        paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+        return paths;
+    } catch (const std::exception& e) {
+        error = std::string(key) + ": " + e.what();
+        return {};
+    }
+}
+
 GameOverlayCanvas::GameOverlayCanvas()
     : atlas_(&default_game_ui_font_atlas()) {
-    vertices_.reserve(max_vertices_);
+    reserve(max_vertices_);
 }
 
 void GameOverlayCanvas::reserve(const std::size_t max_vertices) {
-    max_vertices_ = std::max<std::size_t>(max_vertices, 64U);
-    vertices_.reserve(max_vertices_);
+    const auto capacity = std::clamp<std::size_t>(max_vertices, 64U, game_ui_max_vertices);
+    vertices_.reserve(capacity);
+    batches_.reserve(image_paths_.empty() ? 1U : capacity / 3U);
+    max_vertices_ = capacity;
 }
 
 void GameOverlayCanvas::clear() noexcept {
     vertices_.clear();
+    batches_.clear();
     truncated_ = false;
 }
 
@@ -1191,6 +1241,46 @@ void GameOverlayCanvas::set_viewport(const float width_px, const float height_px
 
 void GameOverlayCanvas::set_font_atlas(const GameUiFontAtlas* atlas) noexcept {
     atlas_ = atlas != nullptr ? atlas : &default_game_ui_font_atlas();
+}
+
+void GameOverlayCanvas::set_image_paths(const std::span<const std::string> paths) {
+    if (!std::ranges::is_sorted(paths) || paths.size() > UINT32_MAX ||
+        std::ranges::adjacent_find(paths) != paths.end())
+        throw std::invalid_argument("Overlay image paths must be sorted and unique");
+    if (!paths.empty()) batches_.reserve(max_vertices_ / 3U);
+    image_paths_.assign(paths.begin(), paths.end());
+    clear();
+}
+
+void GameOverlayCanvas::append_batch(const std::uint32_t image, const std::uint32_t count) noexcept {
+    if (!batches_.empty() && batches_.back().image == image)
+        batches_.back().vertex_count += count;
+    else
+        batches_.push_back({image, count});
+}
+
+bool GameOverlayCanvas::draw_image_triangles(
+    const std::string_view path, const std::span<const GameUiVertex> vertices) noexcept {
+    if (vertices.empty() || vertices.size() % 3U != 0U) return false;
+    const auto it = std::lower_bound(image_paths_.begin(), image_paths_.end(), path);
+    if (it == image_paths_.end() || *it != path) return false;
+    const auto first = vertices_.size();
+    // A copied vector need not retain spare capacity. Growing it here could
+    // invalidate an input span borrowed from this very canvas.
+    const auto capacity = std::min(max_vertices_, vertices_.capacity());
+    if (first > capacity || vertices.size() > capacity - first) {
+        truncated_ = true;
+        return false;
+    }
+    for (const auto& v : vertices) {
+        if (!std::isfinite(v.pos_px.x) || !std::isfinite(v.pos_px.y) ||
+            !std::isfinite(v.uv.x) || !std::isfinite(v.uv.y)) return false;
+    }
+    vertices_.resize(first + vertices.size());
+    std::copy(vertices.begin(), vertices.end(), vertices_.data() + first);
+    append_batch(1U + static_cast<std::uint32_t>(it - image_paths_.begin()),
+                 static_cast<std::uint32_t>(vertices.size()));
+    return true;
 }
 
 void GameOverlayCanvas::push_quad(
@@ -1211,6 +1301,7 @@ void GameOverlayCanvas::push_quad(
     vertices_.push_back(GameUiVertex{p0, glm::vec2(uv_min.x, uv_min.y), rgba8});
     vertices_.push_back(GameUiVertex{p2, glm::vec2(uv_max.x, uv_max.y), rgba8});
     vertices_.push_back(GameUiVertex{p3, glm::vec2(uv_min.x, uv_max.y), rgba8});
+    append_batch(0U, 6U);
 }
 
 void GameOverlayCanvas::push_solid_quad(

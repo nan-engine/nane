@@ -31,6 +31,15 @@ struct GameUiVertex {
 
 static_assert(sizeof(GameUiVertex) == 20U);
 
+// Consecutive triangle lists in submission order. Slot zero is the font/solid atlas.
+struct GameUiBatch {
+    std::uint32_t image = 0U;
+    std::uint32_t vertex_count = 0U;
+};
+
+[[nodiscard]] std::vector<std::string> load_game_ui_image_paths(
+    const std::filesystem::path& asset_root, std::string& error);
+
 [[nodiscard]] inline constexpr std::uint32_t pack_rgba8(
     const std::uint8_t r,
     const std::uint8_t g,
@@ -222,6 +231,11 @@ public:
     void set_font_atlas(const GameUiFontAtlas* atlas) noexcept;
     [[nodiscard]] const GameUiFontAtlas* font_atlas() const noexcept { return atlas_; }
 
+    // The host supplies the renderer's sorted, unique resident paths at startup.
+    void set_image_paths(std::span<const std::string> paths);
+    [[nodiscard]] bool draw_image_triangles(
+        std::string_view path, std::span<const GameUiVertex> vertices) noexcept;
+
     void draw_rect(glm::vec2 min_px, glm::vec2 max_px, std::uint32_t rgba8) noexcept;
     void draw_rect_outline(
         glm::vec2 min_px,
@@ -299,6 +313,7 @@ public:
     [[nodiscard]] std::span<const GameUiVertex> vertices() const noexcept {
         return vertices_;
     }
+    [[nodiscard]] std::span<const GameUiBatch> batches() const noexcept { return batches_; }
     [[nodiscard]] std::uint32_t vertex_count() const noexcept {
         return static_cast<std::uint32_t>(vertices_.size());
     }
@@ -308,6 +323,7 @@ public:
     [[nodiscard]] bool truncated() const noexcept { return truncated_; }
 
 private:
+    void append_batch(std::uint32_t image, std::uint32_t vertex_count) noexcept;
     void push_quad(
         glm::vec2 p0,
         glm::vec2 p1,
@@ -319,6 +335,8 @@ private:
     void push_solid_quad(glm::vec2 p0, glm::vec2 p1, glm::vec2 p2, glm::vec2 p3, std::uint32_t rgba8) noexcept;
 
     std::vector<GameUiVertex> vertices_{};
+    std::vector<GameUiBatch> batches_{};
+    std::vector<std::string> image_paths_{};
     const GameUiFontAtlas* atlas_ = nullptr;
     std::size_t max_vertices_ = game_ui_max_vertices;
     float viewport_width_ = 1280.0F;

@@ -2,6 +2,8 @@
 #include "device_object.hpp"
 #include "frame_context.hpp"
 #include "snow_surface.hpp"
+#include "surface_mesh.hpp"
+#include "surface_topology.hpp"
 #include <chrono>
 #include <cstring>
 
@@ -83,10 +85,13 @@ struct SnowMesher {
     } async{};
     std::array<Slot,max_frames_in_flight> slots{};
     std::array<Moving,max_frames_in_flight> current{};
+    std::array<SurfaceMeshFrame,max_frames_in_flight> surfaces{};
+    SurfaceTopology topology{};
     DeviceObject<VkDescriptorSetLayout> bindings;
     DeviceObject<VkPipelineLayout> layout;
     DeviceObject<VkDescriptorPool> pool;
     DeviceObject<VkPipeline> pipeline;
+    DeviceObject<VkPipeline> surface_pipeline;
     DeviceObject<VkPipeline> program;
     struct Push { glm::vec2 corner; float spacing; unsigned stage; };
     static_assert(sizeof(Push)==16);
@@ -156,7 +161,8 @@ struct SnowMesher {
         async.pending_write_slot=write_slot;
         async.last_dispatch=now;
     }
-    void init(VulkanContext& context,VkPipelineCache cache,VkShaderModule shader,VkShaderModule work=VK_NULL_HANDLE) {
+    void init(VulkanContext& context,VkPipelineCache cache,VkShaderModule shader,VkShaderModule surface,
+              VkShaderModule work=VK_NULL_HANDLE) {
         const auto dev=context.device();
         const auto storage=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         const unsigned count=work?7U:3U;
@@ -166,7 +172,7 @@ struct SnowMesher {
             .bindingCount=count,.pBindings=entries.data()};
         VK_CHECK(vkCreateDescriptorSetLayout(dev,&b,nullptr,bindings.put(dev,vkDestroyDescriptorSetLayout)));
         const auto set_layout=bindings.get();
-        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(Push)};
+        const VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(SurfaceMeshFrame::Push)};
         const VkPipelineLayoutCreateInfo l{.sType=VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
             .setLayoutCount=1,.pSetLayouts=&set_layout,.pushConstantRangeCount=1,.pPushConstantRanges=&range};
         VK_CHECK(vkCreatePipelineLayout(dev,&l,nullptr,layout.put(dev,vkDestroyPipelineLayout)));
@@ -174,6 +180,10 @@ struct SnowMesher {
             .stage={.sType=VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,.stage=VK_SHADER_STAGE_COMPUTE_BIT,
                     .module=shader,.pName="main"},.layout=layout.get()};
         VK_CHECK(vkCreateComputePipelines(dev,cache,1,&p,nullptr,pipeline.put(dev,vkDestroyPipeline)));
+        auto grid=p;
+        grid.stage.module=surface;
+        VK_CHECK(vkCreateComputePipelines(dev,cache,1,&grid,nullptr,surface_pipeline.put(dev,vkDestroyPipeline)));
+        context.set_debug_name(VK_OBJECT_TYPE_PIPELINE,handle_value(surface_pipeline.get()),"Surface grid regions");
         if(work) {
             auto effect=p;
             effect.stage.module=work;
@@ -181,7 +191,7 @@ struct SnowMesher {
             context.set_debug_name(VK_OBJECT_TYPE_PIPELINE,handle_value(program.get()),"Project snow contacts and patches");
         }
         const bool split=work && context.compute_queue()!=VK_NULL_HANDLE;
-        const std::uint32_t sets=max_frames_in_flight*(split?1U+max_frames_in_flight:1U);
+        const std::uint32_t sets=max_frames_in_flight*(split?2U+max_frames_in_flight:2U);
         const VkDescriptorPoolSize size{storage,count*sets};
         const VkDescriptorPoolCreateInfo pool_info{.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             .maxSets=sets,.poolSizeCount=1,.pPoolSizes=&size};
@@ -190,11 +200,15 @@ struct SnowMesher {
         context.set_debug_name(VK_OBJECT_TYPE_PIPELINE_LAYOUT,handle_value(layout.get()),"Snow compute layout");
         context.set_debug_name(VK_OBJECT_TYPE_DESCRIPTOR_POOL,handle_value(pool.get()),"Snow compute pool");
         context.set_debug_name(VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT,handle_value(set_layout),"Snow compute bindings");
-        const auto make_set=[&](VkDescriptorSet& set,const std::array<VkBuffer,7>& buffers) {
+        const auto allocate_set=[&](VkDescriptorSet& set) {
             const VkDescriptorSetAllocateInfo alloc{.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                 .descriptorPool=pool.get(),.descriptorSetCount=1,.pSetLayouts=&set_layout};
             VK_CHECK(vkAllocateDescriptorSets(dev,&alloc,&set));
             context.set_debug_name(VK_OBJECT_TYPE_DESCRIPTOR_SET,handle_value(set),"Snow compute frame");
+        };
+        for (auto& frame:surfaces) allocate_set(frame.set);
+        const auto make_set=[&](VkDescriptorSet& set,const std::array<VkBuffer,7>& buffers) {
+            allocate_set(set);
             std::array<VkDescriptorBufferInfo,7> info{};
             std::array<VkWriteDescriptorSet,7> writes{};
             for (unsigned i=0;i<count;++i) {
@@ -302,14 +316,18 @@ struct SnowMesher {
     enum class Pass { combined, seed, background };
     void record(VkCommandBuffer cmd,unsigned index,const SnowSurface& snow,GpuBuffer& staging,Pass pass=Pass::combined) {
         auto& slot=slots[index];
-        if (!snow.computed()) {slot.revision=0;return;}
+        if (!snow.computed()) {
+            slot.revision=0;
+            if (!snow.streamed() || !snow.programmed()) return;
+        }
         std::size_t first=0;
         const auto data=snow.changed_samples(slot.revision,first);
         const bool custom=snow.programmed();
         const auto& packets=snow.packets();
-        const bool mesh=!data.empty() || (custom && packets[0].revision!=slot.applied[0]);
+        const bool mesh=snow.computed() && (!data.empty() || (custom && packets[0].revision!=slot.applied[0]));
         const bool fixed=custom && packets[1].revision!=slot.applied[1];
-        const bool moving=pass==Pass::combined && custom && packets[2].revision!=slot.applied[2];
+        const bool moving=pass==Pass::combined && custom &&
+                          (packets[2].revision!=slot.applied[2] || (snow.streamed() && fixed));
         if(!mesh && !fixed && !moving) return;
         // The CPU bed region is unused while the compute grid is active.
         // Patch batches occupy a disjoint tail of the same frame allocation.
@@ -342,7 +360,7 @@ struct SnowMesher {
         };
         if(custom) {
             vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,program.get());
-            for(unsigned i=0;i<(pass==Pass::combined?3U:2U);++i) {
+            for(unsigned i=snow.streamed()?1U:0U;i<(pass==Pass::combined?3U:2U);++i) {
                 const auto& packet=packets[i];
                 if(packet.revision==slot.applied[i]) continue;
                 if(!packet.data.empty()) slot.inputs[i].write(std::span<const std::byte>{packet.data});

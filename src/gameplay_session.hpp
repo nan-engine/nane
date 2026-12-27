@@ -67,7 +67,8 @@ struct GameplayRendererBridge {
     glm::uvec2 (*query_output_extent)(const void* context) noexcept = nullptr;
     void (*submit_overlay_vertices)(
         void* context,
-        std::span<const GameUiVertex> vertices) = nullptr;
+        std::span<const GameUiVertex> vertices,
+        std::span<const GameUiBatch> batches) = nullptr;
     void (*clear_skinned_poses)(void* context) noexcept = nullptr;
     void (*set_vertical_fov_degrees)(
         void* context,
@@ -149,6 +150,9 @@ struct GameplayUpdateContext {
     [[nodiscard]] Precipitation precipitation() const noexcept;
     [[nodiscard]] bool set_surface_data(SurfaceData map) const noexcept;
     [[nodiscard]] bool set_snow_tile(SnowTile tile) const noexcept;
+    [[nodiscard]] bool set_surface_geometry(const SurfaceGeometry& geometry) const noexcept {
+        return set_snow_tile(geometry.submission());
+    }
     [[nodiscard]] float snow_mesh_distance_m() const noexcept;
     // Replaces the game's emitters and the scale of opt-in emissive materials.
     [[nodiscard]] bool set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) const noexcept;

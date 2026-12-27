@@ -125,7 +125,7 @@ inline bool fields(const SceneDocument& scene, SceneNodeId id, const NaneEditorC
             finish();
             if (f->kind == NANE_PROPERTY_SECTION) {
                 ImGui::PushID(f->key);
-                expanded = ImGui::TreeNodeEx(f->label,ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth);
+                expanded = editor_panels::tree(f->label,ImGuiTreeNodeFlags_NoTreePushOnOpen | ImGuiTreeNodeFlags_SpanAvailWidth);
                 ImGui::PopID();
                 continue;
             }
@@ -134,7 +134,7 @@ inline bool fields(const SceneDocument& scene, SceneNodeId id, const NaneEditorC
             ImGui::PushID(f->key);
             const auto n = defaults.find(f->key);
             int count = n != defaults.end() && n->is_number_integer() ? n->get<int>() : 0;
-            if (count > 0 && ImGui::TreeNodeEx(f->label)) {
+            if (count > 0 && editor_panels::tree(f->label)) {
                 auto* state = ImGui::GetStateStorage();
                 const auto selector = ImGui::GetID("selector");
                 int index = std::clamp(state->GetInt(selector,1),1,count);
@@ -256,7 +256,7 @@ inline bool draw(const SceneDocument& scene, SceneNodeId id, SceneNode& node, co
         ImGui::PushID(key.c_str());
         auto it = types.find(key);
         const auto* type = it == types.end() ? nullptr : it->second;
-        if (ImGui::CollapsingHeader(type ? type->label : key.c_str(),ImGuiTreeNodeFlags_DefaultOpen)) {
+        if (editor_panels::section(type ? type->label : key.c_str(),ImGuiTreeNodeFlags_DefaultOpen)) {
             if (type && accepts(*type,nullptr,node)) {
                 auto data = saved;
                 const bool modified = fields(scene,id,*type,type->fields,data,inherited(*type,id));

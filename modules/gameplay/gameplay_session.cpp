@@ -842,7 +842,7 @@ bool GameplaySession::update(
         input_actions);
     if (renderer_bridge.submit_overlay_vertices != nullptr) {
         renderer_bridge.submit_overlay_vertices(
-            renderer_bridge.context, overlay_canvas_.vertices());
+            renderer_bridge.context, overlay_canvas_.vertices(), overlay_canvas_.batches());
     }
     return ok;
 }
@@ -2010,7 +2010,7 @@ void GameplaySession::stop(
             renderer_bridge->clear_particle_bursts(renderer_bridge->context);
         }
         if (renderer_bridge->submit_overlay_vertices != nullptr) {
-            renderer_bridge->submit_overlay_vertices(renderer_bridge->context, {});
+            renderer_bridge->submit_overlay_vertices(renderer_bridge->context, {}, {});
         }
     }
     gameplay_world_.clear();

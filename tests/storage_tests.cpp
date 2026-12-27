@@ -4,6 +4,8 @@
 #include "binary_store.hpp"
 #include "content_services.hpp"
 #include "cooked_audio_asset.hpp"
+#include "cooked_texture_asset.hpp"
+#include "game_overlay.hpp"
 #include "gameplay_framework.hpp"
 #include "local_storage.hpp"
 #include "prefab_io.hpp"
@@ -450,6 +452,33 @@ void binary_authoring() {
     constexpr auto copy="scenes/nested/copy.json";
     constexpr auto clip="audio/short.wav";
     wave(assets/clip,12266);
+    fs::create_directories(assets/"config");
+    fs::create_directories(assets/"ui");
+    std::ofstream(assets/"config/overlay_images.json")<<R"({"images":["ui/mark.nanetexture.json"]})";
+    std::ofstream(assets/"ui/mark.nanetexture.json")<<R"({"schema":"nane.asset","version":1,
+        "kind":"texture","name":"mark","source":"mark.rgba8","storage":"rgba8",
+        "dimensions":[4,4],"usage":"base_color","color_space":"srgb"})";
+    std::ofstream(assets/"ui/mark.rgba8",std::ios::binary)<<std::string(64,'x');
+    const auto check_overlay=[&](const fs::path& base, const AssetVfs& mount) {
+        const auto paths=load_game_ui_image_paths(base,error);
+        require(error.empty() && paths==std::vector<std::string>{"ui/mark.nanetexture.json"},
+                "Missing overlay image manifest in VFS: "+error);
+        const auto tex=load_cooked_texture_asset(base,paths.front());
+        require(tex && tex->semantic==CookedTextureSemantic::base_color &&
+                tex->color_space==CookedTextureColorSpace::srgb && tex->width==4 && tex->height==4 &&
+                !tex->pixels.empty(),"Invalid VFS overlay image");
+        GameOverlayCanvas canvas;
+        canvas.set_image_paths(paths);
+        const auto before=mount.traffic();
+        const std::array<GameUiVertex,3> triangle{{{{0,0},{0,0}},{{16,0},{1,0}},{{0,16},{0,1}}}};
+        for (unsigned i=0; i<8; ++i) {
+            canvas.clear();
+            require(canvas.draw_image_triangles(paths.front(),triangle),"Overlay image lost on clear");
+        }
+        const auto after=mount.traffic();
+        require(before.reads==after.reads && before.served_from_memory==after.served_from_memory,
+                "Drawing a resident overlay image read the VFS again");
+    };
     SceneDocument source;
     const auto root=source.create_node("Group",SceneNodeKind::folder);
     const auto child=source.create_node("Box",SceneNodeKind::cube,root);
@@ -464,6 +493,9 @@ void binary_authoring() {
     // Prove that the store alone survives loss of both the loose files and derived data.
     fs::remove(startup);
     fs::remove(assets/clip);
+    fs::remove(assets/"config/overlay_images.json");
+    fs::remove(assets/"ui/mark.nanetexture.json");
+    fs::remove(assets/"ui/mark.rgba8");
     fs::remove(assets/"scenes");
     fs::remove(assets/"audio");
     const auto cache=project/".nane/cache";
@@ -487,6 +519,7 @@ void binary_authoring() {
     {
         auto old=AssetVfs::open(project,true);
         publish_assets(assets,old);
+        check_overlay(assets,*old);
         const auto& audio=old->index().assets.at(clip);
         require(scene.rename_node(loaded,"Edited"),"Rename binary node");
         require(save_scene_file(scene,startup,error),error);
@@ -527,6 +560,7 @@ void binary_authoring() {
     auto ship=AssetVfs::open(game,false);
     ship->verify();
     publish_assets(game/"assets",ship);
+    check_overlay(game/"assets",*ship);
     verify(game/"assets");
     require(ship->lookup(clip) && !save_scene_file(scene,game/"assets"/manifest.startup_scene,error) &&
             !fs::exists(game/"assets/scenes") && !fs::exists(game/"assets/prefabs") &&

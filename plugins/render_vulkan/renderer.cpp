@@ -540,9 +540,17 @@ std::vector<std::uint32_t> heightfield_strip_indices() {
 }
 
 void draw_snow(VkCommandBuffer cmd, const SnowSurface& snow, VkBuffer standard, const FrameContext& frame,
-               const SnowMesher& mesher, unsigned index, bool background) {
+               SnowMesher& mesher, unsigned index, bool background, const glm::mat4& matrix, unsigned pass, bool cull) {
     const auto& generated=mesher.draw_slot(index,background);
-    if (snow.computed()) generated.draw(cmd);
+    if (snow.streamed()) {
+        const bool generated_topology=bool(snow.stream().generator());
+        if (generated_topology || (!pass && mesher.topology.recorded(index)))
+            mesher.topology.draw(cmd,index,pass,mesher.surfaces[index],generated_topology);
+        else mesher.surfaces[index].draw(cmd,snow.stream(),matrix,pass,cull);
+        // A project can supply its geometry with the stock material and
+        // without allocating any of the legacy field or patch buffers.
+        if (!snow.patch_count()) return;
+    } else if (snow.computed()) generated.draw(cmd);
     constexpr VkDeviceSize offset=0;
     const VkBuffer vertices=frame.snow_vertices.handle();
     vkCmdBindVertexBuffers(cmd,0,1,&vertices,&offset);
@@ -552,7 +560,8 @@ void draw_snow(VkCommandBuffer cmd, const SnowSurface& snow, VkBuffer standard, 
         vkCmdDrawIndexed(cmd, static_cast<std::uint32_t>(order.size()), 1, 0, 0, 0);
     }
     vkCmdBindIndexBuffer(cmd, standard, 0, VK_INDEX_TYPE_UINT32);
-    if (snow.enabled() && !snow.computed() && order.empty()) vkCmdDrawIndexed(cmd, snow.draw_count(), 1, snow.first_index(), 0, 0);
+    if (snow.enabled() && !snow.computed() && !snow.streamed() && order.empty())
+        vkCmdDrawIndexed(cmd, snow.draw_count(), 1, snow.first_index(), 0, 0);
     for (const auto& batch : snow.batches()) {
         if (batch.size()) vkCmdDrawIndexed(cmd, batch.size()*SnowSurface::patch_stride-1,
                                           1, SnowSurface::patch_first, batch.offset, 0);
@@ -1208,7 +1217,7 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
 #endif
     // WSI stays on the window thread. The worker exclusively owns resource
     // construction and queue submission until the batch has joined.
-    run_loading_job([this] {
+    run_loading_job([this, &project_assets] {
         trace_startup("swapchain and viewport ready");
         create_frame_contexts();
         create_present_semaphores();
@@ -1218,7 +1227,7 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
         trace_startup("lighting resources ready");
         create_scene_resources();
 #if NANE_EDITOR_ENABLED
-        create_game_ui_resources();
+        create_game_ui_resources(project_assets);
         create_skinning_resources();
 #endif
         trace_startup("scene resources ready");
@@ -1751,19 +1760,11 @@ void VulkanRenderer::set_texture_budget(std::uint32_t mib) {
     if (mib) texture_budget_ = std::min(texture_budget_, VkDeviceSize(mib) << 20);
 }
 
-std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const PreparedTexture &prepared,
-                                                                   std::string &error) {
-    const auto &cache_key = prepared.path;
-    if (const auto existing = find_editor_texture_asset_index(cache_key);
-        existing.has_value()) {
-        return existing;
-    }
-    if (editor_texture_assets_.size() >= maximum_editor_texture_assets) {
-        error =
-            "The editor texture cache reached its bounded 4096-asset limit.";
-        return std::nullopt;
-    }
-
+namespace {
+std::optional<VkFormat> sampled_texture_format(
+    const VulkanContext& context, const PreparedTexture& prepared,
+    VkFormatProperties& properties, std::string& error) {
+    const auto& cache_key = prepared.path;
     if (!prepared.texture) {
         error = "Unable to load texture '" + cache_key + "': " + prepared.error;
         return std::nullopt;
@@ -1771,7 +1772,7 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const P
     const CookedTextureAsset &texture = *prepared.texture;
     const auto& deferred=prepared.deferred;
     if (std::max({texture.width,texture.height,deferred.width,deferred.height}) >
-        context_->properties().limits.maxImageDimension2D) {
+        context.properties().limits.maxImageDimension2D) {
         error = "Texture exceeds the device's maximum image dimension";
         return std::nullopt;
     }
@@ -1782,7 +1783,7 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const P
         return std::nullopt;
     }
     if (block_compressed) {
-        if (!context_->texture_compression_bc_enabled()) {
+        if (!context.texture_compression_bc_enabled()) {
             error = "The selected GPU does not support BC texture compression.";
             return std::nullopt;
         }
@@ -1816,9 +1817,8 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const P
         error = "Unsupported color space for compressed texture '" + cache_key + "'.";
         return std::nullopt;
     }
-    VkFormatProperties properties{};
     vkGetPhysicalDeviceFormatProperties(
-        context_->physical_device(), format, &properties);
+        context.physical_device(), format, &properties);
     constexpr VkFormatFeatureFlags required_features =
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
         VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
@@ -1829,6 +1829,30 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const P
             "The selected GPU cannot sample the imported texture format.";
         return std::nullopt;
     }
+    return format;
+}
+} // namespace
+
+std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const PreparedTexture &prepared,
+                                                                   std::string &error) {
+    const auto &cache_key = prepared.path;
+    if (const auto existing = find_editor_texture_asset_index(cache_key);
+        existing.has_value()) {
+        return existing;
+    }
+    if (editor_texture_assets_.size() >= maximum_editor_texture_assets) {
+        error =
+            "The editor texture cache reached its bounded 4096-asset limit.";
+        return std::nullopt;
+    }
+
+    VkFormatProperties properties{};
+    const auto checked_format = sampled_texture_format(*context_, prepared, properties, error);
+    if (!checked_format) return std::nullopt;
+    const VkFormat format = *checked_format;
+    const auto& texture = *prepared.texture;
+    const auto& deferred = prepared.deferred;
+    const bool block_compressed = is_block_compressed_format(texture.pixel_format);
     constexpr VkFormatFeatureFlags mip_features =
         VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
         VK_FORMAT_FEATURE_BLIT_SRC_BIT |
@@ -4941,12 +4965,23 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         static_cast<std::uint32_t>(view.cubes.size());
     if (project_surface && !snow_mesher_.pipeline.get()) {
         const auto shader=load_shader("snow_grid.comp.spv");
+        const auto surface=load_shader("surface_grid.comp.spv");
         if(std::filesystem::is_regular_file(surface_shader_directory_/snow_work_shader)) {
             const auto work=load_shader(snow_work_shader);
-            snow_mesher_.init(*context_,pipeline_cache_,shader.get(),work.get());
-        } else snow_mesher_.init(*context_,pipeline_cache_,shader.get());
+            snow_mesher_.init(*context_,pipeline_cache_,shader.get(),surface.get(),work.get());
+        } else snow_mesher_.init(*context_,pipeline_cache_,shader.get(),surface.get());
     }
-    snow_surface_.configure(view.snow_surface,project_surface,snow_mesher_.program.get()!=VK_NULL_HANDLE);
+    if (!snow_mesher_.topology.initialized() && !view.snow_surface.enabled) {
+        ShaderModule generator;
+        if (project_surface && std::filesystem::is_regular_file(surface_shader_directory_/surface_topology_shader))
+            generator=load_shader(surface_topology_shader);
+        const auto draw=load_shader("surface_draw.comp.spv");
+        const auto hiz=load_shader("surface_draw_hiz.comp.spv");
+        const auto guard=load_shader("surface_guard.comp.spv");
+        snow_mesher_.topology.init(*context_,pipeline_cache_,generator.get(),draw.get(),hiz.get(),guard.get());
+    }
+    snow_surface_.configure(view.snow_surface,project_surface,snow_mesher_.program.get()!=VK_NULL_HANDLE,
+                            snow_mesher_.topology.available());
     if (snow_surface_.enabled() || project_surface) {
         if (!snow_indices_) {
             auto indices = heightfield_strip_indices<SnowSurface::columns, SnowSurface::rows>();
@@ -8018,7 +8053,8 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                 (!authored_scene_enabled_ || editor_terrain_visible_);
             if (!rigid_only && snow_surface_.drawable()) {
                 terrain_shadow_pipeline_->bind(command_buffer);
-                draw_snow(command_buffer,snow_surface_,snow_indices_.handle(),frame,snow_mesher_,frame_index_,bg_snow_enabled());
+                draw_snow(command_buffer,snow_surface_,snow_indices_.handle(),frame,snow_mesher_,frame_index_,
+                          bg_snow_enabled(),matrix,cascade+1,visibility_settings_.frustum);
             }
             if ((rigid_only || !restored) && render_shadow_terrain) {
                 terrain_shadow_pipeline_->bind(command_buffer);
@@ -9665,7 +9701,7 @@ void VulkanRenderer::update_frame_uniform(
 
 ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) const {
     const bool project_surface = !surface_shader_directory_.empty() && !path.has_parent_path() &&
-        (path==snow_work_shader ||
+        (path==snow_work_shader || path==surface_topology_shader ||
          (std::ranges::find(precipitation_shader_files, path.string()) != precipitation_shader_files.end() &&
           std::filesystem::is_regular_file(surface_shader_directory_ / path)) ||
          std::ranges::find(surface_shader_files, path.string()) != surface_shader_files.end());
@@ -12596,6 +12632,7 @@ bool VulkanRenderer::draw_frame(
         if (instancing_count_ > capacity)
             prepare_instance_buffer(std::max(instancing_count_, std::min(max_instance_capacity_, capacity * 2U)));
     }
+    snow_mesher_.topology.collect(frame_index_,snow_surface_,snow_mesher_.surfaces[frame_index_]);
     if (bg_snow_enabled()) {
         snow_mesher_.poll_async(snow_surface_);
         snow_mesher_.async.frame_bound_slot[frame_index_] = snow_mesher_.async.published_slot;
@@ -13288,6 +13325,44 @@ void VulkanRenderer::record_commands(
             frame.timestamp_queries,
             timestamp_frame_begin);
     }
+    if (snow_surface_.streamed()) {
+        if (!snow_surface_.stream().generator())
+            snow_mesher_.surfaces[frame_index_].record(*context_,command_buffer,snow_surface_,
+                snow_mesher_.surface_pipeline.get(),snow_mesher_.layout.get());
+        const std::span<const glm::mat4> shadows=lighting_settings_.dynamic?
+            std::span<const glm::mat4>{lighting_uniforms_.shadow_matrices}.first(4):
+            std::span<const glm::mat4>{&light_view_projection_,1};
+        SurfaceHistory history{};
+#if NANE_EDITOR_ENABLED
+        // A camera cut or a replacement layout invalidates the whole view.
+        // For partial edits, mask only the old footprints of changed blocks
+        // and patches before consulting the rest of the depth image.
+        if (packet_used_hiz_ && hiz_valid_ && should_use_hiz_occlusion() && !wireframe_ &&
+            hiz_layout_==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+            hiz_surface_topology_==snow_surface_.stream().topology() &&
+            (snow_surface_.stream().generator() || hiz_stream_revision_==snow_surface_.stream().revision()) &&
+            hiz_source_extent_.width==current_render_extent_.width &&
+            hiz_source_extent_.height==current_render_extent_.height &&
+            glm::dot(glm::vec3(glm::row(hiz_view_projection_,3)),
+                     glm::vec3(glm::row(frame.rendered_view_projection,3)))>=.70710678F) {
+            history.view=surface_occlusion_;
+            history.image={hiz_pyramid_.sampler(),hiz_pyramid_.view(),hiz_layout_};
+            history.revision=hiz_stream_revision_;
+            history.generation=hiz_generation_;
+            const auto revision=snow_surface_.depth_revision();
+            const auto& old=snow_mesher_.slots[hiz_surface_slot_];
+            if (hiz_surface_revision_[1] && hiz_surface_revision_[1]!=revision[1]) history.fixed=old.patch_counts[1];
+            if (hiz_surface_revision_[2] && hiz_surface_revision_[2]!=revision[2]) history.moving=old.patch_counts[2];
+            if (history.fixed || history.moving) {
+                history.patch_start=SnowMesher::patch_start;
+                history.patches={old.vertices.handle(),0,old.vertices.size()};
+            }
+        }
+#endif
+        snow_mesher_.topology.record(*context_,command_buffer,frame_index_,snow_surface_.stream(),
+                                     frame.rendered_view_projection,shadows,shadow_update_mask(),
+                                     visibility_settings_.frustum,history);
+    }
     if (bg_snow_enabled()) {
         if (!snow_surface_.computed()) {
             snow_mesher_.wait_idle(&snow_surface_);
@@ -13895,7 +13970,8 @@ void VulkanRenderer::record_commands(
                 if (snow_surface_.drawable()) {
                     // Depth-only and wireframe use their ordinary position-only pipelines.
                     (pipeline->snow ? pipeline->snow : pipeline)->bind(command_buffer);
-                    draw_snow(command_buffer,snow_surface_,snow_indices_.handle(),frame,snow_mesher_,frame_index_,bg_snow_enabled());
+                    draw_snow(command_buffer,snow_surface_,snow_indices_.handle(),frame,snow_mesher_,frame_index_,
+                              bg_snow_enabled(),frame.rendered_view_projection,0,visibility_settings_.frustum);
                     if (!editor_terrain_visible_) return;
                 }
                 pipeline->bind(command_buffer);
@@ -14834,7 +14910,7 @@ void VulkanRenderer::record_commands(
         [this, command_buffer, display_extent, &frame, &set_viewport](const bool direct_pass) {
             if (frame.game_ui_vertex_count == 0U || !game_ui_atlas_ ||
                 !frame.game_ui_vertex_buffer ||
-                game_ui_set_ == VK_NULL_HANDLE ||
+                game_ui_sets_.empty() ||
                 game_ui_pipeline_layout_.get() == VK_NULL_HANDLE) {
                 return;
             }
@@ -14845,33 +14921,33 @@ void VulkanRenderer::record_commands(
                 return;
             }
             set_viewport(display_extent);
-            const std::array<float, 4U> ui_push{
+            std::array<float, 4U> ui_push{
                 1.0F / static_cast<float>(std::max(display_extent.width, 1U)),
                 1.0F / static_cast<float>(std::max(display_extent.height, 1U)),
                 game_ui_sdf_enabled_ ? 1.0F : 0.0F,
                 1.15F,
             };
             pipeline->bind(command_buffer);
-            vkCmdBindDescriptorSets(
-                command_buffer,
-                VK_PIPELINE_BIND_POINT_GRAPHICS,
-                game_ui_pipeline_layout_.get(),
-                0U,
-                1U,
-                &game_ui_set_,
-                0U,
-                nullptr);
-            vkCmdPushConstants(
-                command_buffer,
-                game_ui_pipeline_layout_.get(),
-                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-                0U,
-                sizeof(ui_push),
-                ui_push.data());
             const VkBuffer vb = frame.game_ui_vertex_buffer.handle();
             const VkDeviceSize vb_offset = 0U;
             vkCmdBindVertexBuffers(command_buffer, 0U, 1U, &vb, &vb_offset);
-            vkCmdDraw(command_buffer, frame.game_ui_vertex_count, 1U, 0U, 0U);
+            // Only the recorded commands and the frame's vertex buffer reach the GPU.
+            std::uint32_t first = 0U;
+            for (const auto& batch : game_ui_pending_batches_) {
+                assert(batch.image < game_ui_sets_.size());
+                vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                    game_ui_pipeline_layout_.get(), 0U, 1U, &game_ui_sets_[batch.image], 0U, nullptr);
+                const float mode = batch.image ? -1.0F : (game_ui_sdf_enabled_ ? 1.0F : 0.0F);
+                if (first == 0U || ui_push[2] != mode) {
+                    ui_push[2] = mode;
+                    vkCmdPushConstants(command_buffer, game_ui_pipeline_layout_.get(),
+                        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                        0U, sizeof(ui_push), ui_push.data());
+                }
+                vkCmdDraw(command_buffer, batch.vertex_count, 1U, first, 0U);
+                first += batch.vertex_count;
+            }
+            assert(first == frame.game_ui_vertex_count);
         };
 #endif
 
@@ -15066,6 +15142,7 @@ void VulkanRenderer::record_commands(
              hiz_source_extent_.width != current_render_extent_.width ||
              hiz_source_extent_.height != current_render_extent_.height ||
              hiz_runtime_revision_ != runtime_transforms_.revision() ||
+             hiz_surface_revision_ != snow_surface_.depth_revision() ||
              hiz_document_revision_ != editor_scene_revision_);
 #endif
         // Slot-private targets are discarded only after the slot fence.
@@ -16702,12 +16779,24 @@ void VulkanRenderer::print_metrics() const {
 }
 
 #if NANE_EDITOR_ENABLED
-void VulkanRenderer::set_game_overlay_vertices(const std::span<const GameUiVertex> vertices) {
-    const std::size_t clamped_count =
-        std::min<std::size_t>(vertices.size(), game_ui_max_vertices);
-    game_ui_pending_vertices_.assign(
-        vertices.begin(),
-        vertices.begin() + static_cast<std::ptrdiff_t>(clamped_count));
+void VulkanRenderer::set_game_overlay_vertices(const std::span<const GameUiVertex> vertices,
+                                                const std::span<const GameUiBatch> batches) {
+    game_ui_pending_vertices_.clear();
+    game_ui_pending_batches_.clear();
+    if (vertices.empty() || vertices.size() > game_ui_max_vertices || vertices.size() % 3U) return;
+    if (batches.empty()) {
+        game_ui_pending_batches_.push_back({0U, static_cast<std::uint32_t>(vertices.size())});
+    } else {
+        std::size_t remaining = vertices.size();
+        for (const auto& batch : batches) {
+            if (batch.image >= game_ui_sets_.size() || !batch.vertex_count ||
+                batch.vertex_count % 3U || batch.vertex_count > remaining) return;
+            remaining -= batch.vertex_count;
+        }
+        if (remaining) return;
+        game_ui_pending_batches_.assign(batches.begin(), batches.end());
+    }
+    game_ui_pending_vertices_.assign(vertices.begin(), vertices.end());
 }
 
 void VulkanRenderer::set_game_ui_font_atlas(const GameUiFontAtlas& atlas) {
@@ -16737,25 +16826,85 @@ void VulkanRenderer::set_game_ui_font_atlas(const GameUiFontAtlas& atlas) {
         "game overlay font atlas");
     game_ui_sdf_enabled_ = atlas.sdf;
 
-    if (game_ui_set_ != VK_NULL_HANDLE) {
-        const VkDescriptorImageInfo image_info{
-            .sampler = game_ui_atlas_.sampler(),
-            .imageView = game_ui_atlas_.view(),
-            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-        };
-        const VkWriteDescriptorSet write{
-            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = game_ui_set_,
-            .dstBinding = 0U,
-            .descriptorCount = 1U,
-            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .pImageInfo = &image_info,
-        };
-        vkUpdateDescriptorSets(context_->device(), 1U, &write, 0U, nullptr);
-    }
+    if (!game_ui_sets_.empty()) write_game_ui_descriptor(0U, game_ui_atlas_);
 }
 
-void VulkanRenderer::create_game_ui_resources() {
+void VulkanRenderer::write_game_ui_descriptor(const std::size_t slot, const GpuTexture& texture) {
+    const VkDescriptorImageInfo image_info{
+        .sampler = texture.sampler(),
+        .imageView = texture.view(),
+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+    const VkWriteDescriptorSet write{
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = game_ui_sets_.at(slot),
+        .dstBinding = 0U,
+        .descriptorCount = 1U,
+        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        .pImageInfo = &image_info,
+    };
+    vkUpdateDescriptorSets(context_->device(), 1U, &write, 0U, nullptr);
+}
+
+void VulkanRenderer::upload_game_ui_images(const std::filesystem::path& asset_root) {
+    std::string error;
+    auto paths = load_game_ui_image_paths(asset_root, error);
+    if (!error.empty()) std::cerr << "Overlay images: " << error << '\n';
+    if (paths.empty()) return;
+    if (paths.size() > maximum_editor_texture_assets) {
+        std::cerr << "Overlay image count exceeds the texture cache limit\n";
+        return;
+    }
+    // UI resources survive scene cache resets and Play/Stop. Publish only
+    // successful loads, in sorted order, so a missing asset has no slot.
+    std::vector<CookedTextureAsset> uploads;
+    std::size_t bytes = 0;
+    for (auto& path : paths) {
+        auto loaded = load_cooked_texture_asset(asset_root, std::u8string(path.begin(), path.end()));
+        if (!loaded) {
+            std::cerr << "Overlay image " << path << ": " << loaded.error().message << '\n';
+            continue;
+        }
+        if (loaded->semantic != CookedTextureSemantic::base_color ||
+            loaded->color_space != CookedTextureColorSpace::srgb) {
+            std::cerr << "Overlay image " << path << " requires base_color and srgb\n";
+            continue;
+        }
+        PreparedTexture prepared{.path = path, .texture = std::move(loaded).value()};
+        VkFormatProperties properties{};
+        const auto format = sampled_texture_format(*context_, prepared, properties, error);
+        if (!format) {
+            std::cerr << "Overlay image " << path << ": " << error << '\n';
+            continue;
+        }
+        auto& tex = *prepared.texture;
+        const auto offset = (bytes + UploadBatch::alignment - 1U) & ~(UploadBatch::alignment - 1U);
+        if (offset > maximum_prepared_asset_bytes || tex.pixels.size() > maximum_prepared_asset_bytes - offset) {
+            std::cerr << "Overlay image " << path << " exceeds the remaining upload arena\n";
+            continue;
+        }
+        bytes = offset + tex.pixels.size();
+        auto& image = game_ui_images_.emplace_back();
+        image.create_precomputed_mipmapped(*context_, tex.width, tex.height, tex.mip_levels,
+            *format, path, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        game_ui_image_paths_.push_back(std::move(path));
+        uploads.push_back(std::move(tex));
+    }
+    if (uploads.empty()) return;
+    asset_upload_.begin(*context_, bytes);
+    for (std::size_t i = 0; i < uploads.size(); ++i) {
+        const auto& tex = uploads[i];
+        upload_to_device_texture(game_ui_images_[i], std::as_bytes(std::span{tex.pixels}),
+            texture_block_byte_size(tex.pixel_format), game_ui_image_paths_[i], tex.mip_byte_offsets);
+    }
+    asset_upload_.submit();
+    asset_upload_.wait();
+}
+
+void VulkanRenderer::create_game_ui_resources(const std::filesystem::path& asset_root) {
+    upload_game_ui_images(asset_root);
+    game_ui_pending_batches_.reserve(game_ui_max_vertices / 3U);
+    const auto slots = static_cast<std::uint32_t>(1U + game_ui_images_.size());
     const VkDescriptorSetLayoutBinding binding{
         .binding = 0U,
         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -16775,11 +16924,11 @@ void VulkanRenderer::create_game_ui_resources() {
 
     const VkDescriptorPoolSize pool_size{
         .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        .descriptorCount = 1U,
+        .descriptorCount = slots,
     };
     const VkDescriptorPoolCreateInfo pool_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 1U,
+        .maxSets = slots,
         .poolSizeCount = 1U,
         .pPoolSizes = &pool_size,
     };
@@ -16790,13 +16939,17 @@ void VulkanRenderer::create_game_ui_resources() {
         game_ui_pool_.put(context_->device(), vkDestroyDescriptorPool)));
 
     const VkDescriptorSetLayout layout_handle = game_ui_set_layout_.get();
+    const std::vector<VkDescriptorSetLayout> layouts(slots, layout_handle);
+    game_ui_sets_.resize(slots);
     const VkDescriptorSetAllocateInfo alloc_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = game_ui_pool_.get(),
-        .descriptorSetCount = 1U,
-        .pSetLayouts = &layout_handle,
+        .descriptorSetCount = slots,
+        .pSetLayouts = layouts.data(),
     };
-    VK_CHECK(vkAllocateDescriptorSets(context_->device(), &alloc_info, &game_ui_set_));
+    VK_CHECK(vkAllocateDescriptorSets(context_->device(), &alloc_info, game_ui_sets_.data()));
+    for (std::size_t i = 0; i < game_ui_images_.size(); ++i)
+        write_game_ui_descriptor(i + 1U, game_ui_images_[i]);
 
     const VkPushConstantRange push_range{
         .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -16821,10 +16974,13 @@ void VulkanRenderer::destroy_game_ui_resources() noexcept {
     game_ui_direct_pipeline_ = nullptr;
     game_ui_post_pipeline_ = nullptr;
     game_ui_pipeline_layout_.reset();
-    game_ui_set_ = VK_NULL_HANDLE;
+    game_ui_sets_.clear();
     game_ui_pool_.reset();
     game_ui_set_layout_.reset();
     game_ui_atlas_.destroy();
+    game_ui_images_.clear();
+    game_ui_image_paths_.clear();
+    game_ui_pending_batches_.clear();
     game_ui_pending_vertices_.clear();
 }
 #endif

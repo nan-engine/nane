@@ -1,4 +1,9 @@
 # Explicit GPU numerical gate; ordinary CPU CTest does not silently require a GPU.
+add_executable(nane_surface_gpu_tests EXCLUDE_FROM_ALL "${NANE_ENGINE_SOURCE}/tests/surface_gpu_tests.cpp")
+nane_configure_executable(nane_surface_gpu_tests 1)
+target_link_libraries(nane_surface_gpu_tests PRIVATE nane::render nane_window_icon)
+add_dependencies(nane_surface_gpu_tests nane_runtime_assets)
+
 add_executable(nane_tone_mapping_gpu_tests EXCLUDE_FROM_ALL
     "${NANE_ENGINE_SOURCE}/tests/tone_mapping_gpu_tests.cpp" vulkan_context.cpp vma.cpp gpu_buffer.cpp)
 nane_configure_executable(nane_tone_mapping_gpu_tests 0)

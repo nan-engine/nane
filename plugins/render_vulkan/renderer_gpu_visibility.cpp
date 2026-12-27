@@ -900,6 +900,11 @@ void VulkanRenderer::record_hiz_pyramid(VkCommandBuffer command, FrameContext &f
     hiz_source_extent_ = source_extent;
     hiz_runtime_revision_ = runtime_transforms_.revision();
     hiz_document_revision_ = editor_scene_revision_;
+    hiz_surface_revision_ = snow_surface_.depth_revision();
+    hiz_surface_topology_ = snow_surface_.streamed()?snow_surface_.stream().topology():0;
+    hiz_stream_revision_ = snow_surface_.stream().revision();
+    hiz_surface_slot_ = frame_index_;
+    ++hiz_generation_;
 }
 
 // Grow only on a scene capacity change, after this frame's fence. The 4096
@@ -1264,6 +1269,10 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
         ++gpu_visibility_revision_;
     }
     if (!changed && frames_[frame_index_].visibility.view_revision == gpu_visibility_revision_) {
+        // Even on a scene packet cache hit the pyramid can have rotated
+        // since that packet was written. Match the image sampled this frame.
+        surface_occlusion_.previous_view=hiz_view_projection_;
+        surface_occlusion_.params.w=effective_hiz_step;
         return;
     }
     const auto update_record = [&](std::uint32_t i) {
@@ -1429,6 +1438,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
          scene_impostors_fit_ && visibility_settings_.impostor_type != ImpostorType::off && visibility_settings_.lod
              ? (lod_fade_pattern_ == LodFadePattern::off ? -visibility_settings_.impostor_diameter_pixels : visibility_settings_.impostor_diameter_pixels)
              : 0.F}, packet_weather_};
+    surface_occlusion_={uniform.hiz_view_projection,uniform.hiz_params,uniform.guard_error};
     if (!gpu_visibility_bypassed_) {
         frames_[frame_index_].visibility.uniform.write(std::as_bytes(std::span{&uniform, 1}));
     }

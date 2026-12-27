@@ -9,6 +9,7 @@
 #include "binary_store.hpp"
 #include "cooked_texture_asset.hpp"
 #include "project_system.hpp"
+#include "project_bindings.hpp"
 #include "storage_build.hpp"
 
 #include <nlohmann/json.hpp>
@@ -197,6 +198,59 @@ void expect(const bool condition, const std::string_view message) {
         pbr->at("subsurface_strength").get<float>() == 0.0F;
 }
 
+void test_paint_material(const std::filesystem::path& root,const std::filesystem::path& model,unsigned index) {
+    std::string error;
+    const auto map=[&](std::string name,std::string usage,std::array<std::uint8_t,4> rgba) {
+        const auto image=nane::encode_png_rgba(rgba,1,1);
+        const auto file=name+".nanetexture.json";
+        const nlohmann::json doc={{"schema","nane.asset"},{"version",1},{"kind","texture"},{"usage",usage},
+            {"color_space",usage=="base_color"?"srgb":"linear"},{"decode","deferred"},
+            {"name",name},{"dimensions",{1,1}},{"source",name+".png"}};
+        expect(image && write_binary(root/(name+".png"),std::as_bytes(std::span(image.bytes))) &&
+               write_text(root/file,doc.dump()),"write paint input");
+        return file;
+    };
+    nane::TerrainPaint p;
+    p.width=2;
+    p.height=p.output_height=1;
+    p.output_width=3;
+    p.layer_count=2;
+    p.surface_layer=29;
+    p.weights={255,0,0,0,0,255,0,0};
+    p.layers[0]={.base_color=map("dark","base_color",{0,0,0,255}),
+                 .normal=map("flat","normal",{128,128,255,255}),
+                 .metallic_roughness=map("smooth","metallic_roughness",{255,0,0,255})};
+    p.layers[1]={.base_color=map("light","base_color",{255,255,255,255}),
+                 .normal=map("side","normal",{255,128,128,255}),
+                 .metallic_roughness=map("rough","metallic_roughness",{1,254,254,255})};
+    const bool baked=nane::publish_terrain_material(root,"surfaces/mix",p,error);
+    expect(baked,"bake imported material: "+error);
+    if (!baked) return;
+    expect(!nane::publish_terrain_material(root,"surfaces/mix",p,error),"never replace a previous paint package");
+    nane::TerrainPaint restored;
+    const bool loaded=nane::load_terrain_material(root,"surfaces/mix/blend.nanematerial.json",restored,error);
+    expect(loaded && p==restored,"reopen material with all four original mask channels: "+error);
+    const auto midpoint=[&](std::string name,std::array<int,3> expected) {
+        const auto m=nane::load_cooked_texture_asset(root,"surfaces/mix/paint_"+name+".nanetexture.json");
+        bool matches=m && m->width==3 && m->height==1 && m->pixels.size()==12;
+        for (unsigned c=0;c<3 && matches;++c) matches=std::abs(int(m->pixels[4+c])-expected[c])<=1;
+        expect(matches,"PBR midpoint "+name);
+    };
+    midpoint("color",{188,188,188});
+    midpoint("normal",{218,128,218});
+    midpoint("orm",{128,127,127});
+
+    nane::ProjectBindings bindings;
+    const bool opened=bindings.load(root,nane::content_name(model),error);
+    auto draft=bindings.document();
+    draft["slots"]["ground"]={{"type","material"},{"index",index},{"value","surfaces/mix/blend.nanematerial.json"}};
+    const bool applied=opened && bindings.save(draft,error);
+    expect(applied,"bind painted material to imported OBJ: "+error);
+    const auto asset=nane::load_cooked_model_asset(root,model);
+    expect(asset && index<asset->materials.size() && asset->materials[index].surface_layer==29 &&
+           asset->materials[index].normal_texture=="surfaces/mix/paint_normal.nanetexture.json",
+           "edited model keeps its mesh and uses the new paint package");
+}
 } // namespace
 
 int main() {
@@ -322,13 +376,43 @@ int main() {
         nane::TerrainCanvas patch;
         patch.brush(16, 16, 5, 3, -1);
         patch.brush(16, 16, 5, 0, 2);
+        patch.paint.surface_layer=17;
+        const auto edge=patch.paint.sample(19.F/32.F,.5F);
+        expect(edge[0]>0 && edge[2]>0 && std::abs(edge[0]+edge[2]-1.F)<.0001F,
+               "paint interpolates normalized weights inside the brush edge");
+        for (std::size_t i=0;i<patch.paint.weights.size();i+=4) {
+            const auto& w=patch.paint.weights;
+            expect(w[i]+w[i+1]+w[i+2]+w[i+3]==255,"brush preserves a normalized mask");
+        }
         std::string model, error;
         expect(nane::bake_world_surface(asset_root, patch, nullptr, 1, false, model, error), "bake terrain: " + error);
         nane::TerrainCanvas reopened;
         expect(nane::load_terrain_canvas(asset_root, model, reopened, error) &&
-            reopened.heights == patch.heights && reopened.layers == patch.layers, "reopen painted and sculpted terrain: " + error);
+            reopened.heights == patch.heights && reopened.paint == patch.paint, "reopen painted and sculpted terrain: " + error);
+        const auto painted=nane::load_cooked_model_asset(asset_root,model);
+        const auto slot=painted && !painted->submeshes.empty()?painted->submeshes[0].material_index:UINT32_MAX;
+        expect(painted && slot<painted->materials.size() && painted->materials[slot].surface_layer==17 &&
+               painted->materials[slot].normal_texture && painted->materials[slot].metallic_roughness_texture &&
+               (painted->materials[slot].coverage & 4U) && painted->materials[slot].base_color_texture,
+               "paint produces one PBR material compatible with project surface shading");
+        if (painted && slot<painted->materials.size() && painted->materials[slot].base_color_texture) {
+            const auto map=nane::load_cooked_texture_asset(asset_root,*painted->materials[slot].base_color_texture);
+            expect(map && map->width==patch.paint.output_width && map->clamp_to_edge,
+                   "painted base color is accessible through the normal texture loader");
+            expect(std::ranges::any_of(painted->vertices,[](const auto& v){return v.texcoord[0]>.9F;}),
+                   "terrain has continuous UVs");
+        }
         const nane::SplineComponent spline{};
         expect(nane::bake_world_surface(asset_root, patch, &spline, 4, true, model, error), "bake river spline: " + error);
+        const auto legacy=asset_root/"terrain_old"/"source";
+        std::filesystem::create_directories(legacy);
+        std::array<unsigned,patch.cells*patch.cells> layers{};
+        layers[0]=2;
+        const nlohmann::json old={{"size",patch.size},{"heights",patch.heights},{"layers",layers}};
+        expect(write_text(legacy/"terrain_old.obj","# nane_terrain "+old.dump()) &&
+               nane::load_terrain_canvas(asset_root,"terrain_old/test.naneasset.json",reopened,error) &&
+               reopened.paint.width==patch.cells && reopened.paint.weights[2]==255 && reopened.paint.weights[4]==255,
+               "legacy brush IDs reopen as editable weights");
     }
     expect(
         !filesystem_error,
@@ -635,6 +719,8 @@ int main() {
         expect(
             painted_material_found,
             "OBJ MTL is emitted as a separate authored material asset");
+        test_paint_material(asset_root,model_import->primary_asset,
+            model_metadata.at("submeshes").at(0).at("material_index").get<unsigned>());
     }
 
     // Preserve the legacy contract even when OBJ Ni is authored: Assimp's
@@ -1369,12 +1455,19 @@ int main() {
         expect(!nane::import_asset(bad_wav, binary_options), "reject corrupt binary import");
         nane::TerrainCanvas terrain, restored;
         terrain.brush(8.F, 9.F, 3.F, 1.F, -1);
+        terrain.brush(8.F, 9.F, 3.F, 0.F, 1,.4F,.3F);
         std::string terrain_model;
         const bool baked = nane::bake_world_surface(binary_assets, terrain, nullptr, 0.F, false, terrain_model, why);
         expect(baked, "publish a binary terrain model: " + why);
         if (baked) {
             const bool loaded = nane::load_terrain_canvas(binary_assets, terrain_model, restored, why);
-            expect(loaded && restored.heights == terrain.heights, "restore the binary terrain brush recipe: " + why);
+            expect(loaded && restored.heights == terrain.heights && restored.paint==terrain.paint,
+                   "restore the binary terrain brush recipe: " + why);
+            nane::TerrainPaint paint;
+            const bool saved=nane::publish_terrain_material(binary_assets,"paint",terrain.paint,why);
+            const bool read=saved && nane::load_terrain_material(binary_assets,"paint/blend.nanematerial.json",paint,why);
+            expect(read && paint==terrain.paint,"reopen binary material with exact brush weights: "+why);
+            expect(!nane::publish_terrain_material(binary_assets,"paint",paint,why),"protect existing Dev material");
         }
         const nane::OpenLevelSettings level{.name = "nested", .heightmap = source_root / "heights.png",
                                             .width_m = 660.F, .relief_m = 1000.F};
