@@ -53,6 +53,7 @@ struct LightingOverrides {
     bool dynamic = false;
     bool voxel_gi = false;
     bool background_gi = false;
+    bool ssilvb = false;
     bool background_clouds = false;
     bool background_snow = false;
     bool cycle = false;

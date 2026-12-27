@@ -1,4 +1,5 @@
 #include "host.hpp"
+#include "canvas_storage.hpp"
 #include "weather_json.hpp"
 #include <glm/gtc/type_ptr.hpp>
 #include <charconv>
@@ -184,7 +185,10 @@ struct View {
 void Host::bind(NaneServices services, const std::filesystem::path& root) {
     project_root = root;
     api = lookup(services);
-    if (!root.empty() && api) session = api->create(root.c_str());
+    if (!root.empty() && api) {
+        session = api->create(root.c_str());
+        if (session) api->bind_storage(*session, canvas_storage());
+    }
 }
 void Host::set_scene(const std::filesystem::path& path) {
     if (path == previous_path) return;

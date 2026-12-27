@@ -42,6 +42,22 @@ With voxel GI off, surfaces outside baked probe volumes use this open-air estima
 
 To reduce light leaks, each probe checks up to 16 cells overhead and tests the width of the first solid layer seen from above. Under broad cover it also checks eight paths leading sideways and then up, using the first reduced mip of the radiance volume. Open sides of an arcade or gaps in a canopy relax the extra roof occlusion while the traced cones still determine visibility. Enclosed areas retain the roof correction for diffuse lighting and reflections. The finite search can miss narrow openings, sloped roofs or ceilings beyond the probe halo.
 
+### Moving surfaces in voxel GI
+
+The first runtime transform binding marks an instance as mobile, even when it starts at its authored pose. A new generation or a scene reset clears that state. The renderer evaluates the scaled local bounds of each mobile submesh independently for every cascade. A submesh contributes if it spans at least one probe interval on all three axes, or two probe intervals on two axes. The second condition keeps broad thin occluders such as moving walls. A rigid rotation preserves these measurements.
+
+Smaller mobile surfaces still receive indirect light and render direct shadows. Omitting their contribution avoids sampling a stale, coarse representation of the object itself. The tradeoff is less indirect occlusion and color bleeding from those surfaces. The previous contribution is invalidated when ownership or scale changes. Static surfaces keep their usual coverage test. No change to the solar clock or background queue is required.
+
+### Directional SSILVB (experimental)
+
+Enable **Directional SSILVB (experimental)** with voxel indirect lighting or launch with `--gi voxel --ssilvb on`. The default is off. Scenes store the switch in `lighting.ssilvb`. The optional boolean `ssilvb` in MCP `lighting.set` can change it live. The pass requires active voxel GI, positive GI strength, sampled depth, HDR blending and sufficient descriptor capacity. Unsupported devices retain the voxel result.
+
+Screen-space indirect lighting with visibility bitmasks gathers current HDR and depth at half width and height. Two slices each track 32 angular sectors. Each newly occupied sector contributes to the signed X, Y and Z probe weights according to the sample direction. The gather estimates the difference between the local bounce and the blocked probe light. A depth-aware 3×3 filter applies a bounded relative correction before antialiasing. Geometry outside the screen remains represented by the voxel probes.
+
+Forward HDR includes direct light and highlights. The correction approximates diffuse response and cannot brighten a completely black channel. Thin surfaces, silhouettes and high-frequency relief can produce speckling or flicker. The pass uses no history.
+
+For an A/B test, keep the scene, camera, lighting, exposure and resolution fixed and toggle only `--ssilvb off` and `--ssilvb on`. The benchmark field `ssilvb` reports the setting. `average_gpu_ssilvb_ms` measures the gather and resolve together inside postprocess. A skipped pass costs zero recorded time. Compare total GPU frame time with `--gi off` separately to estimate the combined frame impact. Background compute can overlap graphics.
+
 ### Voxel GI distance
 
 Enable **Voxel indirect lighting** and use **GI distance** to set the camera cutoff in metres. The setting is stored as `lighting.gi_distance`. Zero or a missing field selects the full automatic range. The command line accepts `--gi-distance 0..1536`. The runtime MCP command `lighting.set` accepts the same optional `gi_distance` value. Check `gi_effective_distance` and `gi_ready_cascades` in the lighting section of `debug.get_state`.

@@ -1,8 +1,11 @@
+set_property(SOURCE "../scene/runtime_assets.cpp" TARGET_DIRECTORY nane_engine APPEND PROPERTY COMPILE_DEFINITIONS NANE_STORAGE_AUTHORING=1)
 target_sources(nane_engine PRIVATE
     asset_browser.cpp
     editor_scene_tools.cpp
     open_level.cpp
     project_shipping.cpp
+    storage_build.cpp
+    storage_watch.cpp
     studio_asset_publication.cpp
 )
 

@@ -134,6 +134,10 @@ struct AnimationClip {
     std::span<const CookedSkinVertex> skin_vertices,
     std::string& error);
 
+[[nodiscard]] bool load_skin_prefix(const std::filesystem::path&,CookedSkeletonAsset&,
+    std::vector<CookedSkinVertex>&,std::string&,std::uint64_t maximum_file_bytes,
+    std::uint64_t maximum_vertices,std::size_t required,std::uint64_t original);
+
 [[nodiscard]] bool load_cooked_skin_file(
     const std::filesystem::path& path,
     CookedSkeletonAsset& out_skeleton,

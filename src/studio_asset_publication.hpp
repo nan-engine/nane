@@ -19,6 +19,7 @@ public:
     [[nodiscard]] bool begin(const std::filesystem::path& asset_root,
         const std::filesystem::path& package, std::string& error);
     [[nodiscard]] const std::filesystem::path& staging_root() const noexcept { return staging_; }
+    [[nodiscard]] bool binary() const noexcept { return binary_; }
     [[nodiscard]] bool commit(std::span<const std::filesystem::path> entries, std::string& error);
     [[nodiscard]] static bool valid_relative_path(const std::filesystem::path& path);
 
@@ -32,6 +33,7 @@ private:
 #endif
     std::filesystem::path root_, private_root_, workspace_, staging_;
     bool discard_workspace_ = false;
+    bool binary_ = false;
 
     [[nodiscard]] bool rollback(std::span<const std::filesystem::path> entries, std::string& error);
 };

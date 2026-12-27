@@ -1,6 +1,7 @@
 #pragma once
 
 #include "gameplay_session.hpp"
+#include "asset_vfs.hpp"
 #include "renderer.hpp"
 
 #include <algorithm>
@@ -18,7 +19,8 @@ namespace nane {
     if (!asset_root.empty()) {
         const auto path = asset_root / "ui/game.nanefont.json";
         std::error_code ec;
-        const bool exists = std::filesystem::exists(path, ec);
+        const auto mount=mounted_assets(asset_root);
+        const bool exists = mount ? mount->lookup("ui/game.nanefont.json")!=nullptr : std::filesystem::exists(path, ec);
         if (ec) {
             error = "Unable to inspect the project font: " + ec.message();
             return false;

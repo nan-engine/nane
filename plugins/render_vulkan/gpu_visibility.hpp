@@ -58,6 +58,11 @@ static_assert(sizeof(ShadowVisibilityUniforms) == 432);
 struct GpuVisibilityFrame {
     VkDeviceAddress mesh_view_address = 0;
     GpuBuffer visible, indirect, metadata, groups, uniform, staging, readback;
+    GpuBuffer mip_feedback, shadow_feedback;
+    // Four six-bit groups for submitted indirect commands, followed by direct LOD bits.
+    std::vector<std::uint32_t> shadow_calls;
+    std::uint32_t shadow_groups{};
+    bool mip_pending=false;
     GpuBuffer shadow_indirect, shadow_uniform;
     GpuBuffer cluster_nodes, cluster_groups;
     GpuBuffer batch_vertices, batch_indices, batch_lookup, batch_commands;
@@ -71,7 +76,7 @@ struct GpuVisibilityFrame {
     std::uint64_t scene_revision = 0;
     std::uint64_t skin_palette_revision = 0;
     std::uint64_t view_revision = 0;
-    bool statistics_valid = false;
+    bool statistics_valid = false, content_commands=false;
     std::uint32_t statistics_sources = 0, statistics_groups = 0;
     std::vector<std::uint32_t> dirty_records;
     std::vector<std::uint8_t> dirty_flags;

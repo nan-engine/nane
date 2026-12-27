@@ -1,3 +1,5 @@
+#include "asset_vfs.hpp"
+#include "local_storage.hpp"
 #include "editor_application.hpp"
 #include "light_emitter.hpp"
 #include "editor_bindings.hpp"
@@ -800,12 +802,20 @@ void EditorApplication::initialize(const CliOptions& options) {
         fatal(SDL_GetError());
     }
 
-    const auto asset_root = find_runtime_asset_root(options.project_path);
+    const auto asset_root = find_runtime_asset_root(options.project_path,&content_mount_);
     if (!asset_root) {
         fatal(options.project_path.empty()
                   ? "Unable to locate the runtime assets directory."
                   : ("Unable to open project directory: " + options.project_path));
     }
+    if (asset_root->project_owned) set_crash_root(asset_root->project_root);
+    if (content_mount_) publish_assets(asset_root->path,content_mount_);
+        else content_mount_ = mount_runtime_assets(*asset_root);
+    if (content_mount_) content_mount_->begin_startup_io(true);
+    auto startup_content=content_mount_ ? std::make_unique<ContentServices>(asset_root->project_root,nullptr) : nullptr;
+    dev_updates_=observe_dev_assets(*asset_root);
+    ui_.dev_storage=static_cast<bool>(dev_updates_);
+    dev_asset_path_=asset_root->path;
     project_name_ = asset_root->project_name;
     std::string scene_error;
     if (!load_startup_scene(
@@ -894,7 +904,8 @@ void EditorApplication::initialize(const CliOptions& options) {
         std::error_code fs_ec;
         const std::filesystem::path bindings_path =
             asset_root->path / "config" / "input_bindings.json";
-        if (std::filesystem::is_regular_file(bindings_path, fs_ec) && !fs_ec) {
+        if (content_mount_ ? content_mount_->lookup("config/input_bindings.json") != nullptr :
+            std::filesystem::is_regular_file(bindings_path, fs_ec) && !fs_ec) {
             std::string bindings_error;
             if (!load_input_bindings_file(
                     bindings_path, input_actions_, bindings_error)) {
@@ -934,7 +945,7 @@ void EditorApplication::initialize(const CliOptions& options) {
         scene_, gameplay_, input_actions_, &renderer_, &audio_engine_});
 #ifdef _WIN32
     try {
-        plugins_->load_project(ui_.plugin_context.root, true);
+        plugins_->load_project(ui_.plugin_context.root,true,std::move(startup_content));
     } catch (const std::exception& error) {
         // Keep the project editable so an incompatible plugin can be disabled.
         ui_.plugin_panel.startup_error = error.what();
@@ -975,6 +986,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
     auto last_input = Clock::now();
     auto last_frame_end = last_input;
     auto main_mode = options_.present;
+    bool startup_io_pending=bool(content_mount_);
     while (running_) {
         if (draw_data && !ui_.has_visible_scene()) {
             const auto delay = next_ui - Clock::now();
@@ -1030,6 +1042,20 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
                 renderer_.prepare_editor_viewport(*extent));
         }
 
+        if (dev_updates_ && !renderer_.assets_pending()) {
+            std::string error;
+            if (auto next=dev_updates_->take(error);next && next->index().generation!=content_mount_->index().generation) {
+                publish_assets(dev_asset_path_,next);
+                if (plugins.reload_bindings(error)) {
+                    content_mount_=std::move(next);
+                    ui_.storage_generation_changed();
+                    // Preserve unsaved edits. The next Play/scene load sees the new document.
+                    if (ui_.play_state()!=EditorPlayState::playing) ui_.model_bindings_changed=true;
+                    submitted_scene_revision_=0;
+                } else publish_assets(dev_asset_path_,content_mount_);
+            }
+            if (!error.empty()) ui_.report_asset_error(std::move(error));
+        }
         if (renderer_.poll_assets()) {
             if (sublevels_.enabled() && ui_.play_state() == EditorPlayState::playing) scene_.mark_content_changed();
             submitted_scene_revision_ = 0;
@@ -1251,6 +1277,10 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
         if (!rendered) {
             continue;
         }
+        if (startup_io_pending && !renderer_.editor_scene_needs_sync()) {
+            content_mount_->finish_startup_io();
+            startup_io_pending=false;
+        }
         update_window_title();
         const auto frame_end = Clock::now();
         timings.cpu_frame_ms = std::chrono::duration<double, std::milli>(frame_end - last_frame_end).count();
@@ -1453,6 +1483,7 @@ void EditorApplication::synchronize_gameplay_state() {
     if (observed_play_state_ == EditorPlayState::edit &&
         requested_state != EditorPlayState::edit) {
         sublevels_.configure(ui_.asset_root(), scene_.sublevels);
+        sublevels_.bind_services(plugins_->services());
         gameplay_renderer_bridge_ = make_gameplay_renderer_bridge(renderer_);
         const SkeletalAssetProvider skeletal_provider =
             gameplay_renderer_bridge_.skeletal_provider;
@@ -1711,19 +1742,7 @@ std::filesystem::path EditorApplication::resolve_save_file_path(
         }
         seg_start = i + 1U;
     }
-    std::filesystem::path resolved = ui_.asset_root();
-    for (std::size_t pos = 0U; pos < relative_path.size();) {
-        const std::size_t slash = relative_path.find('/', pos);
-        const std::string_view seg = slash == std::string_view::npos
-            ? relative_path.substr(pos)
-            : relative_path.substr(pos, slash - pos);
-        resolved /= std::filesystem::path(seg);
-        if (slash == std::string_view::npos) {
-            break;
-        }
-        pos = slash + 1U;
-    }
-    return resolved;
+    return save_path(ui_.asset_root().parent_path(), relative_path, error);
 }
 
 bool EditorApplication::quick_save_gameplay(
@@ -1756,8 +1775,8 @@ bool EditorApplication::quick_load_gameplay(
         error = "Quick Load requires an active Play session.";
         return false;
     }
-    const std::filesystem::path full_path =
-        resolve_save_file_path(relative_path, error);
+    if (resolve_save_file_path(relative_path,error).empty()) return false;
+    const auto full_path=readable_save(ui_.asset_root().parent_path(),relative_path,error);
     if (full_path.empty()) {
         return false;
     }
@@ -1981,10 +2000,14 @@ void EditorApplication::execute_mcp_command(
         }
         auto mappers = Json::array();
         for (const auto& item : renderer_.tone_mappers()) mappers.push_back(item.token());
+        const auto io=content_mount_ ? content_mount_->traffic() : AssetTraffic{};
         succeed(
             "live editor state",
             Json{
                 {"protocol_version", "2025-11-25"},
+                {"storage",{{"mounted",bool(content_mount_)},{"reads",io.reads},{"opens",io.opens},
+                            {"bytes",io.bytes},{"failed",io.failed},{"repeated",io.repeated},
+                            {"served_from_memory",io.served_from_memory}}},
                 {"mode", play_state},
                 {"tone_mapper", to_token(renderer_.tone_mapper())},
                 {"tone_mappers", std::move(mappers)},
@@ -4602,7 +4625,7 @@ void EditorApplication::update_scene_snapshot() {
             (manifest.editor_components || manifest.editor_light_preview || manifest.editor_material_preview || snow)) {
             std::string error;
             if (!loaded_game_module_.load_editor_preview(resolve_project_game_module_path(project),
-                                                        manifest.editor_light_preview, snow, error, manifest.editor_material_preview))
+                                                        manifest.editor_light_preview, snow, error, manifest.editor_material_preview, project.project_directory))
                 ui_.report_asset_error(std::move(error));
         }
         ui_.has_snow_preview = loaded_game_module_.snow_preview() != nullptr;
@@ -4757,6 +4780,8 @@ void EditorApplication::shutdown() noexcept {
     ui_.shutdown();
     ui_.project_services = {};
     renderer_.bind_project_services({});
+    sublevels_.stop();
+    dev_updates_.reset();
     plugins_.reset();
     audio_engine_.shutdown();
     input_actions_.set_hardware_polling_enabled(false);

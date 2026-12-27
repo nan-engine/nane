@@ -1,4 +1,8 @@
+#include "storage_build.hpp"
 #include "runtime_assets.hpp"
+#include "binary_store.hpp"
+#include <nlohmann/json.hpp>
+#include <iostream>
 
 #include "project_system.hpp"
 
@@ -125,14 +129,14 @@ namespace {
 }
 
 [[nodiscard]] std::optional<RuntimeAssetRoot> resolve_explicit_project(
-    const std::string_view text) {
+    const std::string_view text,std::shared_ptr<AssetVfs>* retain) {
     if (text.empty()) {
         return std::nullopt;
     }
     try {
         const std::filesystem::path candidate = path_from_utf8_view(text);
         const ProjectInspection inspection =
-            inspect_project_directory(candidate);
+            inspect_project_directory(candidate,retain);
         if (inspection.state != ProjectDiskState::ready) {
             return std::nullopt;
         }
@@ -151,6 +155,8 @@ namespace {
             .startup_scene_relative_path = inspection.manifest.startup_scene,
             .project_owned = true,
             .project_keyboard_shortcuts = inspection.manifest.project_keyboard_shortcuts,
+            .prepared = inspection.manifest.storage != StorageMode::legacy,
+            .development = inspection.manifest.storage == StorageMode::dev,
             .ocean_shader = inspection.manifest.ocean_shader,
             .surface_shader = inspection.manifest.surface_shader,
             .temporal_anti_aliasing = inspection.manifest.temporal_anti_aliasing,
@@ -166,7 +172,7 @@ namespace {
 }
 
 [[nodiscard]] std::optional<RuntimeAssetRoot> find_ancestor_user_project(
-    std::filesystem::path candidate) {
+    std::filesystem::path candidate,std::shared_ptr<AssetVfs>* retain) {
     for (std::uint32_t depth = 0U;
          depth < 16U && !candidate.empty();
          ++depth) {
@@ -175,7 +181,7 @@ namespace {
             candidate / project_manifest_filename, ec);
         if (!ec && has_manifest) {
             const ProjectInspection inspection =
-                inspect_project_directory(candidate);
+                inspect_project_directory(candidate,retain);
             if (inspection.state == ProjectDiskState::ready) {
                 auto canonical_assets = std::filesystem::canonical(
                     inspection.assets_directory, ec);
@@ -190,6 +196,8 @@ namespace {
                             inspection.manifest.startup_scene,
                         .project_owned = true,
                         .project_keyboard_shortcuts = inspection.manifest.project_keyboard_shortcuts,
+                        .prepared = inspection.manifest.storage != StorageMode::legacy,
+                        .development = inspection.manifest.storage == StorageMode::dev,
                         .ocean_shader = inspection.manifest.ocean_shader,
                         .surface_shader = inspection.manifest.surface_shader,
                         .temporal_anti_aliasing = inspection.manifest.temporal_anti_aliasing,
@@ -249,7 +257,7 @@ namespace {
             .project_root = {},
             .project_name = {},
             .startup_scene_relative_path = canonical_scene_relative_path,
-            .project_owned = true,
+            .project_owned = false,
         };
     }
     return std::nullopt;
@@ -263,8 +271,12 @@ std::optional<std::filesystem::path> executable_directory() {
 
 std::optional<RuntimeAssetRoot> find_runtime_asset_root(
     const std::string_view explicit_project_path) {
+    return find_runtime_asset_root(explicit_project_path,nullptr);
+}
+std::optional<RuntimeAssetRoot> find_runtime_asset_root(
+    const std::string_view explicit_project_path,std::shared_ptr<AssetVfs>* retain) {
     if (!explicit_project_path.empty()) {
-        return resolve_explicit_project(explicit_project_path);
+        return resolve_explicit_project(explicit_project_path,retain);
     }
 
     if (const auto env_project =
@@ -272,7 +284,7 @@ std::optional<RuntimeAssetRoot> find_runtime_asset_root(
         if (env_project->empty()) {
             return std::nullopt;
         }
-        return resolve_explicit_project(*env_project);
+        return resolve_explicit_project(*env_project,retain);
     }
 
     std::error_code filesystem_error;
@@ -303,7 +315,7 @@ std::optional<RuntimeAssetRoot> find_runtime_asset_root(
 
     const auto exe_dir = process_executable_directory();
     if (exe_dir) {
-        if (auto bundled_project = find_ancestor_user_project(*exe_dir)) {
+        if (auto bundled_project = find_ancestor_user_project(*exe_dir,retain)) {
             return bundled_project;
         }
     }
@@ -311,7 +323,7 @@ std::optional<RuntimeAssetRoot> find_runtime_asset_root(
     const std::filesystem::path working_directory =
         std::filesystem::current_path(filesystem_error);
     if (!filesystem_error) {
-        if (auto user_project = find_ancestor_user_project(working_directory)) {
+        if (auto user_project = find_ancestor_user_project(working_directory,retain)) {
             return user_project;
         }
         if (auto root = find_engine_checkout_assets(working_directory)) {
@@ -362,4 +374,35 @@ std::optional<std::filesystem::path> find_engine_workspace_root() {
     return std::nullopt;
 }
 
+#ifndef NANE_STORAGE_AUTHORING
+bool import_binary_assets(const std::filesystem::path&,const std::filesystem::path&,std::string& error) {
+    error="This runtime has no authoring support";
+    return false;
+}
+bool erase_document(const std::filesystem::path&,std::string& error) {
+    error="This runtime has no authoring support";
+    return false;
+}
+bool store_document(const std::filesystem::path&,nlohmann::json,std::string& error) {
+    error="This runtime has no authoring support";
+    return false;
+}
+std::unique_ptr<DevUpdates> observe_dev_assets(const RuntimeAssetRoot&) {return {};}
+#endif
+std::shared_ptr<AssetVfs> mount_runtime_assets(const RuntimeAssetRoot& root) {
+    if (!root.prepared) return {};
+    if (auto current = mounted_assets(root.path)) return current;
+#ifdef NANE_STORAGE_AUTHORING
+    if (root.development && !binary_store(root.project_root)) {
+        try { build_dev_catalog(root.project_root); }
+        catch (const std::exception& failure) {
+            if (!std::filesystem::exists(index_path(root.project_root,true))) throw;
+            std::cerr << "Keeping last committed Dev generation: " << failure.what() << '\n';
+        }
+    }
+#endif
+    auto view = AssetVfs::open(root.project_root,root.development);
+    publish_assets(root.path,view);
+    return view;
+}
 } // namespace nane

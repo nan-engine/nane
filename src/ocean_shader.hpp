@@ -2,10 +2,15 @@
 
 #include <array>
 #include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string_view>
+#include <vector>
 
 namespace nane {
+
+[[nodiscard]] std::vector<std::uint32_t> read_shader_words(const std::filesystem::path& path,
+                                                         std::size_t limit=16U<<20);
 
 inline constexpr std::array<std::string_view, 4> ocean_shader_files{
     "ocean.frag.spv", "ocean_aa.frag.spv", "ocean_sss.frag.spv", "ocean_aa_sss.frag.spv"};

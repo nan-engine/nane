@@ -1,6 +1,7 @@
 #pragma once
 
 #include "scene_document.hpp"
+#include "nane_services.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -15,6 +16,7 @@ class SublevelStreaming final {
     ~SublevelStreaming();
     void configure(const std::filesystem::path& asset_root, std::span<const SublevelReference> references);
     void stop() noexcept;
+    void bind_services(NaneServices services);
     bool enabled() const noexcept { return !levels_.empty(); }
     const std::filesystem::path& asset_root() const noexcept { return asset_root_; }
     bool update(SceneDocument& scene, glm::vec3 camera, std::string& error);
@@ -24,6 +26,10 @@ class SublevelStreaming final {
         SublevelReference reference;
         SceneNodeId root{};
         bool failed = false;
+        std::string chunk;
+        std::uint64_t ticket{};
+        bool session{};
+        bool evictable{};
     };
     struct Result {
         std::size_t index{};
@@ -39,6 +45,8 @@ class SublevelStreaming final {
     std::optional<Result> result_;
     std::atomic<bool> ready_{false};
     bool busy_ = false;
+    const NaneVfsV1* io_{}; // observer, released by stop before the host services
+    std::shared_ptr<class AssetVfs> mount_;
     std::jthread worker_;
 };
 } // namespace nane

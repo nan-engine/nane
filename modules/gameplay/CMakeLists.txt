@@ -1,5 +1,5 @@
 if(WIN32)
-    target_sources(nane_engine PRIVATE project_plugin_host.cpp)
+    target_sources(nane_engine PRIVATE project_plugin_host.cpp content_services.cpp)
     set_source_files_properties(project_plugin_host.cpp TARGET_DIRECTORY nane_engine PROPERTIES
         COMPILE_DEFINITIONS "NANE_PLUGIN_ENGINE_VERSION=\"${PROJECT_VERSION}\"")
 endif()

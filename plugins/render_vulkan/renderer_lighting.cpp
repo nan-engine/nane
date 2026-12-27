@@ -88,7 +88,7 @@ bool VulkanRenderer::set_lighting_settings(LightingSettings settings) noexcept {
     }
     if (settings.gi_extent != lighting_settings_.gi_extent)
         gi_scene_revision_ = 0;
-    if (settings.voxel_gi != lighting_settings_.voxel_gi ||
+    if (settings.ssilvb != lighting_settings_.ssilvb || settings.voxel_gi != lighting_settings_.voxel_gi ||
         (settings.background_gi != lighting_settings_.background_gi && bg_gi_supported()) ||
         (settings.background_clouds != lighting_settings_.background_clouds && bg_cloud_supported()) ||
         (settings.background_snow != lighting_settings_.background_snow && bg_snow_supported()) ||
@@ -231,6 +231,7 @@ void VulkanRenderer::create_lighting_resources() {
                 continue;
             }
             const auto& tex = *result;
+            if (profile_mips_) surface_map_paths_[i]=path.generic_string();
             const auto space = i == 0 ? CookedTextureColorSpace::srgb : CookedTextureColorSpace::linear;
             std::vector<std::size_t> offsets;
             std::uint64_t bytes = 0;
@@ -254,6 +255,20 @@ void VulkanRenderer::create_lighting_resources() {
             ++present;
         }
         if (present && present != names.size()) fatal("Incomplete project snow texture set");
+        if (profile_mips_ && !stream_mips_ && present) {
+            const auto& map=snow_maps_.front();
+            std::vector<std::uint32_t> pixels;
+            std::vector<std::size_t> offsets;
+            for (unsigned level=0;level<map.mip_levels();++level) {
+                offsets.push_back(pixels.size()*4);
+                const auto w=std::max(1U,map.width()>>level),h=std::max(1U,map.height()>>level);
+                const auto colour=(16U*level)|(255U<<(8U*(1U+level%3U)));
+                pixels.insert(pixels.end(),std::size_t(w)*h,colour);
+            }
+            profile_footprint_.create_precomputed_mipmapped(*context_,map.width(),map.height(),map.mip_levels(),
+                VK_FORMAT_R8G8B8A8_UNORM,"Diagnostic mip levels");
+            upload_to_device_texture(profile_footprint_,std::as_bytes(std::span(pixels)),4,"Diagnostic mip levels",offsets);
+        }
         if (!present) {
             // A single 1x1 image signals procedural fallback on older projects.
             constexpr std::array<std::uint8_t, 4> pixel{255,255,255,255};
@@ -456,10 +471,11 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
         // Optional project resources form the tail of the bindings and writes.
         VkDescriptorSetLayoutBinding{20, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{21, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{23, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
     const VkDescriptorSetLayoutCreateInfo layout{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
-        static_cast<std::uint32_t>(bindings.size()) - (surface_shader_directory_.empty() ? 2U : 0U), bindings.data()};
+        static_cast<std::uint32_t>(bindings.size()) - (surface_shader_directory_.empty() ? 3U : profile_mips_ ? 0U : 1U), bindings.data()};
     VK_CHECK(vkCreateDescriptorSetLayout(
         context_->device(), &layout, nullptr,
         lighting_layout_.put(context_->device(), vkDestroyDescriptorSetLayout)));
@@ -475,7 +491,7 @@ void VulkanRenderer::create_lighting_pipelines() {
     const unsigned sets = (gi_provisioned_ ? 3U : 2U) + (has_bg_gi ? 1U : 0U) + (has_bg_cloud ? 2U : 0U);
     const std::array sizes{
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2U * sets},
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets * (surface_data_.empty() ? 6U : 9U)},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets * (surface_data_.empty() ? 6U : profile_mips_ ? 10U : 9U)},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, sets * (surface_data_.empty() ? 7U : 8U)},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4U * sets},
     };
@@ -533,6 +549,14 @@ void VulkanRenderer::create_lighting_pipelines() {
             for (std::size_t i = 0; i < snow_info.size(); ++i) {
                 const auto& map = snow_maps_.at(i) ? snow_maps_.at(i) : snow_maps_.front();
                 snow_info.at(i) = {map.sampler(), map.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            }
+            if (profile_mips_) {
+                const auto& probe=profile_footprint_ ? profile_footprint_ : snow_maps_.front();
+                const VkDescriptorImageInfo image{snow_maps_.front().sampler(),probe.view(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                const VkWriteDescriptorSet info{.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet=frame.lighting_descriptor_set,.dstBinding=23,.descriptorCount=1,
+                    .descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.pImageInfo=&image};
+                vkUpdateDescriptorSets(context_->device(),1,&info,0,nullptr);
             }
             writes[18] = VkWriteDescriptorSet{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                 .dstSet = frame.lighting_descriptor_set, .dstBinding = 21, .descriptorCount = 3,
@@ -916,7 +940,8 @@ void VulkanRenderer::snapshot_voxel_scene() {
                 : TransformRows{instance.model_row_0, instance.model_row_1, instance.model_row_2};
         voxel_scene_.append({metadata.id, first, count, transform, metadata.local_bounds,
                              glm::vec4(glm::vec3(instance.material.base_color) * albedo *
-                                           (1 - instance.material.metallic), coverage), coarse_count});
+                                           (1 - instance.material.metallic), coverage), coarse_count,
+                             runtime_transforms_.runtime_driven(metadata.id)});
     };
     for (unsigned i = 0; i < editor_ground_count_; ++i)
         append(gi_plane_first_, 2, i);
@@ -964,6 +989,7 @@ void VulkanRenderer::start_voxel_job(unsigned cascade) {
         if (dirty.resolves(bounds[index]) && dirty.intersects_dirty(bounds[index]) &&
             !voxel_job_overlap_.contains(bounds[index], dirty)) {
             const auto &surface = surfaces[index];
+            if (!surface.contributes(dirty.cell())) continue;
             const bool coarse = cascade != 0 && surface.coarse_count != 0;
             const auto first = coarse ? surface.first + surface.count : surface.first;
             const auto count = coarse ? surface.coarse_count : surface.count;
@@ -2606,6 +2632,8 @@ void VulkanRenderer::destroy_lighting() noexcept {
     for (auto& view : radiance_mips_) view.reset();
     voxel_storage_view_.reset();
     spot_fallback_view_.reset();
+    profile_footprint_.destroy();
+    surface_map_paths_={};
     for (auto& map : snow_maps_) map.destroy();
     cloud_noise_.destroy();
     spot_fallback_texture_.destroy();

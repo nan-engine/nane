@@ -45,6 +45,7 @@ struct FrameTimings {
     double gpu_exposure_ms = unavailable_timing_ms;
     // Zero marks a disabled subsurface-scattering pass.
     double gpu_subsurface_ms = unavailable_timing_ms;
+    double gpu_ssilvb_ms = unavailable_timing_ms;
     // Zero marks a disabled motion-blur pass.
     double gpu_motion_blur_ms = unavailable_timing_ms;
     // Zero marks a disabled prepass; unavailable queries remain negative.
@@ -109,6 +110,7 @@ private:
       gpu_display,
       gpu_exposure,
       gpu_subsurface,
+      gpu_ssilvb,
       gpu_motion_blur,
       gpu_depth_prepass,
       gpu_voxel_geometry,
@@ -292,6 +294,7 @@ struct BenchmarkResult {
     double average_gpu_display_ms = unavailable_timing_ms;
     double average_gpu_exposure_ms = unavailable_timing_ms;
     double average_gpu_subsurface_ms = unavailable_timing_ms;
+    double average_gpu_ssilvb_ms = unavailable_timing_ms;
     double average_gpu_motion_blur_ms = unavailable_timing_ms;
     double average_gpu_depth_prepass_ms = unavailable_timing_ms;
     double average_gpu_voxel_geometry_ms = unavailable_timing_ms;

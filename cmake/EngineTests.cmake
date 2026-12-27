@@ -212,6 +212,14 @@ if(NANE_HAS_content AND TARGET OpenEXR::OpenEXR)
 endif()
 
 if(TARGET nane_editor)
+    if(NANE_HAS_gameplay AND NANE_HAS_audio)
+        add_executable(nane_storage_tests tests/storage_tests.cpp)
+        target_link_libraries(nane_storage_tests PRIVATE nane_engine glm::glm nlohmann_json::nlohmann_json Threads::Threads)
+        set_target_properties(nane_storage_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
+        nane_apply_cxx_warning_flags(nane_storage_tests)
+        add_dependencies(nane_storage_tests nane_headless)
+        add_test(NAME nane_storage_tests COMMAND nane_storage_tests)
+    endif()
     add_executable(nane_project_tests tests/project_tests.cpp)
     target_compile_definitions(nane_project_tests PRIVATE
         NANE_VALIDATION_DEFAULT=0
@@ -361,7 +369,7 @@ if(WIN32 AND NANE_HAS_gameplay)
     endforeach()
     target_link_libraries(nane_provider_consumer PRIVATE nane_engine glm::glm nlohmann_json::nlohmann_json)
     target_link_libraries(nane_provider_tests PRIVATE nane_engine glm::glm nlohmann_json::nlohmann_json)
-    add_dependencies(nane_provider_tests nane_provider_fixture nane_provider_consumer)
+    add_dependencies(nane_provider_tests nane_provider_fixture nane_provider_consumer nane_headless)
     add_test(NAME nane_provider_tests COMMAND nane_provider_tests
         $<TARGET_FILE:nane_provider_fixture> $<TARGET_FILE:nane_provider_consumer>)
     add_test(NAME nane_standard_plugins COMMAND nane_provider_tests --standard ${NANE_STANDARD_IDS})

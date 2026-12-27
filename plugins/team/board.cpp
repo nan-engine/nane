@@ -1,4 +1,5 @@
 #include "team.hpp"
+#include "canvas_storage.hpp"
 #include "preview.hpp"
 #include "gui_window.hpp"
 #include "project_plugins.hpp"
@@ -37,6 +38,7 @@ struct Board {
     int run(const team::Service& api, const std::filesystem::path& root) {
         auto session = api.create(root.c_str());
         if (!session) throw std::runtime_error("Unable to open Team project");
+        api.bind_storage(*session, team::canvas_storage());
         if (!SDL_Init(SDL_INIT_VIDEO)) throw std::runtime_error(SDL_GetError());
         const auto name = root.filename().u8string();
         const auto title = std::string("Team Board  /  ") + reinterpret_cast<const char*>(name.c_str());

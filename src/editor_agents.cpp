@@ -1,3 +1,4 @@
+#include "local_storage.hpp"
 #include "editor_agents.hpp"
 #include "editor_ui.hpp"
 #include "scene_transform.hpp"
@@ -266,7 +267,10 @@ Json EditorAgents::dispatch(const Json& r, SceneDocument& scene, EditorUi& ui) {
         require(ui.play_state() == EditorPlayState::edit && !ui.sequencer_preview_active() &&
                 !ui.agent_edit_in_progress(), "Finish the active edit before exporting a playtest");
         if (s.snapshot_dir.empty()) {
-            const auto dir = std::filesystem::temp_directory_path() / ("nane-agent-snapshot-" + format_scene_uuid(generate_scene_uuid()));
+            std::string failure;
+            const auto dir = local_path(ui.asset_root().parent_path(), ".nane/work/snapshot-" +
+                                        format_scene_uuid(generate_scene_uuid()), true, failure);
+            if (dir.empty()) throw std::runtime_error(failure);
             require(std::filesystem::create_directory(dir), "Cannot create snapshot directory");
             s.snapshot_dir = dir;
         }

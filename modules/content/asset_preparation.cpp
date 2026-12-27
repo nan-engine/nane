@@ -1,4 +1,6 @@
 #include "asset_preparation.hpp"
+#include "prepared_topology.hpp"
+#include "asset_vfs.hpp"
 #include "job_system.hpp"
 #include "texture_compression.hpp"
 #include "model_lod.hpp"
@@ -187,12 +189,14 @@ void prepare_fiber_indices(PreparedModel& out, const CookedModelAsset& model) {
     else out.fiber_indices=std::move(fiber_indices);
 }
 
-[[nodiscard]] bool prepare_model_geometry(PreparedModel &result, CookedModelAsset &out_model, bool clustered) {
+[[nodiscard]] bool prepare_model_geometry(PreparedModel &result, CookedModelAsset &out_model, bool clustered,unsigned requested_lod) {
     CookedModelLoadOptions options;
     options.maximum_mesh_file_bytes = maximum_prepared_asset_bytes;
     options.maximum_submeshes = 4096;
     options.maximum_materials = 4096;
-    auto loaded = load_model_with_morphs(result.root, result.path, options, result.morphs);
+    auto loaded = requested_lod && !clustered
+        ? load_startup_geometry(result.root,result.path,options,result.morphs,result.entry_lod,requested_lod)
+        : load_model_with_morphs(result.root, result.path, options, result.morphs);
     if (!loaded) {
         result.error = loaded.error().message;
         return false;
@@ -203,7 +207,7 @@ void prepare_fiber_indices(PreparedModel& out, const CookedModelAsset& model) {
                (material.coverage & material_coverage_transparent_mask) != 0;
     });
     if (clustered && clusterable) {
-        result.clusters = prepare_cluster_lod(model, result.root);
+        if (!load_cluster_topology(result,model)) result.clusters = prepare_cluster_lod(model, result.root);
     } else if (!model.prebaked_lods) {
         if (model.lods.empty()) {
             prepare_model_lods(model, result.root);
@@ -245,6 +249,25 @@ void prepare_fiber_indices(PreparedModel& out, const CookedModelAsset& model) {
     for (const auto& card : model.impostors) append_card(model,result.clusters,card);
     if (model.spherical_impostor && !model.is_skinned()) append_spherical_impostor(model, result.clusters);
     else model.spherical_impostor.reset();
+    // Rewrite only internal render requests. Asset IDs and user-facing references remain separate.
+    if (const auto mount=mounted_assets(result.root)) {
+        for (auto& material:model.materials) {
+            for (auto& slot:{&material.base_color_texture,&material.normal_texture,&material.metallic_roughness_texture,
+                            &material.emissive_texture,&material.displacement_texture,&material.landscape_detail_texture}) {
+                if (!*slot) continue;
+                const auto* metadata=mount->lookup(content_name(**slot));
+                if (!metadata || metadata->kind!="meta" || metadata->dependencies.size()!=2) continue;
+                const auto& alias=metadata->dependencies[1];
+                const auto* other=mount->lookup(alias);
+                if (!other || other->first_mip!=metadata->first_mip || other->dependencies.empty() || !alias.ends_with(".nanetexture.json")) continue;
+                const auto* a=mount->lookup(metadata->dependencies.front());
+                const auto* b=mount->lookup(other->dependencies.front());
+                if (!a || !b || a->kind!="texture" || b->kind!="texture" || a->size!=b->size ||
+                    !std::ranges::equal(a->blocks,b->blocks,{},&AssetBlock::trace_index,&AssetBlock::trace_index)) continue;
+                *slot=std::filesystem::path(std::u8string(alias.begin(),alias.end()));
+            }
+        }
+    }
     for (const auto &submesh : model.submeshes) {
         if (submesh.material_index < model.materials.size() &&
             model.materials[submesh.material_index].factors.model == MaterialModel::gpu_grass &&
@@ -299,7 +322,8 @@ void prepare_optional_meshlets(PreparedModel& entry, const CookedModelAsset& mod
     // Keep the ordinary geometry and textures resident first. An optional topology cache
     // must not consume the space needed to stage an existing material.
     if (mode == MeshShaderMode::off || entry.upload_bytes >= maximum_prepared_asset_bytes - 256U) return;
-    entry.meshlets = prepare_meshlets(model, mode, maximum_prepared_asset_bytes - entry.upload_bytes - 256U);
+    if (!load_meshlet_topology(entry,model,mode))
+        entry.meshlets = prepare_meshlets(model, mode, maximum_prepared_asset_bytes - entry.upload_bytes - 256U);
     if (!entry.meshlets.words.empty())
         entry.upload_bytes += entry.meshlets.words.size() * sizeof(std::uint32_t) + 256U;
 }
@@ -447,11 +471,11 @@ void build_texture_mip_chain(
 }
 
 PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
-    const std::span<const std::string> resident_textures, bool clustered, MeshShaderMode mesh_shaders) {
+    const std::span<const std::string> resident_textures, bool clustered, MeshShaderMode mesh_shaders,unsigned requested_lod) {
     PreparedModel result{.root = std::move(root), .path = std::move(path)};
     try {
         CookedModelAsset model{};
-        if (!prepare_model_geometry(result, model, clustered)) {
+        if (!prepare_model_geometry(result, model, clustered,mesh_shaders==MeshShaderMode::off ? requested_lod : 0U)) {
             return result;
         }
         std::vector<float> texture_mip_cutoffs;
@@ -487,7 +511,8 @@ PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
             CookedTextureLoadOptions texture_options;
             texture_options.maximum_decoded_bytes = std::min<std::size_t>(
                 128ULL * 1024 * 1024, maximum_prepared_asset_bytes - result.upload_bytes);
-            auto decoded = load_cooked_texture_asset(result.root, *reference, texture_options);
+            std::optional<TextureAlphaDistribution> alpha;
+            auto decoded = load_cooked_texture_asset(result.root, *reference, texture_options,alpha,&entry.deferred);
             float applied_cutoff = -1.0F;
             if (!decoded) {
                 entry.error = decoded.error().message;
@@ -497,7 +522,7 @@ PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
             } else {
                 result.upload_bytes += decoded->pixels.size() + 256;
                 entry.average_linear = compute_texture_average_linear(*decoded);
-                entry.alpha_distribution = texture_alpha_distribution(*decoded);
+                entry.alpha_distribution = alpha ? *alpha : texture_alpha_distribution(*decoded);
                 entry.texture = std::move(decoded).value();
                 if (build_mips_if_partial_alpha &&
                     entry.texture->pixel_format == CookedTexturePixelFormat::rgba8_unorm) {
@@ -546,7 +571,7 @@ BatchPreparedAssets prepare_model_assets_batch(
         entry.path = model_paths[i];
         try {
             CookedModelAsset model{};
-            if (!prepare_model_geometry(entry, model, clustered)) {
+            if (!prepare_model_geometry(entry, model, clustered,mesh_shaders==MeshShaderMode::off ? UINT32_MAX : 0U)) {
                 return;
             }
             auto &reqs = per_model_tex_reqs[i];
@@ -627,8 +652,9 @@ BatchPreparedAssets prepare_model_assets_batch(
             CookedTextureLoadOptions texture_options;
             texture_options.maximum_decoded_bytes =
                 std::min<std::size_t>(128ULL * 1024 * 1024, maximum_prepared_asset_bytes);
-            auto decoded = load_cooked_texture_asset(root, job.reference, texture_options);
+            std::optional<TextureAlphaDistribution> alpha;
             PreparedTexture entry{.path = job.key};
+            auto decoded = load_cooked_texture_asset(root, job.reference, texture_options,alpha,&entry.deferred);
             if (!decoded) {
                 entry.error = decoded.error().message;
             } else if (decoded->pixels.size() > maximum_prepared_asset_bytes - 256U) {
@@ -636,7 +662,7 @@ BatchPreparedAssets prepare_model_assets_batch(
             } else {
                 std::size_t tex_upload_bytes = decoded->pixels.size() + 256U;
                 entry.average_linear = compute_texture_average_linear(*decoded);
-                entry.alpha_distribution = texture_alpha_distribution(*decoded);
+                entry.alpha_distribution = alpha ? *alpha : texture_alpha_distribution(*decoded);
                 entry.texture = std::move(decoded).value();
                 if (job.needs_mips &&
                     entry.texture->pixel_format == CookedTexturePixelFormat::rgba8_unorm) {
@@ -683,7 +709,7 @@ void AssetPreparation::start() {
                 request_slot->reset();
             }
             auto result = prepare_model_asset(std::move(request.root), std::move(request.path),
-                                              request.resident_textures, request.clustered, request.mesh_shaders);
+                                              request.resident_textures, request.clustered, request.mesh_shaders,request.requested_lod);
             {
                 std::lock_guard lock(mutex_);
                 if (stopping_) {
@@ -718,13 +744,13 @@ void AssetPreparation::stop() noexcept {
     outstanding_ = 0;
 }
 bool AssetPreparation::request(std::filesystem::path root, std::string path,
-    std::vector<std::string> resident_textures, bool clustered, MeshShaderMode mesh_shaders) {
+    std::vector<std::string> resident_textures, bool clustered, MeshShaderMode mesh_shaders,unsigned requested_lod) {
     std::lock_guard lock(mutex_);
     if (stopping_ || !worker_.joinable() || outstanding_ == requests_.size()) {
         return false;
     }
     const auto slot = std::ranges::find_if(requests_, [](const auto &r) { return !r.has_value(); });
-    slot->emplace(Request{std::move(root), std::move(path), std::move(resident_textures), clustered, mesh_shaders});
+    slot->emplace(Request{std::move(root), std::move(path), std::move(resident_textures), clustered, mesh_shaders,requested_lod});
     high_water_ = std::max(high_water_, static_cast<std::size_t>(++outstanding_));
     wake_.notify_one();
     return true;

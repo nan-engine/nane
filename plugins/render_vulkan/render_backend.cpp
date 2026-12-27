@@ -706,6 +706,11 @@ std::uint32_t Renderer::spom_material_count() const noexcept {
     return state_->renderer.spom_material_count();
 }
 
+bool Renderer::update_play_scene(const SceneDocument& scene,const SceneRenderView& view,
+        const std::filesystem::path& root,std::string& error) {
+    return state_->renderer.update_play_scene(scene,view,root,error);
+}
+
 bool Renderer::update_editor_scene(
         const SceneRenderView& view,
         const std::filesystem::path& asset_root,
@@ -892,6 +897,16 @@ std::uint64_t Renderer::editor_model_gpu_bytes() const noexcept {
 
 std::uint64_t Renderer::editor_texture_gpu_bytes() const noexcept {
     return state_->renderer.editor_texture_gpu_bytes();
+}
+
+void Renderer::begin_content_profile() {
+    state_->renderer.begin_content_profile();
+}
+void Renderer::freeze_content_profile() {
+    state_->renderer.freeze_content_profile();
+}
+Renderer::ContentCoverage Renderer::confirm_content(AssetVfs& mount) const {
+    return state_->renderer.confirm_content(mount);
 }
 
 std::vector<Renderer::ModelLodDraw> Renderer::visible_model_lods(bool skinned_only) const {

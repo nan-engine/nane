@@ -1,3 +1,4 @@
+#include "prepared_document.hpp"
 #include "sublevel_streaming.hpp"
 
 #include "project_system.hpp"
@@ -39,11 +40,18 @@ void namespace_records(std::vector<SceneNodeRecord>& records, std::string_view p
 SceneNodeId attach(SceneDocument& scene, std::vector<SceneNodeRecord>& records, const std::string& name) {
     if (records.size() >= max_scene_nodes - scene.size())
         return {};
-    SceneDocument staged = scene;
+    // Roll back the newly attached subtree instead of copying the existing
+    // world. All new nodes are descendants of this one transaction root.
+    auto& staged=scene;
     const auto root = staged.create_node(name.size() <= max_scene_node_name_bytes ? name : "Sublevel",
                                          SceneNodeKind::folder);
     if (!root)
         return {};
+    struct AttachGuard {
+        SceneDocument& owner;
+        SceneNodeId id;
+        ~AttachGuard() noexcept { if (id) static_cast<void>(owner.destroy_subtree(id)); }
+    } transaction{scene,root};
     std::vector<SceneNodeId> ids;
     ids.reserve(records.size());
     for (auto& record : records) {
@@ -83,7 +91,7 @@ SceneNodeId attach(SceneDocument& scene, std::vector<SceneNodeRecord>& records, 
             return {};
         ids.push_back(id);
     }
-    scene = std::move(staged);
+    transaction.id={};
     return root;
 }
 } // namespace
@@ -103,6 +111,9 @@ void SublevelStreaming::stop() noexcept {
     result_.reset();
     ready_.store(false, std::memory_order_relaxed);
     busy_ = false;
+    if (io_) for (auto& level:levels_) if (level.ticket) io_->release(io_->context,level.ticket);
+    io_=nullptr;
+    mount_.reset();
     levels_.clear();
 }
 
@@ -119,6 +130,25 @@ void SublevelStreaming::configure(const std::filesystem::path& asset_root,
     worker_ = std::jthread([this](std::stop_token token) { run(token); });
 }
 
+void SublevelStreaming::bind_services(NaneServices services) {
+    if (levels_.empty()) return;
+    mount_=mounted_assets(asset_root_);
+    io_=nane_service<NaneVfsV1>(services,"nane.vfs");
+    if (!mount_ || !io_) return;
+    const auto rules=nlohmann::json::from_msgpack(mount_->index().rules);
+    for (const auto& chunk:rules.at("chunks")) {
+        if (chunk.value("when","on_request")!="on_request") continue;
+        for (const auto& item:chunk.at("items")) {
+            if (item.value("section","")!="entry") continue;
+            for (auto& level:levels_) if (level.reference.scene_path==item.at("path").get_ref<const std::string&>() && level.chunk.empty()) {
+                level.chunk=chunk.at("id").get<std::string>();
+                level.session=chunk.value("retain","active")=="session";
+                level.evictable=chunk.value("retain","active")=="evictable";
+            }
+        }
+    }
+}
+
 void SublevelStreaming::run(std::stop_token token) {
     for (;;) {
         Result result;
@@ -132,9 +162,10 @@ void SublevelStreaming::run(std::stop_token token) {
         }
         try {
             const auto& ref = levels_[result.index].reference;
-            const auto base = std::filesystem::canonical(asset_root_);
-            const auto file = std::filesystem::canonical(
-                base / std::filesystem::path(std::u8string(ref.scene_path.begin(), ref.scene_path.end())));
+            const bool packed = bool(mounted_assets(asset_root_));
+            const auto base = packed ? asset_root_ : std::filesystem::canonical(asset_root_);
+            auto file = base / std::filesystem::path(std::u8string(ref.scene_path.begin(), ref.scene_path.end()));
+            if (!packed) file = std::filesystem::canonical(file);
             const auto relative = file.lexically_relative(base);
             SceneDocument loaded;
             if (!valid_project_scene_relative_path(ref.scene_path) || relative.empty() ||
@@ -165,6 +196,10 @@ bool SublevelStreaming::update(SceneDocument& scene, glm::vec3 camera, std::stri
         return glm::dot(delta, delta) <= radius * radius;
     };
     for (auto& level : levels_) {
+        if (level.ticket && !level.session && !in_range(level,level.root ? 1.25F : 1.F)) {
+            io_->release(io_->context,level.ticket);
+            level.ticket=0;
+        }
         if (level.root && !in_range(level, 1.25F)) {
             changed |= scene.destroy_subtree(level.root);
             level.root = {};
@@ -185,8 +220,15 @@ bool SublevelStreaming::update(SceneDocument& scene, glm::vec3 camera, std::stri
                 level.root = attach(scene, result.records, level.reference.scene_path);
                 if (!level.root)
                     result.error = "Unable to attach sublevel: " + level.reference.scene_path;
-                else
-                    changed = true;
+                else {
+                    changed=true;
+                    if (mount_) if (const auto* entry=mount_->lookup(level.reference.scene_path))
+                        mount_->confirm(*entry,0,entry->size);
+                    if (level.evictable && level.ticket) {
+                        io_->release(io_->context,level.ticket);
+                        level.ticket=0;
+                    }
+                }
             }
             if (!result.error.empty()) {
                 error = std::move(result.error);
@@ -203,6 +245,26 @@ bool SublevelStreaming::update(SceneDocument& scene, glm::vec3 camera, std::stri
             }
             if (level.root || level.failed)
                 continue;
+            if (io_ && !level.chunk.empty()) {
+                if (!level.ticket) {
+                    const auto status=io_->activate(io_->context,level.chunk.c_str(),0,&level.ticket);
+                    if (status!=NANE_IO_OK) {
+                        error="Unable to admit sublevel chunk: "+level.chunk;
+                        level.failed=true;
+                        continue;
+                    }
+                    io_->reprioritize(io_->context,level.ticket,NANE_REQUIRED,0);
+                }
+                const auto status=io_->poll(io_->context,level.ticket,nullptr,nullptr);
+                if (status==NANE_IO_PENDING) continue;
+                if (status!=NANE_IO_OK) {
+                    io_->release(io_->context,level.ticket);
+                    level.ticket=0;
+                    level.failed=true;
+                    error="Sublevel chunk failed: "+level.chunk;
+                    continue;
+                }
+            }
             {
                 std::lock_guard lock(mutex_);
                 request_ = i;

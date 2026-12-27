@@ -50,3 +50,7 @@ set(nane_pin_vulkanheaders KhronosGroup/Vulkan-Headers
 set(nane_pin_vulkanmemoryallocator GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator
     c788c52156f3ef7bc7ab769cb03c110a53ac8fcb
     7dacd2f5010f6e9c6a860d2767518b524c433912fcd38f8ff5681e6f40596c7a)
+
+set(nane_pin_xxhash Cyan4973/xxHash
+    e626a72bc2321cd320e953a0ccf1584cad60f363
+    34e71c085636fbc1726482996d92719d0a16e6a6097970ecf2990a27b3821162)

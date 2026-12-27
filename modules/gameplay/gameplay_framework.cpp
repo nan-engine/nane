@@ -1,3 +1,4 @@
+#include "local_storage.hpp"
 #include "gameplay_framework.hpp"
 #include "animation_controller.hpp"
 
@@ -2685,10 +2686,18 @@ void GameplayWorld::restore_snapshot(
     push_event_log("quickload restored snapshot");
 }
 
+bool save_game_state_file(const std::filesystem::path& path,const GameStateSnapshot& snapshot,std::string& error) {
+    return save_game_state_file(path,snapshot,error,nullptr);
+}
+bool load_game_state_file(const std::filesystem::path& path,GameStateSnapshot& snapshot,
+                          std::string& error,std::uint64_t limit) {
+    return load_game_state_file(path,snapshot,error,limit,nullptr);
+}
+
 bool save_game_state_file(
     const std::filesystem::path& path,
     const GameStateSnapshot& snapshot,
-    std::string& error) {
+    std::string& error, SlotRevision* revision) {
     error.clear();
     if (path.empty()) {
         error = "Save path is empty.";
@@ -2809,44 +2818,7 @@ bool save_game_state_file(
         }
 
         const std::string serialized = root.dump(2);
-        std::error_code ec;
-        if (const std::filesystem::path parent = path.parent_path();
-            !parent.empty()) {
-            std::filesystem::create_directories(parent, ec);
-            if (ec) {
-                error = "Failed to create save directory: " + ec.message();
-                return false;
-            }
-        }
-
-        std::filesystem::path temp_path = path;
-        temp_path += ".tmp";
-        {
-            std::ofstream out(
-                temp_path, std::ios::binary | std::ios::trunc);
-            if (!out.is_open()) {
-                error = "Failed to open temporary save file for writing.";
-                return false;
-            }
-            out.write(
-                serialized.data(),
-                static_cast<std::streamsize>(serialized.size()));
-            out.flush();
-            if (!out.good()) {
-                out.close();
-                std::filesystem::remove(temp_path, ec);
-                error = "Failed writing save file data.";
-                return false;
-            }
-        }
-
-        std::filesystem::rename(temp_path, path, ec);
-        if (ec) {
-            std::filesystem::remove(temp_path, ec);
-            error = "Failed to finalize save file.";
-            return false;
-        }
-        return true;
+        return atomic_local_write(path, std::as_bytes(std::span(serialized)), true, error,revision);
     } catch (const std::exception& ex) {
         error = std::string("Save serialization error: ") + ex.what();
         return false;
@@ -2857,7 +2829,7 @@ bool load_game_state_file(
     const std::filesystem::path& path,
     GameStateSnapshot& out_snapshot,
     std::string& error,
-    const std::uint64_t maximum_file_bytes) {
+    const std::uint64_t maximum_file_bytes, SlotRevision* revision) {
     error.clear();
     out_snapshot = GameStateSnapshot{};
     if (path.empty()) {
@@ -2865,33 +2837,11 @@ bool load_game_state_file(
         return false;
     }
 
-    std::error_code ec;
-    const std::uint64_t file_size = std::filesystem::file_size(path, ec);
-    if (ec) {
-        error = "Save file not found or unreadable.";
-        return false;
-    }
-    if (file_size == 0U || file_size > maximum_file_bytes) {
-        error = "Save file size exceeds valid bounds.";
-        return false;
-    }
-
-    std::string raw;
-    {
-        std::ifstream in(path, std::ios::binary);
-        if (!in.is_open()) {
-            error = "Failed to open save file.";
-            return false;
-        }
-        raw.resize(static_cast<std::size_t>(file_size));
-        in.read(raw.data(), static_cast<std::streamsize>(file_size));
-        if (!in.good() && !in.eof()) {
-            error = "Failed to read save file.";
-            return false;
-        }
-    }
+    std::vector<std::uint8_t> raw;
+    if (!read_local_file(path, maximum_file_bytes, raw, error)) return false;
 
     try {
+        if (revision) *revision = {std::filesystem::absolute(path),raw};
         const Json root = Json::parse(raw);
         if (!root.is_object()) {
             error = "Save file root must be a JSON object.";

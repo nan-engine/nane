@@ -655,12 +655,27 @@ bool cook_texture_to_nanetex(
     return true;
 }
 
+bool decode_nanetex_bytes(std::span<const std::uint8_t> bytes,CookedTexturePixelFormat format,
+    const CookedTextureLoadOptions& options,CookedTextureAsset& asset,std::string& error) {
+    std::optional<TextureAlphaDistribution> alpha;
+    return decode_nanetex_bytes(bytes,format,options,asset,error,alpha);
+}
 bool decode_nanetex_bytes(
     const std::span<const std::uint8_t> file_bytes,
     const CookedTexturePixelFormat expected_format,
     const CookedTextureLoadOptions& options,
     CookedTextureAsset& asset,
-    std::string& out_error) {
+    std::string& out_error,std::optional<TextureAlphaDistribution>& prepared_alpha) {
+    if (!decode_nanetex_header(file_bytes,file_bytes.size(),expected_format,options,asset,out_error,prepared_alpha))
+        return false;
+    const auto header=nanetex_header_bytes+(prepared_alpha ? 32U : 0U);
+    asset.pixels.assign(file_bytes.begin()+header,file_bytes.end());
+    return true;
+}
+
+bool decode_nanetex_header(std::span<const std::uint8_t> file_bytes,std::uint64_t total,
+    CookedTexturePixelFormat expected_format,const CookedTextureLoadOptions& options,
+    CookedTextureAsset& asset,std::string& out_error,std::optional<TextureAlphaDistribution>& prepared_alpha) {
     out_error.clear();
     if (!is_block_compressed_format(expected_format)) {
         out_error = "Expected format must be block-compressed.";
@@ -670,7 +685,9 @@ bool decode_nanetex_bytes(
         out_error = "Compressed texture file is smaller than the VCRTEX header.";
         return false;
     }
-    if (!std::equal(nanetex_magic.begin(), nanetex_magic.end(), file_bytes.begin())) {
+    const bool v2 = std::memcmp(file_bytes.data(), "VCRTEX02",8) == 0;
+    const std::size_t header = nanetex_header_bytes + (v2 ? 32 : 0);
+    if (!v2 && !std::equal(nanetex_magic.begin(), nanetex_magic.end(), file_bytes.begin())) {
         out_error = "Compressed texture header magic is invalid.";
         return false;
     }
@@ -718,7 +735,7 @@ bool decode_nanetex_bytes(
     std::uint64_t payload_bytes = 0U;
     if (!compute_bc_mip_layout(width, height, mip_levels, expected_format, mip_offsets, payload_bytes) ||
         payload_bytes > options.maximum_decoded_bytes ||
-        file_bytes.size() != nanetex_header_bytes + static_cast<std::size_t>(payload_bytes)) {
+        file_bytes.size()<header || total != header + payload_bytes) {
         out_error = "Compressed texture byte size does not match its mip layout.";
         return false;
     }
@@ -734,9 +751,16 @@ bool decode_nanetex_bytes(
     } else {
         asset.average_linear.reset();
     }
-    asset.pixels.assign(
-        file_bytes.begin() + static_cast<std::ptrdiff_t>(nanetex_header_bytes),
-        file_bytes.end());
+    prepared_alpha.reset();
+    if (v2) {
+        auto& q = prepared_alpha.emplace().quantiles;
+        std::copy_n(file_bytes.begin() + nanetex_header_bytes, q.size(), q.begin());
+        if (!std::is_sorted(q.begin(), q.end())) {
+            out_error = "Invalid alpha distribution";
+            return false;
+        }
+    }
+    asset.first_mip=0;
     return true;
 }
 

@@ -1,8 +1,11 @@
 #include "asset_browser.hpp"
+#include "asset_vfs.hpp"
+#include "binary_store.hpp"
 #include "scene_components.hpp"
 
 #include <algorithm>
 #include <cctype>
+#include <exception>
 #include <string_view>
 
 namespace nane {
@@ -41,7 +44,7 @@ namespace {
 
 [[nodiscard]] bool path_escapes_root(
     const std::filesystem::path& relative) {
-    if (relative.is_absolute()) {
+    if (relative.has_root_path()) {
         return true;
     }
     for (const auto& component : relative.lexically_normal()) {
@@ -50,6 +53,57 @@ namespace {
         }
     }
     return false;
+}
+
+[[nodiscard]] AssetEntryKind classify_file(const std::filesystem::path& file);
+
+void sort_entries(std::vector<AssetEntry>& entries) {
+    std::sort(entries.begin(), entries.end(), [](const AssetEntry& lhs, const AssetEntry& rhs) {
+        if ((lhs.kind == AssetEntryKind::directory) != (rhs.kind == AssetEntryKind::directory))
+            return lhs.kind == AssetEntryKind::directory;
+        return lhs.display_name < rhs.display_name;
+    });
+}
+
+bool enumerate_index(const AssetIndex& index, const std::filesystem::path& relative,
+                     std::vector<AssetEntry>& output, bool& truncated, std::string& error) {
+    std::string prefix = relative == "." ? "" : display_path(relative);
+    if (!prefix.empty() && prefix.back() != '/') prefix.push_back('/');
+    const auto& assets = index.assets;
+    auto cursor = assets.lower_bound(prefix);
+    if (!prefix.empty() && (cursor == assets.end() || !cursor->first.starts_with(prefix))) {
+        error = "Directory is absent from the asset index.";
+        return false;
+    }
+    while (cursor != assets.end() && cursor->first.starts_with(prefix)) {
+        if (output.size() == AssetBrowser::maximum_entries) {
+            truncated = true;
+            break;
+        }
+        const auto& [name, entry] = *cursor;
+        const auto slash = name.find('/', prefix.size());
+        const bool folder = slash != std::string::npos;
+        auto key = name.substr(0, slash);
+        const std::filesystem::path path(std::u8string(key.begin(), key.end()));
+        auto kind = folder ? AssetEntryKind::directory : classify_file(path);
+        if (!folder && kind == AssetEntryKind::scene && entry.kind != "scene") kind = AssetEntryKind::other;
+        output.push_back(AssetEntry{
+            .relative_path = path,
+            .relative_display = key,
+            .display_name = key.substr(prefix.size()),
+            .kind = kind,
+            .size = folder ? 0U : entry.size,
+        });
+        if (folder) {
+            // The index is sorted by UTF-8 key. Skip the entire "name/" range.
+            key.push_back(static_cast<char>('/' + 1));
+            cursor = assets.lower_bound(key);
+        } else {
+            ++cursor;
+        }
+    }
+    sort_entries(output);
+    return true;
 }
 
 } // namespace
@@ -92,11 +146,8 @@ bool AssetBrowser::navigate_to(
     if (!resolve_directory(relative_directory, resolved, error)) {
         return false;
     }
-    std::error_code filesystem_error;
-    std::filesystem::path next_relative =
-        std::filesystem::relative(
-            resolved, root_, filesystem_error);
-    if (filesystem_error || path_escapes_root(next_relative)) {
+    std::filesystem::path next_relative = resolved.lexically_relative(root_);
+    if (next_relative.empty() || path_escapes_root(next_relative)) {
         error = "Unable to resolve the asset directory relative to its root.";
         return false;
     }
@@ -162,6 +213,14 @@ bool AssetBrowser::enumerate_directory(
     output.clear();
     truncated = false;
     error.clear();
+    try {
+        if (auto view = binary_view(root_)) {
+            return enumerate_index(view->index(), directory.lexically_relative(root_), output, truncated, error);
+        }
+    } catch (const std::exception& failure) {
+        error = failure.what();
+        return false;
+    }
     std::error_code filesystem_error;
     std::filesystem::directory_iterator iterator(
         directory,
@@ -216,16 +275,7 @@ bool AssetBrowser::enumerate_directory(
         }
     }
 
-    std::sort(
-        output.begin(),
-        output.end(),
-        [](const AssetEntry& lhs, const AssetEntry& rhs) {
-            if ((lhs.kind == AssetEntryKind::directory) !=
-                (rhs.kind == AssetEntryKind::directory)) {
-                return lhs.kind == AssetEntryKind::directory;
-            }
-            return lhs.display_name < rhs.display_name;
-        });
+    sort_entries(output);
     return true;
 }
 
@@ -236,6 +286,18 @@ bool AssetBrowser::resolve_directory(
     error.clear();
     if (root_.empty() || path_escapes_root(relative_directory)) {
         error = "Asset path escapes the configured root.";
+        return false;
+    }
+    try {
+        const auto mount = mounted_assets(root_);
+        if (mount ? mount->index().binary : binary_store(root_.parent_path())) {
+            // Virtual directories have no OS entries. enumerate_index validates existence.
+            resolved = (root_ / relative_directory).lexically_normal();
+            if (resolved.filename().empty()) resolved = resolved.parent_path();
+            return true;
+        }
+    } catch (const std::exception& failure) {
+        error = failure.what();
         return false;
     }
     std::error_code filesystem_error;
@@ -292,10 +354,13 @@ AssetEntryKind AssetBrowser::classify(
     if (error) {
         return AssetEntryKind::other;
     }
-    const std::string extension =
-        lowercase_extension(entry.path());
-    const std::string filename =
-        lowercase_filename(entry.path());
+    return classify_file(entry.path());
+}
+
+namespace {
+AssetEntryKind classify_file(const std::filesystem::path& file) {
+    const std::string extension = lowercase_extension(file);
+    const std::string filename = lowercase_filename(file);
     if (filename.ends_with(".nanematerial.json")) {
         return AssetEntryKind::material;
     }
@@ -352,6 +417,7 @@ AssetEntryKind AssetBrowser::classify(
     }
     return AssetEntryKind::other;
 }
+} // namespace
 
 const char* asset_kind_name(const AssetEntryKind kind) noexcept {
     switch (kind) {

@@ -13,6 +13,8 @@ public:
     ProjectPluginHost(const ProjectPluginHost&) = delete;
     ProjectPluginHost& operator=(const ProjectPluginHost&) = delete;
     void load(const std::filesystem::path& root, FramePluginServices& services, bool editor);
+    void load(const std::filesystem::path& root, FramePluginServices& services, bool editor,
+              std::unique_ptr<class ContentServices> content);
     [[nodiscard]] NaneServices services() const noexcept;
     [[nodiscard]] bool reload_bindings(std::string& error);
     void update(float seconds, ComponentPhase phase = ComponentPhase::play);

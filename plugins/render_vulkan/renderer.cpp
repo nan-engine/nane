@@ -2,6 +2,8 @@
 #include "job_system.hpp"
 #include "water_acoustics.hpp"
 #include "vulkan_renderer.hpp"
+#include "asset_vfs.hpp"
+#include "local_storage.hpp"
 #include "weather_footprint.hpp"
 #include "gpu_grass.hpp"
 #include "ocean_shader.hpp"
@@ -473,6 +475,8 @@ enum TimestampQuery : std::uint32_t {
     timestamp_local_light_end,
     timestamp_tressfx_begin,
     timestamp_tressfx_end,
+    timestamp_ssilvb_begin,
+    timestamp_ssilvb_end,
     timestamp_query_count,
 };
 
@@ -1035,6 +1039,28 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
         const auto value = SDL_getenv(name);
         return !value || std::string_view(value) != "0";
     };
+    const auto* trace = SDL_getenv("NANE_PROFILE_CONTENT");
+    const auto* mips=SDL_getenv("NANE_PROFILE_MIPS");
+    profile_mips_=mips && std::string_view(mips)=="1" && !project_assets.empty();
+    profile_content_ = profile_mips_ || (trace && std::string_view(trace)=="1");
+#if NANE_EDITOR_ENABLED
+    stream_mips_=false;
+    detail_feedback_=false;
+    geometry_requested_=false;
+    if (!project_assets.empty()) if (const auto storage=mounted_assets(project_assets)) {
+        detail_feedback_=std::ranges::any_of(storage->index().assets,[](const auto& item) {
+            return item.second.first_mip!=0 || item.second.entry_lod!=0;
+        }) || storage->index().development;
+        if (!profile_mips_ && context.mip_feedback()) {
+            std::string error;
+            const auto variant=local_path(project_assets.parent_path(),
+                "assets/shaders/stream_mips/editor_model_depth.frag.spv",false,error);
+            stream_mips_=!variant.empty() && std::filesystem::is_regular_file(variant);
+            profile_mips_=stream_mips_;
+        }
+    }
+#endif
+    completed_mips_.assign(profile_mips_ ? maximum_editor_material_descriptors*5+snow_maps_.size() : 0,0);
     enable_static_shadows_ = enabled("NANE_STATIC_SHADOWS");
     stabilize_shadow_cascades_ = enabled("NANE_STABLE_CASCADES");
     enable_skin_ranges_ = enabled("NANE_SKIN_RANGES");
@@ -1173,6 +1199,9 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
         offscreen && std::string_view(offscreen) == "1" ? max_frames_in_flight : 0U,
         enable_editor_output);
 #if NANE_EDITOR_ENABLED
+    if (!project_assets.empty() && !editor_output_enabled_)
+        if (const auto view=mounted_assets(project_assets))
+            view->select_startup_extent(swapchain_.extent().width,swapchain_.extent().height);
     if (editor_output_enabled_) {
         create_editor_viewport(swapchain_.extent());
     }
@@ -1253,6 +1282,9 @@ void VulkanRenderer::shutdown() noexcept {
     destroy_gpu_visibility();
     destroy_lighting();
     asset_requests_.clear();
+    deferred_models_.clear();
+    cold_instances_.clear();
+    cold_models_.clear();
     asset_requests_pending_ = 0;
     async_assets_ = false;
     screenshot_readback_.destroy();
@@ -1641,7 +1673,7 @@ bool VulkanRenderer::prepare_editor_viewport(VkExtent2D extent) {
 void VulkanRenderer::create_editor_material_resources() {
     const auto& limits = context_->properties().limits;
     const auto alignment = std::max(limits.minUniformBufferOffsetAlignment, limits.nonCoherentAtomSize);
-    const VkDeviceSize record_size = 4 * sizeof(glm::vec4) + sizeof(GrassWindUniform);
+    const VkDeviceSize record_size = (profile_mips_ ? 5 : 4) * sizeof(glm::vec4) + sizeof(GrassWindUniform);
     editor_material_emissive_stride_ = (record_size + alignment - 1) / alignment * alignment;
     if (editor_material_emissive_stride_ > 16U * 1024U ||
         limits.maxPerStageDescriptorUniformBuffers < 3U ||
@@ -1737,7 +1769,8 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const P
         return std::nullopt;
     }
     const CookedTextureAsset &texture = *prepared.texture;
-    if (std::max(texture.width, texture.height) >
+    const auto& deferred=prepared.deferred;
+    if (std::max({texture.width,texture.height,deferred.width,deferred.height}) >
         context_->properties().limits.maxImageDimension2D) {
         error = "Texture exceeds the device's maximum image dimension";
         return std::nullopt;
@@ -1814,10 +1847,12 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const P
     const auto& offsets = block_compressed ? texture.mip_byte_offsets : prepared.mip_byte_offsets;
     const auto available = std::min(maximum_single_editor_texture_gpu_bytes,
         texture_budget_ - std::min(editor_texture_gpu_bytes_, texture_budget_));
-    const auto allocation_bytes = [&](std::uint32_t first_mip) {
-        const auto levels = mip_levels - first_mip;
+    const auto allocation_bytes = [&](std::uint32_t first_mip,bool full=false) {
+        const auto levels = mip_levels - first_mip + (full ? texture.first_mip : 0U);
+        const auto w=full ? deferred.width : texture.width;
+        const auto h=full ? deferred.height : texture.height;
         const VkImageCreateInfo image{.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D,
-            .format = format, .extent = {std::max(1U, texture.width >> first_mip), std::max(1U, texture.height >> first_mip), 1},
+            .format = format, .extent = {std::max(1U, w >> first_mip), std::max(1U, h >> first_mip), 1},
             .mipLevels = levels, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
             .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                 (!block_compressed && levels > 1 ? VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0U),
@@ -1829,7 +1864,10 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const P
         return requirements.memoryRequirements.size;
     };
     std::uint32_t first = 0;
-    VkDeviceSize gpu_bytes = allocation_bytes(first);
+    const auto full_size=deferred.mount ? allocation_bytes(0,true) : 0;
+    const bool streaming=full_size && full_size<=available;
+    if (full_size>available) texture_budget_pressure_=true;
+    VkDeviceSize gpu_bytes = streaming ? full_size : allocation_bytes(first);
     if (gpu_bytes > available) texture_budget_pressure_ = true;
     while (precomputed && gpu_bytes > available && first + 1 < mip_levels)
         gpu_bytes = allocation_bytes(++first);
@@ -1843,12 +1881,13 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const P
         for (std::size_t i = first; i < offsets.size(); ++i) rebased.push_back(offsets[i] - offsets[first]);
     }
     mip_levels -= first;
-    const auto precomputed_mips = precomputed && mip_levels > 1
+    const auto precomputed_mips = precomputed && (mip_levels > 1 || streaming)
         ? std::span<const std::size_t>(first ? rebased : offsets) : std::span<const std::size_t>{};
     const auto width = std::max(1U, texture.width >> first);
     const auto height = std::max(1U, texture.height >> first);
     EditorTextureAsset gpu_texture{};
     gpu_texture.relative_path = cache_key;
+    gpu_texture.initial_mip=gpu_texture.first_mip=texture.first_mip+first;
     gpu_texture.semantic = texture.semantic;
     gpu_texture.average_linear = prepared.average_linear;
     gpu_texture.alpha_distribution = prepared.alpha_distribution;
@@ -1856,7 +1895,30 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const P
     gpu_texture.gpu_bytes = gpu_bytes;
     const auto address_mode = texture.clamp_to_edge ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE :
                                                       VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    if (mip_levels == 1) {
+    if (streaming) {
+        gpu_texture.deferred=deferred;
+        gpu_texture.requested_mip=texture.first_mip;
+        gpu_texture.texture.create_precomputed_mipmapped(*context_,deferred.width,deferred.height,
+            mip_levels+texture.first_mip,format,"Streamed BC material",address_mode);
+        const VkImageViewCreateInfo view{.sType=VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image=gpu_texture.texture.image(),.viewType=VK_IMAGE_VIEW_TYPE_2D,.format=format,
+            .subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,texture.first_mip,mip_levels,0,1}};
+        VK_CHECK(vkCreateImageView(context_->device(),&view,nullptr,
+            gpu_texture.tail.put(context_->device(),vkDestroyImageView)));
+        if (profile_mips_) {
+            if (texture.first_mip>=gpu_texture.last_mip_frame.size())
+                throw std::runtime_error("Invalid streaming mip count");
+            gpu_texture.partial.resize(texture.first_mip);
+            for (unsigned i=1;i<texture.first_mip;++i) {
+                auto level=view;
+                level.subresourceRange.baseMipLevel=i;
+                level.subresourceRange.levelCount+=texture.first_mip-i;
+                VK_CHECK(vkCreateImageView(context_->device(),&level,nullptr,
+                    gpu_texture.partial[i].put(context_->device(),vkDestroyImageView)));
+            }
+        }
+        detail_.start(*context_);
+    } else if (mip_levels == 1) {
         gpu_texture.texture.create_sampled(*context_, width, height, format, VK_FILTER_LINEAR,
                                            address_mode, "Material texture");
     } else if (block_compressed) {
@@ -1874,15 +1936,16 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const P
         std::as_bytes(upload_pixels),
         upload_element_bytes,
         cache_key,
-        precomputed_mips);
+        precomputed_mips,streaming ? texture.first_mip : 0U);
 
     const auto texture_index =
         static_cast<std::uint32_t>(editor_texture_assets_.size());
     editor_texture_assets_.push_back(std::move(gpu_texture));
+    if (streaming) pending_detail_.push_back(texture_index);
     editor_texture_asset_lookup_.emplace(
         editor_texture_assets_[texture_index].relative_path, texture_index);
     editor_texture_gpu_bytes_ += gpu_bytes;
-    if (first) ++reduced_textures_;
+    if (first || texture.first_mip) ++reduced_textures_;
     return texture_index;
 }
 
@@ -1923,10 +1986,14 @@ VulkanRenderer::create_editor_material_descriptor(
                             glm::vec4(emissive_factor.w < 0.F ? 1.F : 0.F, static_cast<float>(layer),
                                       static_cast<float>(shader_id), shader_parameter)};
     editor_material_emissive_factors_.write(std::as_bytes(std::span{record}), factor_offset);
+    if (profile_mips_) {
+        const glm::vec4 id{static_cast<float>(editor_material_descriptor_count_),0,0,0};
+        editor_material_emissive_factors_.write(std::as_bytes(std::span(&id,1)),factor_offset+sizeof(record));
+    }
     const VkDescriptorBufferInfo emission_info{
         .buffer = editor_material_emissive_factors_.handle(),
         .offset = factor_offset,
-        .range = sizeof(record),
+        .range = sizeof(record) + (profile_mips_ ? sizeof(glm::vec4) : 0),
     };
     VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
     const VkDescriptorSetAllocateInfo allocate_info{
@@ -2176,6 +2243,174 @@ void VulkanRenderer::invalidate_skinned_draws() noexcept {
     }
     shadow_dirty_ = true;
     sync_gpu_visibility_skinned_draws();
+}
+
+void VulkanRenderer::begin_content_profile() {
+    if (!profile_content_) return;
+    profile_after_=frame_serial_;
+    profile_cutoff_=UINT32_MAX;
+    profile_completed_=0;
+    std::ranges::fill(completed_mips_,0U);
+    for (auto& asset:editor_model_assets_) {
+        for (auto& part:asset.submeshes) part.completed_lods=part.skinned_levels=0;
+        std::atomic_ref(asset.collision.triangle_mesh_active).store(0,std::memory_order_relaxed);
+    }
+}
+void VulkanRenderer::freeze_content_profile() {
+    if (!profile_content_) return;
+    profile_cutoff_=frame_serial_;
+    for (auto& asset:editor_model_assets_)
+        asset.profile_collider=std::atomic_ref(asset.collision.triangle_mesh_active).load(std::memory_order_relaxed)!=0;
+}
+Renderer::ContentCoverage VulkanRenderer::confirm_content(AssetVfs& mount) const {
+    Renderer::ContentCoverage result;
+    if (!profile_content_) return result;
+    result.cutoff=profile_cutoff_==UINT32_MAX ? 0 : profile_cutoff_;
+    result.completed=profile_completed_;
+    if (result.cutoff && result.completed<result.cutoff) return result;
+    if (profile_mips_ && profile_footprint_) {
+        for (std::size_t i=0;i<surface_map_paths_.size();++i) {
+            const auto& map=snow_maps_[i];
+            const auto& name=surface_map_paths_[i];
+            const auto mask=completed_mips_[maximum_editor_material_descriptors*5+i];
+            result.texture_levels[name]|=mask;
+            const auto* meta=mount.lookup(name);
+            if (!mask || !meta || meta->dependencies.empty()) continue;
+            const auto* payload=mount.lookup(meta->dependencies.front());
+            if (!payload || payload->kind!="texture") continue;
+            const auto before=mount.traffic().confirmed;
+            std::uint64_t offset=72;
+            for (unsigned level=0;level<map.mip_levels() && level<31;++level) {
+                const auto w=std::max(1U,map.width()>>level),h=std::max(1U,map.height()>>level);
+                const auto size=16ULL*((w+3)/4)*((h+3)/4);
+                if (offset>payload->size || size>payload->size-offset) break;
+                if (mask&(1U<<level)) mount.confirm(*payload,offset,size,true);
+                offset+=size;
+            }
+            result.sampled_mips+=mount.traffic().confirmed-before;
+        }
+    }
+    // Only requested by the diagnostic MCP query. Vertex indices remain in source order
+    // for pre-baked models. Merge referenced vertices before crediting the physical extents.
+    for (std::size_t i=0; i<editor_model_assets_.size(); ++i) {
+        const auto& asset=editor_model_assets_[i];
+        const auto& key=asset.relative_path.empty() ? asset.profile_source : asset.relative_path;
+        const auto* model=mount.lookup(key);
+        if (!model) continue;
+        const auto& collision=asset.collision;
+        if (asset.entry_lod && asset.profile_collider) {
+            // Physics built a BVH and registered the instance. Attribute only
+            // the positions and indices consumed by that collider.
+            if (const auto* shape=mount.lookup(key+".nanecollision");shape && shape->kind=="collision") {
+                const auto start=9ULL+sizeof(CookedCollisionBox)+12ULL+
+                    collision.submesh_boxes.size()*sizeof(CookedCollisionBox)+collision.convex_hull_vertices.size()*12ULL;
+                const auto xyz=collision.triangle_positions.size()*12ULL;
+                const auto ids=collision.triangle_indices.size()*4ULL;
+                if (start+xyz+4+ids<=shape->size) {
+                    mount.confirm(*shape,start,xyz,true);
+                    mount.confirm(*shape,start+xyz+4,ids,true);
+                }
+            }
+        }
+        const ContentEntry* geometry=nullptr;
+        const AssetSection* weights=nullptr;
+        const ContentEntry* skin=nullptr;
+        for (const auto& path:model->dependencies) {
+            const auto* dependency=mount.lookup(path);
+            if (dependency && dependency->kind=="skin" && asset.is_skinned()) {
+                skin=dependency;
+                for (const auto& s:skin->sections) if (s.kind=="weights") weights=&s;
+            }
+            if (dependency && dependency->kind=="mesh") {
+                if (geometry) { geometry=nullptr; break; }
+                geometry=dependency;
+            }
+        }
+        const AssetSection *vertices=nullptr, *indices=nullptr;
+        if (geometry) for (const auto& section:geometry->sections) {
+            if (section.kind=="vertices") vertices=&section;
+            if (section.kind=="lod" && section.number==0) indices=&section;
+        }
+        std::vector<std::uint8_t> used;
+        for (std::size_t j=0; j<asset.submeshes.size(); ++j) {
+            const auto& part=asset.submeshes[j];
+            if (profile_mips_ && editor_material_emissive_stride_) {
+                const auto slot=(part.material_record*sizeof(glm::vec4))/editor_material_emissive_stride_;
+                for (std::size_t channel=0;channel<part.sampled_maps.size();++channel) {
+                    const auto tex=part.sampled_maps[channel];
+                    if (tex>=editor_texture_assets_.size() || slot>=maximum_editor_material_descriptors) continue;
+                    const auto& image=editor_texture_assets_[tex];
+                    // Deferred samples were rebased when the corresponding fence signalled.
+                    const auto base=image.tail.get() ? 0U : image.first_mip;
+                    const auto samples=completed_mips_[slot*5+channel];
+                    auto mask=std::uint64_t{samples&0x7fffffffU}<<base;
+                    result.texture_levels[image.relative_path]|=static_cast<std::uint32_t>(mask)|
+                        (samples&0x80000000U)|(channel==4 ? 0x40000000U : 0U);
+                    if (!mask) continue;
+                    const auto* metadata=mount.lookup(image.relative_path);
+                    if (!metadata || metadata->dependencies.empty()) continue;
+                    const auto* payload=mount.lookup(metadata->dependencies.front());
+                    if (!payload || payload->kind!="texture") continue;
+                    mount.confirm(*metadata,0,metadata->size,true);
+                    for (const auto& s:payload->sections) {
+                        if (s.number>=32 || (s.kind!="mip" && s.kind!="tail")) continue;
+                        const auto before=mount.traffic().confirmed;
+                        if (s.kind=="mip") {
+                            if ((mask>>s.number)&1U) mount.confirm(*payload,s.offset,s.size,true);
+                        } else if (s.number>=base) {
+                            // The tail is one I/O unit. Credit only sampled levels within it.
+                            auto offset=s.offset;
+                            const auto block_bytes=image.texture.format()==VK_FORMAT_BC4_UNORM_BLOCK ? 8ULL : 16ULL;
+                            for (unsigned lod=s.number-base;lod<image.texture.mip_levels();++lod) {
+                                const auto w=std::max(1U,image.texture.width()>>lod);
+                                const auto h=std::max(1U,image.texture.height()>>lod);
+                                const auto amount=block_bytes*((w+3)/4)*((h+3)/4);
+                                if (amount>s.offset+s.size-offset) break;
+                                if ((mask>>(lod+base))&1U) mount.confirm(*payload,offset,amount,true);
+                                offset+=amount;
+                            }
+                        }
+                        result.sampled_mips+=mount.traffic().confirmed-before;
+                    }
+                }
+            }
+            const auto levels=part.completed_lods;
+            result.model_levels[key]|=levels;
+            if (!levels) continue;
+            mount.confirm(*model,0,model->size,true);
+            if (const auto* material=mount.lookup(part.material_relative_path)) {
+                mount.confirm(*material,0,material->size,true);
+                ++result.materials;
+            }
+            for (unsigned level=0;level<model_lod_count;++level) if (levels&(1U<<level)) {
+                ++result.lod_draws[level];
+                if (!indices || !vertices || asset.profile_indices.empty()) continue;
+                const auto first=part.lod_first[level], count=part.lod_count[level];
+                if (first>asset.profile_indices.size() || count>asset.profile_indices.size()-first ||
+                    (std::uint64_t{first}+count)*4 > geometry->size-indices->offset) continue;
+                const auto before=mount.traffic().confirmed;
+                mount.confirm(*geometry,indices->offset+4ULL*first,4ULL*count,true);
+                result.indices+=mount.traffic().confirmed-before;
+                if (used.empty()) used.resize(vertices->size/cooked_mesh_vertex_stride);
+                for (auto vertex:std::span(asset.profile_indices).subspan(first,count))
+                    if (vertex<used.size()) used[vertex]|=(part.skinned_levels&(1U<<level)) ? 3U : 1U;
+            }
+        }
+        if (!used.empty()) {
+            const auto before=mount.traffic().confirmed;
+            for (std::size_t start=0;start<used.size();) {
+                if (!used[start]) {++start;continue;}
+                auto end=start+1;
+                while (end<used.size() && used[end]==used[start]) ++end;
+                mount.confirm(*geometry,vertices->offset+start*cooked_mesh_vertex_stride,(end-start)*cooked_mesh_vertex_stride,true);
+                if (used[start]==3 && skin && weights && weights->size/sizeof(CookedSkinVertex)==used.size())
+                    mount.confirm(*skin,weights->offset+start*sizeof(CookedSkinVertex),(end-start)*sizeof(CookedSkinVertex),true);
+                start=end;
+            }
+            result.vertices+=mount.traffic().confirmed-before;
+        }
+    }
+    return result;
 }
 
 std::vector<Renderer::ModelLodDraw> VulkanRenderer::visible_model_lods(bool skinned_only) const {
@@ -3329,7 +3564,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                                                             std::string &error) {
     const auto &relative_path = prepared.path;
     if (const auto existing = find_editor_model_asset_index(relative_path);
-        existing.has_value()) {
+        existing.has_value() && prepared.entry_lod>=editor_model_assets_[*existing].entry_lod) {
         return existing;
     }
     if (editor_model_assets_.size() >=
@@ -3432,6 +3667,14 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
     }
 
     EditorModelAsset gpu_asset{};
+    gpu_asset.entry_lod=prepared.entry_lod;
+    if (prepared.entry_lod) {
+        const auto& shape=model.collision.local_bounds;
+        for (unsigned axis=0;axis<3;++axis) {
+            minimum[axis]=shape.center[axis]-shape.half_extents[axis];
+            maximum[axis]=shape.center[axis]+shape.half_extents[axis];
+        }
+    }
     gpu_asset.bounds = Bounds{(minimum + maximum) * 0.5F, (maximum - minimum) * 0.5F};
     // The cooked vegetation tag covers trunks as well as cutouts. Keep one
     // profile across material seams and leave authored blade waves in charge.
@@ -3446,6 +3689,8 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
     if (!model.is_skinned() && !model.vegetation)
         gpu_asset.occlusion_boxes = std::move(model.occlusion_boxes);
     gpu_asset.relative_path = relative_path;
+    if (profile_content_ && model.prebaked_lods && prepared.clusters.empty())
+        gpu_asset.profile_indices=model.indices;
     gpu_asset.detail_aa = model.detail_aa;
     // If unspecified, prefer the most suitable available bake for upright scenery.
     gpu_asset.preferred_impostor = model.preferred_impostor.value_or(
@@ -3494,8 +3739,10 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
     const auto first_proxy_part = model.submeshes.size()-variants;
     std::array<glm::vec4,3> proxy_spheres{};
     std::vector<std::uint8_t> default_bindings(descriptor_count);
-    std::vector<std::array<unsigned,4>> sampled_maps(descriptor_count);
+    std::vector<std::array<unsigned,5>> sampled_maps(descriptor_count);
     std::vector<unsigned> material_records(descriptor_count);
+    std::vector<unsigned> displacement_maps;
+    displacement_maps.reserve(descriptor_count);
     std::vector<VkDescriptorSet> material_descriptors(
         descriptor_count, VK_NULL_HANDLE);
     for (std::size_t material_index = 0U;
@@ -3693,8 +3940,10 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
             return std::nullopt;
         }
         material_descriptors[material_index] = *descriptor;
+        displacement_maps.push_back(displacement_index.value_or(UINT32_MAX));
         sampled_maps[material_index] = {base_color_index.value_or(UINT32_MAX), normal_index.value_or(UINT32_MAX),
-            metallic_roughness_index.value_or(UINT32_MAX), auxiliary_texture.value_or(UINT32_MAX)};
+            metallic_roughness_index.value_or(UINT32_MAX), auxiliary_texture.value_or(UINT32_MAX),
+            displacement_index.value_or(UINT32_MAX)};
         // Creation advances the immutable arena by one record. The static
         // pipeline reads that same record as vec4s via a single storage buffer.
         material_records[material_index] = static_cast<unsigned>(
@@ -3707,6 +3956,18 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
             auxiliary_factors == glm::vec4(0.F) && wind.wave == glm::vec4(0.F) &&
             wind.response == glm::vec4(0.F) && (!material || (material->surface_layer == 0 && material->shader_id == 0)) &&
             impostor_uniform == std::array<glm::vec4, 2>{};
+    }
+    if (detail_.worker.joinable()) {
+        for (std::size_t i=0;i<material_descriptors.size();++i) {
+            const auto& m=sampled_maps[i];
+            const auto previous=material_views_.size();
+            prepare_tail_binding(material_descriptors[i],{m[0],m[1],m[2],displacement_maps[i],m[3]});
+            if (material_views_.size()!=previous) {
+                const auto slot=material_records[i]*sizeof(glm::vec4)/editor_material_emissive_stride_;
+                if (detail_by_record_.size()<=slot) detail_by_record_.resize(slot+1,UINT32_MAX);
+                detail_by_record_[slot]=static_cast<unsigned>(previous);
+            }
+        }
     }
 
 
@@ -3804,6 +4065,13 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                 const float portrait_error = .0019F * std::max({extent.x, extent.y, extent.z});
                 for (std::size_t lod = 1; lod < model_lod_count; ++lod)
                     lod_errors[lod] = std::max(lod_errors[lod], portrait_error);
+            }
+            if (prepared.entry_lod && submesh_index<model.collision.submesh_boxes.size()) {
+                const auto& box=model.collision.submesh_boxes[submesh_index];
+                for (unsigned axis=0;axis<3;++axis) {
+                    lo[axis]=box.center[axis]-box.half_extents[axis];
+                    hi[axis]=box.center[axis]+box.half_extents[axis];
+                }
             }
             lod_sphere = glm::vec4((lo + hi) * .5F, std::max(glm::length(hi - lo) * .5F, 1.e-5F));
             for (std::size_t lod = 0; lod < model_lod_count; ++lod) {
@@ -4103,6 +4371,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
 
     const auto asset_index =
         static_cast<std::uint32_t>(editor_model_assets_.size());
+    if (prepared.entry_lod) deferred_models_.push_back({prepared.root,prepared.path});
     editor_model_assets_.push_back(std::move(gpu_asset));
     editor_model_asset_lookup_.emplace(
         editor_model_assets_[asset_index].relative_path, asset_index);
@@ -4266,6 +4535,11 @@ const CookedModelCollision* VulkanRenderer::editor_model_collision(
     return nullptr;
 }
 
+bool VulkanRenderer::update_play_scene(const SceneDocument& scene,const SceneRenderView& view,
+    const std::filesystem::path& root,std::string& error) {
+    return build_editor_scene(view,root,error,true,&scene);
+}
+
 bool VulkanRenderer::update_editor_scene(
     const SceneRenderView& view,
     const std::filesystem::path& asset_root,
@@ -4274,7 +4548,7 @@ bool VulkanRenderer::update_editor_scene(
 }
 
 bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::filesystem::path& asset_root,
-                                      std::string& error, bool include_impostors) {
+                                      std::string& error, bool include_impostors,const SceneDocument* scene) {
     error.clear();
     if (!authored_scene_enabled_ ||
         (view.revision != 0U && view.revision == editor_scene_revision_)) {
@@ -4433,8 +4707,9 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         })) {
         texture_evictions_ += editor_texture_assets_.size();
         reset_editor_asset_cache();
-        return build_editor_scene(view, asset_root, error, include_impostors);
+        return build_editor_scene(view, asset_root, error, include_impostors,scene);
     }
+    if (scene && detail_feedback_) select_cold_groups(*scene,view,asset_root);
     std::unordered_map<std::string, std::string> batch_load_errors;
     if (!async_assets_ && !editor_model_sort_scratch_.empty()) {
         std::vector<std::string> missing_paths;
@@ -4514,7 +4789,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         }
         if (parts && instance_count > (scene_draw_capacity_ - editor_scene_instances_.size()) / parts) {
             // Rebuild without optional shell records before dropping any authored model.
-            if (include_impostors) return build_editor_scene(view, asset_root, error, false);
+            if (include_impostors) return build_editor_scene(view, asset_root, error, false,scene);
             if (error.empty()) {
                 error =
                     "Imported model submeshes exceed the bounded "
@@ -4768,6 +5043,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     editor_scene_revision_ = view.revision;
     prev_committed_runtime_revision_ = 0U;
     runtime_transforms_.begin_snapshot();
+    for (const auto& object:cold_instances_) static_cast<void>(runtime_transforms_.set(object.id,object.initial));
     bool has_skin_receiver = false;
     for (std::size_t i = 0; i < scene_metadata_.size(); ++i) {
         const auto &instance = editor_scene_instances_[i];
@@ -4826,6 +5102,10 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
 }
 
 void VulkanRenderer::rebuild_editor_model_draw_orders() {
+    if (profile_content_ || detail_feedback_) for (auto& frame:frames_) {
+        frame.visibility.shadow_calls.assign(editor_model_draws_.size(),0);
+        frame.visibility.shadow_groups=0;
+    }
     point_partition_valid_ = false;
     ++caster_revision_;
     moving_point_draws_.reserve(editor_model_draws_.size());
@@ -5057,11 +5337,19 @@ void VulkanRenderer::reset_editor_asset_cache([[maybe_unused]] bool keep_texture
             "Renderer failed while waiting to reset the editor asset cache: " +
             std::to_string(static_cast<int>(idle)));
     }
+    if (profile_mips_) {
+        std::ranges::fill(completed_mips_,0U);
+        for (auto& slot:frames_) slot.visibility.mip_pending=false;
+    }
+    stop_detail();
     if (async_assets_) {
         asset_preparation_.stop();
         asset_upload_.stop();
     }
     asset_requests_.clear();
+    deferred_models_.clear();
+    cold_instances_.clear();
+    cold_models_.clear();
     asset_requests_pending_ = 0U;
     uploading_model_.reset();
     uploading_request_.reset();
@@ -6526,6 +6814,7 @@ void VulkanRenderer::destroy_display_mapping_resources() noexcept {
 
 void VulkanRenderer::destroy_scene_resources() noexcept {
 #if NANE_EDITOR_ENABLED
+    stop_detail();
     if (editor_material_descriptor_pool_ != VK_NULL_HANDLE) {
         vkDestroyDescriptorPool(
             context_->device(),
@@ -6630,7 +6919,7 @@ void VulkanRenderer::create_descriptors() {
         },
         VkDescriptorPoolSize{
             .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .descriptorCount = descriptor_set_count * 4U,
+            .descriptorCount = descriptor_set_count * (profile_mips_ ? 5U : 4U),
         },
         VkDescriptorPoolSize{
             .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -6648,17 +6937,18 @@ void VulkanRenderer::create_descriptors() {
 #if NANE_EDITOR_ENABLED
     if (authored_scene_enabled_ &&
         editor_material_descriptor_pool_ == VK_NULL_HANDLE) {
+        const auto copies=profile_mips_ ? max_frames_in_flight+1U : 2U;
         const std::array material_pool_sizes{
             VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                maximum_editor_material_descriptors * 5U},
+                maximum_editor_material_descriptors * (5U*copies)},
             VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-                maximum_editor_material_descriptors},
+                maximum_editor_material_descriptors * copies},
         };
         const VkDescriptorPoolCreateInfo material_pool_info{
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             .flags =
                 VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-            .maxSets = maximum_editor_material_descriptors,
+            .maxSets = maximum_editor_material_descriptors * copies,
             .poolSizeCount = static_cast<std::uint32_t>(material_pool_sizes.size()),
             .pPoolSizes = material_pool_sizes.data(),
         };
@@ -6849,7 +7139,20 @@ void VulkanRenderer::create_descriptors() {
         const auto &visible = frames_[index].visibility.visible ? frames_[index].visibility.visible
                                                                 : frames_[index].workload_buffer;
         const VkDescriptorBufferInfo visibility_info{visible.handle(), 0, visible.size()};
+        auto& feedback=frames_[index].visibility.mip_feedback;
+        if (profile_mips_ && !feedback) {
+            feedback.create(*context_,completed_mips_.size()*sizeof(std::uint32_t),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO,
+                VMA_ALLOCATION_CREATE_MAPPED_BIT | VMA_ALLOCATION_CREATE_HOST_ACCESS_RANDOM_BIT,"Sampled material mip feedback");
+        }
         for (auto set : {sets[index], scene_set}) {
+            if (profile_mips_) {
+                const VkDescriptorBufferInfo info{feedback.handle(),0,feedback.size()};
+                const VkWriteDescriptorSet bind{.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                    .dstSet=set,.dstBinding=10,.descriptorCount=1,
+                    .descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,.pBufferInfo=&info};
+                vkUpdateDescriptorSets(context_->device(),1,&bind,0,nullptr);
+            }
             const VkWriteDescriptorSet write{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                              .dstSet = set,
                                              .dstBinding = 5,
@@ -7303,6 +7606,16 @@ std::uint32_t VulkanRenderer::shadow_update_mask() const noexcept {
         ? all : shadow_matrix_dirty_mask_ & all;
 }
 
+void VulkanRenderer::trace_shadow(FrameContext& frame,unsigned index,unsigned first,unsigned count,unsigned instances) noexcept {
+    if (!instances || !count || frame_serial_>=profile_cutoff_ || index>=frame.visibility.shadow_calls.size()) return;
+    const auto& draw=editor_model_draws_[index];
+    const auto& part=editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
+    for (unsigned i=editor_model_assets_[draw.asset_index].entry_lod;i<model_lod_count;++i)
+        if (first==part.lod_first[i] && count==part.lod_count[i]) {
+            frame.visibility.shadow_calls[index]|=1U<<(model_lod_count*4+i);
+            break;
+        }
+}
 void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext& frame) {
     constexpr auto tests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
     constexpr auto read = VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL;
@@ -7477,6 +7790,7 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
                                         0, 1, &frame.scene_descriptor_set, 0, nullptr);
                 unsigned run_draw = 0, run_source = 0, run_count = 0, run_first = 0, run_instances = 0;
                 const auto flush = [&] {
+                    if (profile_content_ && run_instances) trace_shadow(frame,run_draw,run_first,run_count,run_instances);
                     if (run_instances) vkCmdDrawIndexed(command, run_count, run_instances, run_first,
                                                        editor_model_draws_[run_draw].vertex_offset, run_source);
                     run_instances = 0;
@@ -7561,6 +7875,7 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
                         vkCmdBindIndexBuffer(command, last_index, 0, VK_INDEX_TYPE_UINT32);
                     }
                     if (card || relief) {
+                        if (profile_content_) trace_shadow(frame,caster.draw,first_index,index_count,1);
                         vkCmdDrawIndexed(command, index_count, 1, first_index, draw.vertex_offset,
                                          relief ? caster.source : 0U);
                     } else {
@@ -7842,6 +8157,12 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                                 cascade_indirect_base +
                                 (draw_index + 2U) * model_lod_count *
                                     sizeof(VkDrawIndexedIndirectCommand);
+                            if (frame.visibility.shadow_groups && cascade<4 &&
+                                draw_index<frame.visibility.shadow_calls.size()) {
+                                const auto levels=spom_draw || (draw.uses_skinned_pool && !asset.skinned_lods)
+                                    ? 1U : (1U<<model_lod_count)-1U;
+                                frame.visibility.shadow_calls[draw_index]|=levels<<(cascade*model_lod_count);
+                            }
                             if (spom_draw || (draw.uses_skinned_pool && !asset.skinned_lods)) {
                                 vkCmdDrawIndexedIndirect(
                                     command_buffer, frame.visibility.shadow_indirect.handle(),
@@ -7904,9 +8225,12 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                                    draw.first_instance < instance_lods_.size()) {
                             const auto& part = asset.submeshes[draw.submesh_index];
                             const auto lod = instance_lods_[draw.first_instance];
+                            request_finer_model(draw.asset_index,lod);
+                            if (profile_content_) trace_shadow(frame,draw_index,part.lod_first[lod],part.lod_count[lod],draw.instance_count);
                             vkCmdDrawIndexed(command_buffer, part.lod_count[lod], draw.instance_count,
                                              part.lod_first[lod], draw.vertex_offset, draw.first_instance);
                         } else {
+                            if (profile_content_) trace_shadow(frame,draw_index,draw.first_index,draw.index_count,draw.instance_count);
                             vkCmdDrawIndexed(command_buffer, draw.index_count, draw.instance_count,
                                              draw.first_index, draw.vertex_offset, draw.first_instance);
                         }
@@ -8147,7 +8471,11 @@ void VulkanRenderer::upload_to_device_texture(
     const std::span<const std::byte> pixels,
     const std::uint32_t bytes_per_pixel,
     const std::string_view debug_name,
-    const std::span<const std::size_t> precomputed_mip_offsets) {
+    const std::span<const std::size_t> precomputed_mip_offsets, unsigned base_level) {
+    if (base_level>=destination.mip_levels() || base_level>=32) fatal("Invalid texture upload base mip.");
+    const auto level_count=destination.mip_levels()-base_level;
+    const auto level_width=std::max(1U,destination.width()>>base_level);
+    const auto level_height=std::max(1U,destination.height()>>base_level);
     if (bytes_per_pixel == 0U) {
         fatal("Texture upload bytes-per-pixel must be non-zero.");
     }
@@ -8165,23 +8493,23 @@ void VulkanRenderer::upload_to_device_texture(
     };
     const bool has_precomputed_mips =
         !precomputed_mip_offsets.empty() &&
-        precomputed_mip_offsets.size() == destination.mip_levels() &&
-        destination.mip_levels() > 1U &&
+        precomputed_mip_offsets.size() == level_count &&
+        (level_count > 1U || base_level) &&
         destination.depth() == 1U;
-    if (block_compressed && destination.mip_levels() > 1U && !has_precomputed_mips) {
+    if (block_compressed && (level_count > 1U || base_level) && !has_precomputed_mips) {
         fatal("Block-compressed mipmapped textures require precomputed mip levels.");
     }
     std::uint64_t expected_bytes = block_compressed
-        ? compute_level_bytes(destination.width(), destination.height())
-        : static_cast<std::uint64_t>(destination.width()) *
-            static_cast<std::uint64_t>(destination.height()) *
+        ? compute_level_bytes(level_width, level_height)
+        : static_cast<std::uint64_t>(level_width) *
+            static_cast<std::uint64_t>(level_height) *
             static_cast<std::uint64_t>(destination.depth()) *
             bytes_per_pixel;
     if (has_precomputed_mips) {
         expected_bytes = 0ULL;
-        std::uint32_t lw = destination.width();
-        std::uint32_t lh = destination.height();
-        for (std::uint32_t level = 0U; level < destination.mip_levels(); ++level) {
+        std::uint32_t lw = level_width;
+        std::uint32_t lh = level_height;
+        for (std::uint32_t level = 0U; level < level_count; ++level) {
             const std::uint64_t level_bytes = compute_level_bytes(lw, lh);
             if (precomputed_mip_offsets[level] > pixels.size_bytes() ||
                 level_bytes > pixels.size_bytes() - precomputed_mip_offsets[level]) {
@@ -8226,14 +8554,14 @@ void VulkanRenderer::upload_to_device_texture(
         VK_ACCESS_2_NONE,
         VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        0U,
-        destination.mip_levels());
+        base_level,
+        level_count);
     if (has_precomputed_mips) {
         std::vector<VkBufferImageCopy> copy_regions;
-        copy_regions.reserve(destination.mip_levels());
-        std::uint32_t lw = destination.width();
-        std::uint32_t lh = destination.height();
-        for (std::uint32_t level = 0U; level < destination.mip_levels(); ++level) {
+        copy_regions.reserve(level_count);
+        std::uint32_t lw = level_width;
+        std::uint32_t lh = level_height;
+        for (std::uint32_t level = 0U; level < level_count; ++level) {
             copy_regions.push_back(VkBufferImageCopy{
                 .bufferOffset = source_offset +
                     static_cast<VkDeviceSize>(precomputed_mip_offsets[level]),
@@ -8242,7 +8570,7 @@ void VulkanRenderer::upload_to_device_texture(
                 .imageSubresource =
                     VkImageSubresourceLayers{
                         .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                        .mipLevel = level,
+                        .mipLevel = base_level+level,
                         .baseArrayLayer = 0U,
                         .layerCount = 1U,
                     },
@@ -8269,8 +8597,8 @@ void VulkanRenderer::upload_to_device_texture(
             VK_ACCESS_2_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
             VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-            0U,
-            destination.mip_levels());
+            base_level,
+            level_count);
     } else {
     const VkBufferImageCopy copy_region{
         .bufferOffset = source_offset,
@@ -8769,18 +9097,21 @@ void VulkanRenderer::record_depth_effect(
     const std::uint32_t vertices, const std::uint32_t instances,
     const bool keep_color_attachment, const std::uint32_t first_instance) {
     constexpr auto sampled_stages = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-    const bool trace = pipeline && (pipeline == cloud_trace_pipeline_ || pipeline == fog_trace_pipeline_);
+    const bool ssilvb = pipeline && pipeline == ssilvb_trace_pipeline_;
+    const bool trace = ssilvb || (pipeline && (pipeline == cloud_trace_pipeline_ || pipeline == fog_trace_pipeline_));
     const bool append = resources.effects_open && !trace && !sample_color;
     if (resources.effects_open && !append) {
         vkCmdEndRendering(command_buffer);
         resources.effects_open = false;
     }
     const auto input_set = resources.descriptor_set;
-    if (sample_color) {
+    if (sample_color || ssilvb) {
         if (resources.color_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
             transition_tracked_image(command_buffer, resources.color, resources.color_layout,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
                 VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT, sampled_stages, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+    }
+    if (sample_color) {
         // The reflection variant shares the lens shader interface even
         // before the first focus pass populates this frame's tile bounds.
         if (resources.motion_tile_max_layout == VK_IMAGE_LAYOUT_UNDEFINED)
@@ -8857,10 +9188,18 @@ void VulkanRenderer::record_depth_effect(
 #endif
     {
         pipeline->bind(command_buffer);
-        vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-            post_process_pipeline_layout_, 0U, 1U,
-            (pipeline == snow_pipeline_ || pipeline == indirect_snow_pipeline_ || pipeline == point_volume_pipeline_ || pipeline == fog_pipeline_ || pipeline == fog_trace_pipeline_ || pipeline == fog_resolve_pipeline_)
-                ? &resources.fog_set : &input_set, 0U, nullptr);
+        if (ssilvb) {
+            // The frame set tracks the last published probe slot, including background GI.
+            const std::array sets{input_set, frames_[frame_index_].lighting_descriptor_set};
+            vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                ssilvb_layout_.get(), 0, 2, sets.data(), 0, nullptr);
+        } else {
+            const bool medium = pipeline == snow_pipeline_ || pipeline == indirect_snow_pipeline_ ||
+                pipeline == point_volume_pipeline_ || pipeline == fog_pipeline_ ||
+                pipeline == fog_trace_pipeline_ || pipeline == fog_resolve_pipeline_;
+            vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                post_process_pipeline_layout_, 0U, 1U, medium ? &resources.fog_set : &input_set, 0U, nullptr);
+        }
         if (!constants.empty()) vkCmdPushConstants(command_buffer, post_process_pipeline_layout_,
             VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, 0U, static_cast<std::uint32_t>(constants.size()), constants.data());
         if (pipeline == indirect_snow_pipeline_)
@@ -9314,6 +9653,10 @@ void VulkanRenderer::update_frame_uniform(
         frame.uniform_buffer.write(std::as_bytes(bodies), sizeof(FrameUniforms));
     }
 #endif
+#if NANE_EDITOR_ENABLED
+    // A learned footprint is valid for the initial projection only. Jitter is not camera movement.
+
+#endif
     previous_unjittered_view_projection_ =
         unjittered_view_projection;
     temporal_history_valid_ = true;
@@ -9328,28 +9671,22 @@ ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) cons
          std::ranges::find(surface_shader_files, path.string()) != surface_shader_files.end());
     const auto override_stage = project_shaders_.find(path.filename().string());
     const bool replacement = override_stage != project_shaders_.end();
-    const auto full_path = replacement ? shader_root_ / override_stage->second :
+    auto full_path = replacement ? shader_root_ / override_stage->second :
         project_surface ? surface_shader_directory_ / path :
         path.is_absolute() ? path : resolve_engine_shader_path(sdl_base_directory(), path);
+    if (profile_mips_ && !replacement && !path.has_parent_path() &&
+        path.string().ends_with(".frag.spv") &&
+        (path.string().contains("editor_model") || path=="spom_depth.frag.spv" ||
+         path=="spom_shadow.frag.spv" || path=="spom_point.frag.spv" || path=="spom_visibility.frag.spv")) {
+        std::string error;
+        full_path=local_path(shader_root_.parent_path().parent_path(),(stream_mips_ ? "assets/shaders/stream_mips/" : ".nane/cache/profile/")+path.string(),false,error);
+        if (full_path.empty() || !std::filesystem::is_regular_file(full_path))
+            fatal("Missing mip diagnostic SPIR-V. Compile with scripts/compile_content_profile.py first.");
+    }
     const bool project_ocean = !ocean_shader_directory_.empty() && path.parent_path() == ocean_shader_directory_;
 
-    std::ifstream input(full_path, std::ios::binary | std::ios::ate);
-    if (!input) {
-        std::cerr << "Unable to open SPIR-V shader: " << full_path << '\n';
-        fatal("Missing shader binary.");
-    }
-    const auto byte_count = input.tellg();
-    if (byte_count <= 0 || (byte_count % 4) != 0 ||
-        ((replacement || project_surface || project_ocean) && byte_count > 16 * 1024 * 1024)) {
-        fatal("Invalid SPIR-V byte count.");
-    }
-    std::vector<std::uint32_t> words(
-        static_cast<std::size_t>(byte_count) / sizeof(std::uint32_t));
-    input.seekg(0);
-    input.read(
-        reinterpret_cast<char*>(words.data()),
-        static_cast<std::streamsize>(byte_count));
-    if (!input) fatal("Unable to read SPIR-V shader.");
+    const auto words=read_shader_words(full_path,
+        (replacement || project_surface || project_ocean) ? 16U<<20 : 256U<<20);
     if (replacement) {
         const auto model = shader_stage_model(override_stage->first);
         if (!model || !has_shader_entry(words,*model)) {
@@ -9400,7 +9737,7 @@ void VulkanRenderer::create_pipeline() {
 
     const VkShaderStageFlags mesh_stage = mesh_stages();
     const VkShaderStageFlags model_stages = VK_SHADER_STAGE_VERTEX_BIT | mesh_stage;
-    const std::array bindings{
+    std::array bindings{
         VkDescriptorSetLayoutBinding{
             .binding = 0,
             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -9448,14 +9785,16 @@ void VulkanRenderer::create_pipeline() {
         VkDescriptorSetLayoutBinding{7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
         VkDescriptorSetLayoutBinding{8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_TASK_BIT_EXT, nullptr},
+        VkDescriptorSetLayoutBinding{10, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
     };
+    unsigned binding_count=7;
+#if NANE_EDITOR_ENABLED
+    binding_count=use_tasks_ ? 10U : editor_output_enabled_ ? 9U : (overlay_picking ? 8U : 7U);
+#endif
+    if (profile_mips_) bindings[binding_count++]=bindings.back();
     const VkDescriptorSetLayoutCreateInfo descriptor_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-#if NANE_EDITOR_ENABLED
-        .bindingCount = use_tasks_ ? 10U : editor_output_enabled_ ? 9U : (overlay_picking ? 8U : 7U),
-#else
-        .bindingCount = 7U,
-#endif
+        .bindingCount = binding_count,
         .pBindings = bindings.data(),
     };
     VK_CHECK(vkCreateDescriptorSetLayout(
@@ -11610,6 +11949,27 @@ void VulkanRenderer::create_pipeline() {
         decal_pipeline_ = create_fullscreen_pipeline("projected_decal.frag.spv", aa_color_format, effect_layout_.get(), fog_blend_attachment,
                 VK_FORMAT_UNDEFINED, "Projected decals");
 #endif
+        // Combined post and lighting layouts include optional project material bindings.
+        const auto& limits = context_->properties().limits;
+        if (gi_provisioned_ && limits.maxPerStageDescriptorSamplers >= 26 &&
+            limits.maxPerStageDescriptorSampledImages >= 26 && limits.maxDescriptorSetSamplers >= 27 &&
+            limits.maxDescriptorSetSampledImages >= 27 && limits.maxDescriptorSetStorageImages >= 8 &&
+            limits.maxDescriptorSetStorageBuffers >= 11 && limits.maxPerStageDescriptorStorageImages >= 8 &&
+            limits.maxPerStageDescriptorStorageBuffers >= 9) {
+            const std::array sets{anti_aliasing_descriptor_set_layout_, lighting_layout_.get()};
+            const VkPipelineLayoutCreateInfo layout{.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                .setLayoutCount = 2, .pSetLayouts = sets.data()};
+            VK_CHECK(vkCreatePipelineLayout(context_->device(), &layout, nullptr,
+                ssilvb_layout_.put(context_->device(), vkDestroyPipelineLayout)));
+            context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE_LAYOUT, handle_value(ssilvb_layout_.get()), "SSILVB gather");
+            ssilvb_trace_pipeline_ = create_fullscreen_pipeline("ssilvb.frag.spv", aa_color_format,
+                ssilvb_layout_.get(), post_blend_attachment, VK_FORMAT_UNDEFINED, "SSILVB directional gather");
+            auto correction = fog_blend_attachment;
+            correction.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
+            correction.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            ssilvb_resolve_pipeline_ = create_fullscreen_pipeline("ssilvb_resolve.frag.spv", aa_color_format,
+                post_process_pipeline_layout_, correction, VK_FORMAT_UNDEFINED, "SSILVB bilateral resolve");
+        }
         auto cloud_blend = fog_blend_attachment;
         cloud_blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
         cloud_trace_pipeline_ = create_fullscreen_pipeline("cloud_trace.frag.spv", aa_color_format, post_process_pipeline_layout_,
@@ -11654,6 +12014,8 @@ void VulkanRenderer::create_pipeline() {
                 "fog.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 fog_blend_attachment, VK_FORMAT_UNDEFINED, "Atmospheric height fog");
     }
+    if (gi_provisioned_ && !ssilvb_trace_pipeline_)
+        std::clog << "SSILVB unavailable (sampled depth, HDR blend or descriptor limits). Using voxel GI alone.\n";
     if (lens_supported_) {
         lens_pipeline_ = create_fullscreen_pipeline("camera_lens.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 post_blend_attachment, VK_FORMAT_UNDEFINED, "Camera lens and underwater color");
@@ -12015,6 +12377,9 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     bloom_pyramid_pipeline_ = focus_tiles_pipeline_ = VK_NULL_HANDLE;
     bloom_resolve_pipeline_ = nullptr;
     cloud_pipeline_ = nullptr;
+    ssilvb_trace_pipeline_ = nullptr;
+    ssilvb_resolve_pipeline_ = nullptr;
+    ssilvb_layout_.reset();
     cloud_trace_pipeline_ = nullptr;
     cloud_resolve_pipeline_ = nullptr;
     rain_pipeline_ = nullptr;
@@ -12290,6 +12655,39 @@ bool VulkanRenderer::draw_frame(
 #endif
     read_gpu_timestamps(frame, timings);
     read_gpu_visibility(frame);
+    if (profile_content_ && frame.submitted_serial && frame.submitted_serial>profile_after_ && frame.submitted_serial<=profile_cutoff_)
+        profile_completed_=std::max(profile_completed_,static_cast<unsigned>(frame.submitted_serial));
+    if (frame.visibility.mip_pending) {
+        auto& feedback=frame.visibility.mip_feedback;
+        const auto data=feedback.read_completed_bytes(feedback.size());
+        const bool record=profile_content_ && frame.submitted_serial>profile_after_ && frame.submitted_serial<=profile_cutoff_;
+        for (std::size_t i=0;i<completed_mips_.size();++i) {
+            std::uint32_t mask{};
+            std::memcpy(&mask,data.data()+i*sizeof(mask),sizeof(mask));
+#if NANE_EDITOR_ENABLED
+            if (mask && i/5<detail_by_record_.size() && detail_by_record_[i/5]!=UINT32_MAX) {
+                const auto& views=material_views_[detail_by_record_[i/5]];
+                const auto tex=views.textures[i%5==3 ? 4 : i%5==4 ? 3 : i%5];
+                if (tex!=UINT32_MAX && editor_texture_assets_[tex].tail.get()) {
+                    auto& asset=editor_texture_assets_[tex];
+                    unsigned base=asset.first_mip;
+                    // A prefix may have arrived while this frame was in flight.
+                    for (unsigned level=asset.initial_mip;level>base;--level)
+                        if (frame.submitted_serial<=asset.last_mip_frame[level]) {base=level;break;}
+                    const unsigned finer=std::bit_width((mask>>16U)&0x3fffU);
+                    if (finer && base==asset.first_mip) {
+                        if (asset.visible_stamp!=frame.submitted_serial) asset.requested_mip=base;
+                        asset.visible_stamp=static_cast<unsigned>(frame.submitted_serial);
+                        asset.requested_mip=std::min(asset.requested_mip,base-std::min(base,finer));
+                    }
+                    mask=(mask&0x80000000U)|((mask&0xffffU)<<base);
+                }
+            }
+#endif
+            if (record) completed_mips_[i]|=mask&0x8000ffffU;
+        }
+        frame.visibility.mip_pending=false;
+    }
     read_local_light_statistics(frame);
     read_exposure_state(frame);
 
@@ -12480,6 +12878,34 @@ bool VulkanRenderer::draw_frame(
     } else if (present != VK_SUCCESS) {
         VK_CHECK(present);
     }
+#if NANE_EDITOR_ENABLED
+    // Record every submitted direct draw. The bounded report waits for
+    // the fence of its final submission before confirming any such ranges.
+    if (profile_content_ && frame_serial_<=profile_cutoff_ && !gpu_visibility_active() &&
+        editor_scene_visible_ && authored_scene_enabled_ && mode_!=RunMode::instancing) {
+        for (const auto& draw:visible_model_draws_) {
+            auto& part=editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
+            if (draw.lod<model_lod_count && draw.index_count && draw.instance_count &&
+                draw.first_index==part.lod_first[draw.lod] && draw.index_count==part.lod_count[draw.lod])
+            {
+                const auto level=std::max<unsigned>(draw.lod,editor_model_assets_[draw.asset_index].entry_lod);
+                part.completed_lods|=1U<<level;
+                if (draw.uses_skinned_pool) part.skinned_levels|=1U<<level;
+            }
+        }
+    }
+    if ((!pending_detail_.empty() || !deferred_models_.empty()) && (!gpu_visibility_active() || gpu_visibility_bypassed_)) {
+        ++detail_revision_;
+        for (const auto& draw:gpu_visibility_active() ? editor_model_draws_ : visible_model_draws_)
+            if (draw.instance_count && draw.index_count) {
+                demand_material(editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index],draw,!gpu_visibility_active());
+                request_finer_model(draw.asset_index,draw.lod);
+            }
+    }
+    if (frame_serial_>1 && !cold_instances_.empty()) request_visible_geometry();
+    if (frame_serial_>1 && geometry_requested_) pump_geometry();
+    if (frame_serial_>1 && (detail_.index!=UINT32_MAX || !pending_detail_.empty())) pump_detail();
+#endif
     frame_index_ = (frame_index_ + 1U) % max_frames_in_flight;
     return true;
 }
@@ -12603,6 +13029,19 @@ void VulkanRenderer::read_gpu_timestamps(
         } else {
             VK_CHECK(exposure_result);
         }
+    }
+    timings.gpu_ssilvb_ms = 0.0;
+    if (frame.ssilvb_recorded) {
+        const auto status = vkGetQueryPoolResults(
+            context_->device(), frame.timestamp_queries, timestamp_ssilvb_begin, 2,
+            2 * sizeof(std::uint64_t), timestamps.data() + timestamp_ssilvb_begin,
+            sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
+        if (status == VK_SUCCESS)
+            timings.gpu_ssilvb_ms = elapsed(timestamp_ssilvb_begin, timestamp_ssilvb_end);
+        else if (status == VK_NOT_READY)
+            timings.gpu_ssilvb_ms = unavailable_timing_ms;
+        else
+            VK_CHECK(status);
     }
     timings.gpu_subsurface_ms = 0.0;
     if (frame.subsurface_was_enabled) {
@@ -12790,6 +13229,11 @@ void VulkanRenderer::record_commands(
     ImDrawData* const editor_draw_data
 #endif
 ) {
+    if (profile_content_ || detail_feedback_) {
+        auto& feedback=frames_[frame_index_].visibility;
+        feedback.shadow_groups=0;
+        std::ranges::fill(feedback.shadow_calls,0U);
+    }
     mesh_draws_ = mesh_terrain_draws_ = 0;
     static_batches_ = static_groups_ = hiz_dispatches_ = 0;
     const VkCommandBufferBeginInfo begin_info{
@@ -12797,6 +13241,20 @@ void VulkanRenderer::record_commands(
         .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
     };
     VK_CHECK(vkBeginCommandBuffer(command_buffer, &begin_info));
+    if (profile_mips_) {
+        auto& slot=frames_[frame_index_].visibility;
+        vkCmdFillBuffer(command_buffer,slot.mip_feedback.handle(),0,VK_WHOLE_SIZE,0);
+        const VkBufferMemoryBarrier2 clear{.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask=VK_PIPELINE_STAGE_2_TRANSFER_BIT,.srcAccessMask=VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            .dstAccessMask=VK_ACCESS_2_SHADER_STORAGE_READ_BIT|VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+            .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+            .buffer=slot.mip_feedback.handle(),.size=VK_WHOLE_SIZE};
+        const VkDependencyInfo dep{.sType=VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .bufferMemoryBarrierCount=1,.pBufferMemoryBarriers=&clear};
+        vkCmdPipelineBarrier2(command_buffer,&dep);
+        slot.mip_pending=true;
+    }
 
 #if NANE_EDITOR_ENABLED
     if (auto& shadows = frames_[frame_index_].spot_shadow) shadows->recorded = false;
@@ -12813,6 +13271,7 @@ void VulkanRenderer::record_commands(
     const DepthPrepass active_depth_prepass = depth_prepass_actual();
     auto& frame = frames_[frame_index_];
     frame.postprocess_was_enabled = false;
+    frame.ssilvb_recorded = false;
     frame.subsurface_was_enabled = false;
     frame.motion_blur_was_enabled = false;
     frame.hair_queries_recorded = false;
@@ -14166,7 +14625,10 @@ void VulkanRenderer::record_commands(
     const auto compact_volumes = counts.z ? compact_volume_count_ : 0U;
     const auto volume_count = fog_supported_ && mode_ == RunMode::scene
         ? compact_volumes + (scene_volumes_active() ? counts.x - counts.z : 0U) : 0U;
-    const bool sample_scene_depth = volume_count != 0U || clouds_active() || rain_active() || snow_active() || fog_active() || lens_active || scene_effects_active || weighted_transparency;
+    const bool ssilvb_active = ssilvb_trace_pipeline_ && lighting_settings_.ssilvb &&
+        lighting_settings_.voxel_gi && lighting_uniforms_.options.y > 0.5F &&
+        lighting_settings_.gi_strength > 0.F && mode_ == RunMode::scene;
+    const bool sample_scene_depth = ssilvb_active || volume_count != 0U || clouds_active() || rain_active() || snow_active() || fog_active() || lens_active || scene_effects_active || weighted_transparency;
     const bool motion_blur_active =
         motion_blur_mode_actual() != MotionBlurMode::off;
     const bool motion_blur_before_smaa =
@@ -14836,7 +15298,7 @@ void VulkanRenderer::record_commands(
         }
         if (indirect_snow) record_snow_cull(command_buffer, aa_resources, flakes);
         const bool has_color_depth_effects =
-            wboit_recorded || scene_effects_active || clouds_active() ||
+            ssilvb_active || wboit_recorded || scene_effects_active || clouds_active() ||
             volume_count != 0U || fog_active() || snow_active() || rain_active();
         if (subsurface_active) {
             record_subsurface(
@@ -14880,6 +15342,26 @@ void VulkanRenderer::record_commands(
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, wboit_composite_, {}, false, 3, 1, true);
         }
 #endif
+        if (ssilvb_active) {
+            // Finish WBOIT before reusing its per-slot target. Cloud/fog and AA overwrite
+            // this scratch only after the resolve reads it. Both passes use current HDR.
+            if (aa_resources.effects_open) {
+                vkCmdEndRendering(command_buffer);
+                aa_resources.effects_open = false;
+            }
+            frame.ssilvb_recorded = frame.timestamp_queries != VK_NULL_HANDLE;
+            if (frame.ssilvb_recorded)
+                vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                    frame.timestamp_queries, timestamp_ssilvb_begin);
+            const VkExtent2D half{(current_render_extent_.width + 1U) / 2U,
+                                  (current_render_extent_.height + 1U) / 2U};
+            record_depth_effect(command_buffer, aa_resources, half, ssilvb_trace_pipeline_, {}, false);
+            record_depth_effect(command_buffer, aa_resources, current_render_extent_, ssilvb_resolve_pipeline_,
+                {}, false, 3, 1, true);
+            if (frame.ssilvb_recorded)
+                vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                    frame.timestamp_queries, timestamp_ssilvb_end);
+        }
         // Pretrace into disjoint rectangles before opening the full-size
         // blend chain. WBOIT, when present, first resolves its accumulator
         // because it aliases this same scratch allocation.
@@ -15494,6 +15976,17 @@ void VulkanRenderer::record_frame_output(
 #endif
 ) {
     auto& frame = frames_[frame_index_];
+    if (profile_mips_) {
+        const VkBufferMemoryBarrier2 host{.sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+            .srcStageMask=VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT|VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+            .srcAccessMask=VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT|VK_ACCESS_2_TRANSFER_WRITE_BIT,
+            .dstStageMask=VK_PIPELINE_STAGE_2_HOST_BIT,.dstAccessMask=VK_ACCESS_2_HOST_READ_BIT,
+            .srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED,
+            .buffer=frame.visibility.mip_feedback.handle(),.size=VK_WHOLE_SIZE};
+        const VkDependencyInfo dep{.sType=VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .bufferMemoryBarrierCount=1,.pBufferMemoryBarriers=&host};
+        vkCmdPipelineBarrier2(command_buffer,&dep);
+    }
 #if NANE_EDITOR_ENABLED
     const bool editor_frame = editor_output_enabled_;
     if (editor_frame && !editor_draw_data) {

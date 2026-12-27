@@ -1,4 +1,5 @@
 #pragma once
+#include "local_storage.hpp"
 
 #include "audio_engine.hpp"
 #include "collision.hpp"
@@ -358,16 +359,19 @@ struct GameStateSnapshot {
     std::string custom_project_json{};
 };
 
+[[nodiscard]] bool save_game_state_file(const std::filesystem::path&,const GameStateSnapshot&,std::string&);
+[[nodiscard]] bool load_game_state_file(const std::filesystem::path&,GameStateSnapshot&,std::string&,
+                                         std::uint64_t maximum_file_bytes=16ULL*1024*1024);
 [[nodiscard]] bool save_game_state_file(
     const std::filesystem::path& path,
     const GameStateSnapshot& snapshot,
-    std::string& error);
+    std::string& error, SlotRevision* revision);
 
 [[nodiscard]] bool load_game_state_file(
     const std::filesystem::path& path,
     GameStateSnapshot& out_snapshot,
     std::string& error,
-    std::uint64_t maximum_file_bytes = 16ULL * 1024ULL * 1024ULL);
+    std::uint64_t maximum_file_bytes, SlotRevision* revision);
 
 struct RuntimeTransformSink {
     void* context = nullptr;

@@ -2,6 +2,32 @@
 
 Open a project from Nain Launcher, or run `scripts\run_editor_windows.cmd --project <game-directory>`. The editor and game load the startup scene and its assets from the same project. Save with **Ctrl+S**, open a scene with **Ctrl+O**, and undo or redo with **Ctrl+Z** and **Ctrl+Y**.
 
+## Content storage
+
+Existing installations continue to use V1 unless the project is migrated. Run the following commands from a Windows x64 SDK bin directory on a copy of a project. Close concurrent editors before switching the project manifest. The dry run reports the proposed changes without writing them.
+
+```powershell
+.\nane_content_cooker.exe --migrate-storage <project> --dry-run
+.\nane_content_cooker.exe --migrate-storage <project> --apply
+.\nane_content_cooker.exe --migrate-storage <project> --verify
+```
+
+Use `--resume` in place of `--apply` after an interruption. Use `--rollback <id>` with the migration ID from the report to restore the previous manifest. Check any slot conflicts before proceeding. The local save location is `saved/profiles/default/saves/`. When the new slot is absent, loading also checks the original slot under `assets/saves/`.
+
+In a Dev project, open **Assets → Storage**. Use **Ship preview** with the absolute folder of a trusted disposable export. **Run Ship snapshot** runs that exact game build in its own directory, including its own saves and caches. The host verifies the build ID again on entry. **Rules** edits `pack_rules.json`. **Validate and save** checks the file against the mounted snapshot. **Active chunks** shows the current plan. With the cooker, use `--prepare-storage <project>` for incremental preparation, `--storage-report <project>` for inspection and `--compact-ddc <project>` to copy live sections to new segments. Allow room for both generations until readers close the old files.
+
+Ship a copy to an empty directory for testing. A native game module that uses only SDK file services may declare `NANE_DECLARE_VFS_ONLY()` and select `"native_access": "vfs"`. Test the standalone game in addition to the headless startup check. Legacy modules that open their own project files need the compatibility payload.
+
+### Optional Windows profiling
+
+Compile diagnostic shaders with `python -B scripts/compile_content_profile.py <game>`. If the game has a custom surface, pass `--surface-source <shader-source-directory>`. Run `python -B scripts/profile_storage_windows.py <game> --profile-first-frame` to collect the first interactive frame. For other routes use `--profile-route --route <route.json>`. Each `--merge-trace <previous-result.json>` adds the sampled mip and LOD masks of a matching build and viewport.
+
+Use the same command with `--stream` on a Dev copy to compile runtime feedback under `assets/shaders/stream_mips`. Ship includes these variants. Supported devices request missing texture levels relative to the sampled view. Unavailable variants or unsupported devices use projected bounds. The capture variants belong to the local diagnostic cache.
+
+Use `--storage-report <game> --inventory` with the cooker to inspect available logical names. Run `python -B scripts/profile_storage_windows.py <game> --measure-route --route <route.json>` for a separate post-start interval. It closes 250 ms after the final input release. Run `python -B scripts/storage_chunk_report.py <sample1.json> <sample2.json> ...` with the saved launch and route reports of the same build. The report groups readings by logical chunk, counts one vote per ID and reports overhead, unassigned ranges and memory-only activations separately.
+
+To test the plan, copy the output field `startup_trace` into `profiles.desktop.startup_trace` of a separate Dev copy and rebuild. `--defer-unseen` and `--stream-geometry` are experimental and opt in to additional deferral. Include every supported entry point and check first-frame quality, movement and teleports against the full build. A different resolution or content fingerprint disables the recorded selections. Use a separate run without profiling shaders to measure timing and compare images.
+
 ## Workspace
 
 The editor saves the workspace in the project's `imgui.ini` during use and on exit. **Window** reopens a closed panel. **Window → Reset editor layout** restores the default panel set and docking layout. It keeps the Material Editor open if it has unsaved changes.
@@ -18,7 +44,7 @@ Older layouts record docking without visibility. On the first launch, previously
 
 Set `NANE_PROFILE_STARTUP=1` before launching the editor or game to print elapsed milliseconds from process entry through the first successful presentation to stderr. The renderer reports device setup, scene resources and pipeline preparation. The first draw of a newly used material or render pass can require driver compilation.
 
-On Windows the editor and games share a per-adapter Vulkan pipeline cache in `%LOCALAPPDATA%\nane\cache\vulkan`. The renderer checks the driver UUID when loading it. Existing project-local `pipeline_cache.bin` files can seed the cache. For an isolated measurement, set `NANE_PIPELINE_CACHE_DIR` to a new directory and use an empty working directory. The GPU driver and the operating system also maintain caches independently.
+On Windows the editor and game use the project-local .nane/cache/vulkan directory. Cache entries are checked against the device and driver UUID. A read-only project can run without cache persistence. The GPU driver and the operating system also maintain caches independently.
 
 For a renderer comparison, set one of these environment variables to `0` before launch. Unset it to restore automatic selection. Keep the same scene, camera path, resolution, present mode and anti-aliasing settings across runs.
 

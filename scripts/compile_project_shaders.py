@@ -35,6 +35,79 @@ def local(root, relative):
     return path
 
 
+def shader_manifest(project):
+    binary = local(project, "assets/shaders/stages.nane")
+    if binary.is_file() or local(project, "assets/store.nane").is_dir():
+        return binary
+    return local(project, "assets/shaders/stages.json")
+
+
+def decode_manifest(path, data):
+    if len(data) > 256 * 1024:
+        raise ValueError("Shader manifest exceeds 256 KiB")
+    if path.suffix != ".nane":
+        return json.loads(data, object_pairs_hook=unique)
+    if len(data) < 14 or data[:8] != b"NANESHD1":
+        raise ValueError("Invalid shader index header")
+    stages, programs, tones = struct.unpack_from("<HHH", data, 8)
+    if stages > 1024 or programs > 16384 or tones > 256:
+        raise ValueError("Invalid shader index counts")
+    offset = 14
+
+    def number():
+        nonlocal offset
+        if offset + 2 > len(data):
+            raise ValueError("Truncated shader index")
+        value, = struct.unpack_from("<H", data, offset)
+        offset += 2
+        return value
+
+    def token():
+        nonlocal offset
+        length = number()
+        if not 0 < length <= 512 or offset + length > len(data):
+            raise ValueError("Invalid shader index string")
+        offset += length
+        return data[offset - length:offset].decode("utf-8")
+
+    result = {"version": 1, "stages": unique((token(), token()) for _ in range(stages))}
+    if programs:
+        result["programs"] = [number() for _ in range(programs)]
+    if tones:
+        result["tone_mappers"] = [token() for _ in range(tones)]
+    if offset != len(data):
+        raise ValueError("Trailing shader index bytes")
+    return result
+
+
+def encode_manifest(path, data):
+    if path.suffix != ".nane":
+        return (json.dumps(data, indent=2) + "\n").encode()
+    stages = data["stages"]
+    programs, tones = data.get("programs", []), data.get("tone_mappers", [])
+    if len(stages) > 1024 or len(programs) > 16384 or len(tones) > 256:
+        raise ValueError("Invalid shader index counts")
+    result = bytearray(struct.pack("<8sHHH", b"NANESHD1", len(stages), len(programs), len(tones)))
+
+    def token(text):
+        raw = text.encode("utf-8")
+        if not 0 < len(raw) <= 512:
+            raise ValueError("Invalid shader index string")
+        result.extend(struct.pack("<H", len(raw)))
+        result.extend(raw)
+
+    for key, value in sorted(stages.items()):
+        token(key)
+        token(value)
+    for index in programs:
+        result.extend(struct.pack("<H", index))
+    for name in tones:
+        token(name)
+    if len(result) > 256 * 1024:
+        raise ValueError("Shader index exceeds 256 KiB")
+    return bytes(result)
+
+
 def tool(name):
     executable = shutil.which(name)
     if not executable and "VULKAN_SDK" in os.environ:
@@ -90,13 +163,23 @@ PROGRAM_STAGE = re.compile(
     r"(editor_model(?:_aa)?)(?:_(transparent|wboit|equal|opaque))?(_sss)?\.frag\.spv$")
 
 
-def material_slots(project):
-    path = local(project, "assets/config/bindings.json")
-    if not path.is_file():
-        return {}
-    if path.stat().st_size > 4 * 1024 * 1024:
-        raise ValueError("Project bindings exceed 4 MiB")
-    doc = json.loads(path.read_bytes(), object_pairs_hook=unique)
+def material_slots(project, engine=None):
+    if local(project, "assets/store.nane").is_dir():
+        engine = engine or Path(__file__).resolve().parents[1]
+        tool_name = "nane_content_cooker.exe" if os.name == "nt" else "nane_content_cooker"
+        locations = ("bin", "build/windows-release/bin", "build/windows-debug/bin", "build/linux-release/bin")
+        cooker = next((engine / folder / tool_name for folder in locations
+                       if (engine / folder / tool_name).is_file()), None)
+        if cooker is None:
+            raise ValueError("The engine content cooker is required for binary project bindings")
+        doc = json.loads(subprocess.check_output([cooker, "--shader-slots", project]), object_pairs_hook=unique)
+    else:
+        path = local(project, "assets/config/bindings.json")
+        if not path.is_file():
+            return {}
+        if path.stat().st_size > 4 * 1024 * 1024:
+            raise ValueError("Project bindings exceed 4 MiB")
+        doc = json.loads(path.read_bytes(), object_pairs_hook=unique)
     if (not isinstance(doc, dict) or type(doc.get("version")) is not int or doc["version"] != 1
             or not isinstance(doc.get("slots"), dict) or len(doc["slots"]) > 16384):
         raise ValueError("Expected version 1 project bindings with a slots object")
@@ -260,11 +343,11 @@ def run(args):
     stock = next((p for p in (engine / "bin/shaders", shared / "spv") if p.is_dir()), None)
     if stock is None or not shared.is_dir():
         raise ValueError(f"Missing shader SDK in {engine}")
-    manifest = local(project, "assets/shaders/stages.json")
+    manifest = shader_manifest(project)
     before = manifest.read_bytes() if manifest.is_file() else None
     if before is not None and len(before)>256*1024:
         raise ValueError("Shader manifest exceeds 256 KiB")
-    data = json.loads(before, object_pairs_hook=unique) if before is not None else {"version": 1, "stages": {}}
+    data = decode_manifest(manifest,before) if before is not None else {"version": 1, "stages": {}}
     if (not isinstance(data, dict) or set(data) - {"programs", "tone_mappers"} != {"version", "stages"}
             or type(data["version"]) is not int or data["version"] != 1 or not isinstance(data["stages"], dict)):
         raise ValueError("Expected version 1 and stages object")
@@ -304,7 +387,7 @@ def run(args):
             print(f"{key} -> {stages[key]}" if key in stages else key)
         return
     if args.check:
-        if declared != list(material_slots(project)):
+        if declared != list(material_slots(project, engine)):
             raise ValueError("The compiled material programs do not match the catalog. Rebuild the project shaders.")
         if declared and "editor_model.frag.spv" not in stages:
             config = local(project, "project.naneproject.json")
@@ -312,7 +395,7 @@ def run(args):
                 raise ValueError("Material programs require model stage overrides or a custom surface family")
     slots = {}
     if args.materials:
-        slots = material_slots(project)
+        slots = material_slots(project, engine)
         select_materials(project, stock, stages, slots)
         if slots:
             data["programs"] = list(slots)
@@ -328,7 +411,7 @@ def run(args):
         del stages[args.unbind]
         if manifest.read_bytes() != before:
             raise ValueError("Shader manifest changed. Retry.")
-        save(manifest, (json.dumps(data, indent=2) + "\n").encode())
+        save(manifest, encode_manifest(manifest,data))
         print(f"Removed mapping for {args.unbind}. Project sources and binaries were preserved.")
         return
     if args.bind:
@@ -338,7 +421,7 @@ def run(args):
         stages[key] = source + ".spv"
     if (not stages and not args.check and not args.materials and not args.clear_tone_mappers) or len(stages)>1024 or (args.only and args.only not in stages):
         raise ValueError("Missing, empty or invalid stage selection")
-    updated = (json.dumps(data, indent=2) + "\n").encode()
+    updated = encode_manifest(manifest,data)
     if (args.bind or args.materials or args.tone_mappers) and len(updated)>256*1024:
         raise ValueError("Updated manifest would exceed 256 KiB")
     work = {}
@@ -372,7 +455,7 @@ def run(args):
             tone_work[output] = key
             continue
         if owned and not args.materials and not checked_programs:
-            if declared != list(material_slots(project)):
+            if declared != list(material_slots(project, engine)):
                 raise ValueError("Material bindings changed. Rebuild using --materials.")
             checked_programs = True
         if owned and not args.check:
@@ -401,7 +484,7 @@ def run(args):
         completed = []
         if programs:
             if not args.materials:
-                slots = material_slots(project)
+                slots = material_slots(project, engine)
                 if not slots:
                     raise ValueError("Missing shader slots. Use --materials to detach the material library.")
             # A lost source must never silently replace a working program with a starter.
@@ -431,7 +514,7 @@ def run(args):
             completed.append((output, target, source, candidate if create else None))
         if tone_work and sources != tone_sources(project):
             raise ValueError("Tone mapper sources changed during compilation. Retry.")
-        if (programs or args.materials) and slots != material_slots(project):
+        if (programs or args.materials) and slots != material_slots(project, engine):
             raise ValueError("Material slots changed during compilation. Retry.")
         if (manifest.read_bytes() if manifest.exists() else None) != before:
             raise ValueError("Shader manifest changed during compilation. Retry.")

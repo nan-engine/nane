@@ -1,4 +1,5 @@
 #include "asset_pak.hpp"
+#include "asset_vfs.hpp"
 #include "native_asset_path.hpp"
 
 #include <algorithm>
@@ -689,6 +690,8 @@ struct PakCacheState {
     std::mutex open_mutex{};
     std::mutex cache_mutex{};
     std::vector<CachedPakRecord> entries{};
+    // Non-owning bridge for legacy path consumers. Sessions own immutable snapshots.
+    std::map<std::string, std::weak_ptr<AssetVfs>> mounts;
     std::uint64_t access_seq = 0U;
     std::atomic<std::size_t> cached_count{0U};
     std::atomic<std::size_t> high_water{0U};
@@ -706,28 +709,6 @@ void update_cache_counters_locked(PakCacheState& state) noexcept {
         state.high_water.load(std::memory_order_relaxed);
     if (count > prev_hw) {
         state.high_water.store(count, std::memory_order_release);
-    }
-}
-
-void evict_matching_key(
-    PakCacheState& state,
-    const std::string_view root_key) {
-    if (root_key.empty() ||
-        state.cached_count.load(std::memory_order_seq_cst) == 0U) {
-        return;
-    }
-    std::vector<std::shared_ptr<const PakArchive>> dropped;
-    {
-        std::scoped_lock lock(state.open_mutex, state.cache_mutex);
-        for (auto it = state.entries.begin(); it != state.entries.end();) {
-            if (it->root_key == root_key) {
-                dropped.push_back(std::move(it->archive));
-                it = state.entries.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        update_cache_counters_locked(state);
     }
 }
 
@@ -785,23 +766,6 @@ void evict_matching_key(
     return true;
 }
 
-[[nodiscard]] std::shared_ptr<const PakArchive> lookup_cached_locked(
-    PakCacheState& state,
-    const std::string_view root_key,
-    const std::uintmax_t file_size,
-    const std::filesystem::file_time_type mtime) noexcept {
-    for (auto& entry : state.entries) {
-        if (entry.root_key == root_key &&
-            entry.file_size == file_size &&
-            entry.last_write_time == mtime &&
-            entry.archive != nullptr) {
-            entry.last_used_seq = ++state.access_seq;
-            return entry.archive;
-        }
-    }
-    return nullptr;
-}
-
 [[nodiscard]] std::shared_ptr<const PakArchive> acquire_cached_archive(
     const std::filesystem::path& canonical_asset_root,
     AssetPakReadStatus& out_status,
@@ -816,60 +780,25 @@ void evict_matching_key(
     const std::string root_key = normalize_root_key(canonical_asset_root);
     PakCacheState& state = pak_cache_state();
 
-    std::uintmax_t disk_size = 0U;
+    // Mounted V1 archives are immutable. Publication explicitly invalidates the
+    // mount. Keep existing readers alive across replacement by shared ownership.
+    auto cached = [&]() -> std::shared_ptr<const PakArchive> {
+        std::lock_guard lock(state.cache_mutex);
+        for (auto& entry : state.entries) {
+            if (entry.root_key == root_key) {
+                entry.last_used_seq = ++state.access_seq;
+                out_status = AssetPakReadStatus::ok;
+                return entry.archive;
+            }
+        }
+        return {};
+    };
+    if (auto hit = cached()) return hit;
+    std::lock_guard open_lock(state.open_mutex);
+    if (auto hit = cached()) return hit;
+    std::uintmax_t disk_size = 0;
     std::filesystem::file_time_type disk_mtime{};
-    if (!stat_pak_file(pak_path, disk_size, disk_mtime, out_status, out_error)) {
-        evict_matching_key(state, root_key);
-        return nullptr;
-    }
-
-    // Fast path: cache hit only holds cache_mutex long enough to copy the
-    // shared_ptr; actual index search and file reads happen lock-free.
-    {
-        std::lock_guard<std::mutex> cache_lock(state.cache_mutex);
-        if (auto hit = lookup_cached_locked(
-                state, root_key, disk_size, disk_mtime)) {
-            out_status = AssetPakReadStatus::ok;
-            return hit;
-        }
-    }
-
-    std::lock_guard<std::mutex> open_lock(state.open_mutex);
-    if (!stat_pak_file(pak_path, disk_size, disk_mtime, out_status, out_error)) {
-        std::vector<std::shared_ptr<const PakArchive>> dropped;
-        {
-            std::lock_guard<std::mutex> cache_lock(state.cache_mutex);
-            for (auto it = state.entries.begin(); it != state.entries.end();) {
-                if (it->root_key == root_key) {
-                    dropped.push_back(std::move(it->archive));
-                    it = state.entries.erase(it);
-                } else {
-                    ++it;
-                }
-            }
-            update_cache_counters_locked(state);
-        }
-        return nullptr;
-    }
-
-    std::shared_ptr<const PakArchive> stale_drop;
-    {
-        std::lock_guard<std::mutex> cache_lock(state.cache_mutex);
-        if (auto hit = lookup_cached_locked(
-                state, root_key, disk_size, disk_mtime)) {
-            out_status = AssetPakReadStatus::ok;
-            return hit;
-        }
-        for (auto it = state.entries.begin(); it != state.entries.end(); ++it) {
-            if (it->root_key == root_key) {
-                stale_drop = std::move(it->archive);
-                state.entries.erase(it);
-                update_cache_counters_locked(state);
-                break;
-            }
-        }
-    }
-    stale_drop.reset();
+    if (!stat_pak_file(pak_path, disk_size, disk_mtime, out_status, out_error)) return {};
 
     auto opened = open_and_validate_archive(
         pak_path, disk_size, out_status, out_error);
@@ -1118,9 +1047,46 @@ bool AssetPakWriter::write_to_file(
     return true;
 }
 
+namespace { thread_local unsigned authoring_depth{}; }
+AuthoringReads::AuthoringReads() noexcept { ++authoring_depth; }
+AuthoringReads::~AuthoringReads() noexcept { --authoring_depth; }
+std::shared_ptr<AssetVfs> mounted_assets(const std::filesystem::path& root) {
+    if (authoring_depth) return {};
+    auto& state = pak_cache_state();
+    const auto key = normalize_root_key(root);
+    std::lock_guard lock(state.cache_mutex);
+    auto it = state.mounts.find(key);
+    return it == state.mounts.end() ? nullptr : it->second.lock();
+}
+
+void publish_assets(const std::filesystem::path& root, const std::shared_ptr<AssetVfs>& view) {
+    auto& state = pak_cache_state();
+    const auto key = normalize_root_key(root);
+    std::lock_guard lock(state.cache_mutex);
+    std::erase_if(state.mounts, [](const auto& item) { return item.second.expired(); });
+    if (!state.mounts.contains(key) && state.mounts.size() >= asset_pak_max_cached_archives)
+        throw std::runtime_error("Content mount capacity reached");
+    state.mounts[key] = view;
+}
+
+void index_v1(const std::filesystem::path& root, AssetIndex& index) {
+    AssetPakReadStatus status{};
+    std::string error;
+    if (auto archive = acquire_cached_archive(root, status, &error)) {
+        for (const auto& entry : archive->entries) {
+            auto& asset = index.assets[entry.path];
+            asset.kind = "file";
+            asset.size = entry.size;
+            asset.blocks.push_back({0, entry.offset, entry.size, 0, 0});
+        }
+    } else if (status != AssetPakReadStatus::not_found) throw std::runtime_error(error);
+}
+
 bool asset_pak_contains(
     const std::filesystem::path& canonical_asset_root,
     const std::string_view normalized_relative_path) {
+    if (auto view = mounted_assets(canonical_asset_root))
+        return view->lookup(normalized_relative_path) != nullptr;
     if (canonical_asset_root.empty() ||
         !is_valid_pak_entry_path(normalized_relative_path)) {
         return false;
@@ -1143,6 +1109,21 @@ AssetPakReadStatus try_read_asset_pak_file(
     out_bytes.clear();
     if (out_error != nullptr) {
         out_error->clear();
+    }
+
+    if (auto view = mounted_assets(canonical_asset_root)) {
+        const auto* entry = view->lookup(normalized_relative_path);
+        if (!entry || entry->size > maximum_bytes) {
+            set_error(out_error, entry ? "V2 asset exceeds byte limit" : "Missing V2 entry: " + std::string(normalized_relative_path));
+            return entry ? AssetPakReadStatus::file_too_large : AssetPakReadStatus::invalid_archive;
+        }
+        try {
+            out_bytes = view->read_all(*entry, maximum_bytes);
+            return AssetPakReadStatus::ok;
+        } catch (const std::exception& e) {
+            set_error(out_error, e.what());
+            return AssetPakReadStatus::io_error;
+        }
     }
 
     AssetPakReadStatus status = AssetPakReadStatus::not_found;

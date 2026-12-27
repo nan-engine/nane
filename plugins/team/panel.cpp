@@ -513,6 +513,9 @@ Session create(const wchar_t* root) noexcept {
         return Session(nullptr, release);
     }
 }
+void bind_storage(Panel& p, const CanvasStorage& storage) noexcept {
+    p.store.canvases = storage;
+}
 std::span<const Pin> pins(Panel& p) noexcept {
     if (!p.initialized) {
         p.initialized = true;

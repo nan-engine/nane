@@ -531,6 +531,8 @@ public:
     [[nodiscard]] std::uint32_t spom_material_count() const noexcept {
         return spom_material_count_;
     }
+    [[nodiscard]] bool update_play_scene(const SceneDocument&,const SceneRenderView&,
+        const std::filesystem::path&,std::string&);
     [[nodiscard]] bool update_editor_scene(
         const SceneRenderView& view,
         const std::filesystem::path& asset_root,
@@ -646,6 +648,9 @@ public:
         return editor_texture_gpu_bytes_;
     }
     using RenderedNodeDiagnostics = Renderer::RenderedNodeDiagnostics;
+    void begin_content_profile();
+    void freeze_content_profile();
+    [[nodiscard]] Renderer::ContentCoverage confirm_content(AssetVfs&) const;
     [[nodiscard]] std::vector<Renderer::ModelLodDraw> visible_model_lods(bool skinned_only) const;
     [[nodiscard]] RenderedNodeDiagnostics inspect_rendered_node(SceneNodeId id) const noexcept;
     [[nodiscard]] std::uint64_t runtime_transform_revision() const noexcept {
@@ -733,6 +738,7 @@ private:
         Bounds bounds;
     };
     struct EditorModelSubmesh {
+        std::uint32_t completed_lods{},skinned_levels{};
         std::uint32_t coverage = 0U;
         bool emissive = false;
         std::uint64_t weather_cells = ~std::uint64_t{};
@@ -746,7 +752,7 @@ private:
         std::uint32_t spot_first = 0U, spot_count = 0U;
         bool closed_shadow_shell = false;
         bool default_bindings = false;
-        std::array<unsigned,4> sampled_maps{};
+        std::array<unsigned,5> sampled_maps{};
         unsigned material_record = 0;
         // Rest-pose center and radius for distance LOD, independent of animated culling bounds.
         glm::vec4 lod_sphere{};
@@ -771,6 +777,10 @@ private:
         return std::min<std::size_t>(65536,model.indices.size()/5);
     }
     struct EditorModelAsset {
+        unsigned entry_lod{},requested_lod{UINT32_MAX};
+        std::string profile_source;
+        bool finer_requested{},promoting{},profile_collider{};
+        std::vector<std::uint32_t> profile_indices;
         ImpostorType preferred_impostor = ImpostorType::off;
         bool active_card = false;
         std::string relative_path{};
@@ -830,6 +840,8 @@ private:
     };
     [[nodiscard]] static bool weather_eligible(const EditorModelDraw& draw,
                                                const EditorModelSubmesh& mesh) noexcept;
+    void trace_shadow(FrameContext&,std::uint32_t draw,std::uint32_t first,
+                      std::uint32_t count,std::uint32_t instances) noexcept;
     void push_spom(VkCommandBuffer command, const EditorModelDraw& draw) const;
     bool record_tressfx_fibers(VkCommandBuffer command, GraphicsPipeline& pipeline,
                                const EditorModelDraw& draw, VkExtent2D extent, float distance_sq);
@@ -841,10 +853,17 @@ private:
                                    VkShaderModule fragment, VkShaderModule edge_vertex, bool model);
 
     struct EditorTextureAsset {
+        unsigned first_mip{},initial_mip{},requested_mip{};
+        // Last submission that could sample each resident prefix.
+        std::array<std::uint32_t,16> last_mip_frame{};
+        TextureMipSource deferred;
+        std::uint32_t visible_stamp=UINT32_MAX;
         glm::vec3 average_linear{1};
         TextureAlphaDistribution alpha_distribution{};
         std::string relative_path{};
         GpuTexture texture{};
+        DeviceObject<VkImageView> tail;
+        std::vector<DeviceObject<VkImageView>> partial;
         CookedTextureSemantic semantic =
             CookedTextureSemantic::unspecified;
         CookedTextureColorSpace color_space =
@@ -852,6 +871,40 @@ private:
         VkDeviceSize gpu_bytes = 0U;
         bool impostor = false;
     };
+    struct DetailQueue {
+        enum Phase { idle,reading,ready,error,stop };
+        std::atomic<Phase> phase{idle};
+        const AssetVfs* mount{}; // observer, texture cache owns the mount until stop_detail()
+        const ContentEntry* source{};
+        std::size_t length{},offset{};
+        unsigned index=UINT32_MAX,target{};
+        std::vector<std::uint8_t> buffer;
+        UploadBatch upload;
+        std::jthread worker;
+        void start(VulkanContext&);
+        void shutdown() noexcept;
+        ~DetailQueue() noexcept { shutdown(); }
+    } detail_;
+    struct MaterialViews {
+        VkDescriptorSet tail{},full{};
+        std::array<unsigned,5> textures{};
+        std::array<VkDescriptorSet,max_frames_in_flight> versions{};
+        unsigned cursor{};
+        float startup_pixels{},startup_radius{};
+        std::uint32_t initial_revision=UINT32_MAX;
+        glm::vec3 initial_eye{},initial_direction{};
+    };
+    std::vector<MaterialViews> material_views_;
+    std::vector<unsigned> pending_detail_;
+    std::vector<unsigned> detail_by_record_;
+    bool detail_feedback_{},geometry_requested_{};
+    std::uint32_t detail_revision_{};
+    void demand_material(const EditorModelSubmesh&,const EditorModelDraw&,bool compacted);
+    void prepare_tail_binding(VkDescriptorSet&, const std::array<unsigned,5>&);
+    void bind_resident(const MaterialViews&,VkDescriptorSet);
+    void publish_detail();
+    void pump_detail();
+    void stop_detail() noexcept;
 #endif
 
     void create_lighting_resources();
@@ -1006,7 +1059,7 @@ private:
         std::span<const std::byte> pixels,
         std::uint32_t bytes_per_pixel,
         std::string_view debug_name,
-        std::span<const std::size_t> precomputed_mip_offsets = {});
+        std::span<const std::size_t> precomputed_mip_offsets = {}, unsigned base_level=0);
     void update_frame_uniform(
         FrameContext& frame,
         const glm::mat4& view_matrix, SpotShadowSelector spot_selector);
@@ -1100,6 +1153,8 @@ private:
     Thunderstorm thunderstorm_{};
     GpuTexture cloud_noise_{};
     std::array<GpuTexture, 3> snow_maps_{};
+    GpuTexture profile_footprint_{};
+    std::array<std::string,3> surface_map_paths_{};
     std::array<GpuTexture, 2> cloud_density_caches_{}, cloud_shadow_caches_{};
     GpuTexture spot_fallback_texture_{};
     struct BgCloudState {
@@ -1142,6 +1197,9 @@ private:
     bool directional_shadows_occluded_by_clouds_ = false;
     void record_cloud_cache(VkCommandBuffer command, FrameContext& frame);
     GraphicsPipeline* cloud_pipeline_{};
+    DeviceObject<VkPipelineLayout> ssilvb_layout_{};
+    GraphicsPipeline* ssilvb_trace_pipeline_{};
+    GraphicsPipeline* ssilvb_resolve_pipeline_{};
     GraphicsPipeline* cloud_trace_pipeline_{};
     GraphicsPipeline* cloud_resolve_pipeline_{};
     GraphicsPipeline* rain_pipeline_{};
@@ -1692,7 +1750,7 @@ private:
     bool scene_impostors_fit_ = true;
     std::uint64_t impostor_atlas_bytes_ = 0;
     [[nodiscard]] bool build_editor_scene(const SceneRenderView& view, const std::filesystem::path& asset_root,
-                                          std::string& error, bool include_impostors);
+                                          std::string& error, bool include_impostors,const SceneDocument* scene=nullptr);
     DeviceObject<VkDescriptorSetLayout> cluster_layout_;
     DeviceObject<VkDescriptorPool> cluster_pool_;
     std::array<DeviceObject<VkPipelineLayout>, 2> cluster_pipeline_layouts_;
@@ -1730,6 +1788,9 @@ private:
     std::vector<VkBufferCopy> record_copies_;
     std::uint64_t gpu_scene_revision_ = 1, gpu_packet_revision_ = 0;
     std::uint64_t gpu_visibility_revision_ = 1;
+    bool profile_content_ = false, profile_mips_ = false, stream_mips_ = false;
+    std::uint32_t profile_cutoff_{UINT32_MAX},profile_completed_{},profile_after_{};
+    std::vector<std::uint32_t> completed_mips_;
     bool gpu_visibility_active_ = false, reset_lod_history_ = true;
     bool gpu_visibility_bypassed_ = false;
     DeviceObject<VkDescriptorSetLayout> shadow_visibility_layout_;
@@ -1772,8 +1833,26 @@ private:
         std::filesystem::path root;
         std::string path, error;
         bool queued = false, done = false;
+        unsigned requested_lod{};
     };
     std::vector<AssetRequest> asset_requests_;
+    struct ColdInstance {
+        TransformRows initial;
+        Bounds local;
+        SceneNodeId id{};
+        unsigned request{};
+        unsigned initial_visibility=UINT32_MAX;
+        glm::vec3 initial_camera{},initial_direction{};
+    };
+    struct ColdModel { AssetRequest request; std::string key; bool queued{}; };
+    std::vector<ColdModel> cold_models_;
+    std::vector<ColdInstance> cold_instances_;
+    void select_cold_groups(const SceneDocument&,const SceneRenderView&,const std::filesystem::path&);
+    void request_visible_geometry();
+    std::vector<AssetRequest> deferred_models_;
+    void request_finer_model(unsigned asset,unsigned lod) noexcept;
+    void promote_model(unsigned completed);
+    void pump_geometry();
     std::optional<std::uint32_t> uploading_model_;
     std::optional<std::size_t> uploading_request_;
     std::size_t asset_requests_pending_ = 0;

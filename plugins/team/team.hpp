@@ -10,6 +10,7 @@
 // No borrowed pointers survive a frame. Session destruction runs in its own DLL.
 namespace nane::team {
 struct Panel;
+struct CanvasStorage;
 using Session = std::unique_ptr<Panel, void (*)(Panel*)>;
 enum class Action {
     none,
@@ -71,6 +72,9 @@ struct Service {
     int (*command)(const wchar_t* project, int argc, const wchar_t* const* argv) noexcept;
     // Borrowed until the next edit or refresh on this session.
     std::span<const Pin> (*pins)(Panel&) noexcept;
+    // The host provides functions whose lifetime covers the session. Standard
+    // plugin DLLs must not import symbols from the engine that loads them.
+    void (*bind_storage)(Panel&, const CanvasStorage&) noexcept;
 };
 inline const Service* lookup(NaneServices services) noexcept {
     const auto* api = nane_service<Service>(services, "nane.team");

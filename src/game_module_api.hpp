@@ -197,6 +197,10 @@ private:
 #define NANE_GAME_MODULE_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
+// Explicit author assertion, checked before configuring a VFS-only module.
+// This is separate from the C++ ABI so existing DLLs keep their compatibility mode.
+#define NANE_DECLARE_VFS_ONLY() NANE_GAME_MODULE_EXPORT void nane_vfs_only_v1() noexcept {}
+
 #define NANE_DEFINE_GAME_MODULE(GameClass, ModuleNameLiteral)                  \
     namespace {                                                               \
     inline ::nane::GameModuleRegistry<GameClass>& nane_game_module_registry() { \

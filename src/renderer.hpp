@@ -33,6 +33,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <map>
 #include <string_view>
 #include <memory>
 #include <vector>
@@ -46,6 +47,7 @@
 struct ImDrawData;
 
 namespace nane {
+class AssetVfs;
 
 struct ScreenshotCapture {
     std::vector<std::uint8_t> rgba;
@@ -309,6 +311,8 @@ public:
     [[nodiscard]] std::uint32_t tessellated_material_count() const noexcept;
     [[nodiscard]] bool spom_supported() const noexcept;
     [[nodiscard]] std::uint32_t spom_material_count() const noexcept;
+    [[nodiscard]] bool update_play_scene(const SceneDocument&,const SceneRenderView&,
+        const std::filesystem::path&,std::string&);
     [[nodiscard]] bool update_editor_scene(
         const SceneRenderView& view,
         const std::filesystem::path& asset_root,
@@ -371,6 +375,16 @@ public:
     [[nodiscard]] std::size_t resident_editor_texture_count() const noexcept;
     [[nodiscard]] std::uint64_t editor_model_gpu_bytes() const noexcept;
     [[nodiscard]] std::uint64_t editor_texture_gpu_bytes() const noexcept;
+    struct ContentCoverage {
+        // Diagnostic variant only. Bit 31 marks samples with an unknown footprint.
+        std::map<std::string,std::uint32_t> texture_levels, model_levels;
+        std::array<std::uint32_t, model_lod_count> lod_draws{};
+        std::uint64_t indices{}, vertices{}, materials{}, sampled_mips{};
+        std::uint32_t cutoff{}, completed{};
+    };
+    void begin_content_profile();
+    void freeze_content_profile();
+    [[nodiscard]] ContentCoverage confirm_content(AssetVfs&) const;
     struct ModelLodDraw {
         SceneNodeId node;
         std::string_view material;

@@ -61,6 +61,15 @@ void visit_filtered_texture_mips(const CookedTextureAsset& base, float alpha_cut
     CookedTextureAsset& asset,
     std::string& out_error);
 
+[[nodiscard]] bool decode_nanetex_bytes(
+    std::span<const std::uint8_t>, CookedTexturePixelFormat, const CookedTextureLoadOptions&,
+    CookedTextureAsset&,std::string&,std::optional<TextureAlphaDistribution>& prepared_alpha);
+
+[[nodiscard]] bool decode_nanetex_header(
+    std::span<const std::uint8_t>,std::uint64_t total,CookedTexturePixelFormat,
+    const CookedTextureLoadOptions&,CookedTextureAsset&,std::string&,
+    std::optional<TextureAlphaDistribution>&);
+
 /// Decodes mip 0 of a block-compressed `CookedTextureAsset` into tightly packed RGBA8 pixels.
 [[nodiscard]] bool decode_bc_mip0_to_rgba8(
     const CookedTextureAsset& texture,

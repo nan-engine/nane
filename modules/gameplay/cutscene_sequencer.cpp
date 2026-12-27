@@ -1,3 +1,5 @@
+#include "asset_vfs.hpp"
+#include "metadata_io.hpp"
 #include "cutscene_sequencer.hpp"
 
 #include <nlohmann/json.hpp>
@@ -1071,10 +1073,11 @@ std::string make_default_cutscene_relative_path(
     return "cutscenes/" + slug + ".naneseq.json";
 }
 
-bool serialize_cutscene_sequence_json(
+static bool encode_cutscene_sequence(
     const CutsceneSequence& sequence,
     std::string& out_json,
-    std::string& error) {
+    std::string& error,
+    const std::filesystem::path& binary_target) {
     out_json.clear();
     error.clear();
     if (!valid_cutscene_sequence(sequence)) {
@@ -1239,6 +1242,11 @@ bool serialize_cutscene_sequence_json(
             {"subtitles", std::move(subtitles_json)},
             {"event_keys", std::move(events_json)},
         };
+        if (!binary_target.empty()) {
+            const auto saved = metadata_io::save(binary_target,root,maximum_cutscene_file_bytes,error);
+            if (!saved) error = "The project store is no longer available.";
+            return saved.value_or(false);
+        }
         out_json = root.dump(2) + "\n";
         if (out_json.size() > maximum_cutscene_file_bytes) {
             out_json.clear();
@@ -1253,10 +1261,27 @@ bool serialize_cutscene_sequence_json(
     }
 }
 
+bool serialize_cutscene_sequence_json(
+    const CutsceneSequence& sequence,
+    std::string& out_json,
+    std::string& error) {
+    return encode_cutscene_sequence(sequence,out_json,error,{});
+}
+
+static bool parse_cutscene_sequence_document(
+    const std::string_view json_text,
+    CutsceneSequence& out_sequence,
+    std::string& error,bool prepared);
 bool parse_cutscene_sequence_json(
     const std::string_view json_text,
     CutsceneSequence& out_sequence,
     std::string& error) {
+    return parse_cutscene_sequence_document(json_text,out_sequence,error,false);
+}
+static bool parse_cutscene_sequence_document(
+    const std::string_view json_text,
+    CutsceneSequence& out_sequence,
+    std::string& error,bool prepared) {
     out_sequence = {};
     error.clear();
     if (json_text.empty() || json_text.size() > maximum_cutscene_file_bytes) {
@@ -1264,7 +1289,7 @@ bool parse_cutscene_sequence_json(
         return false;
     }
     try {
-        const Json root = Json::parse(json_text, nullptr, false);
+        const Json root = prepared ? Json::from_msgpack(json_text.begin(),json_text.end()) : Json::parse(json_text, nullptr, false);
         if (root.is_discarded() || !root.is_object() ||
             root.value("format", std::string{}) != "nane_cutscene" ||
             !root.contains("version") ||
@@ -1763,6 +1788,15 @@ bool save_cutscene_sequence_file(
     const std::string_view cutscene_relative_path,
     std::string& error) {
     error.clear();
+    if (metadata_io::managed(asset_root)) {
+        if (!valid_relative_cutscene_subpath(cutscene_relative_path)) {
+            error = "Invalid cutscene_sequence asset path.";
+            return false;
+        }
+        std::string unused;
+        const std::u8string filename(cutscene_relative_path.begin(),cutscene_relative_path.end());
+        return encode_cutscene_sequence(sequence,unused,error,asset_root / filename);
+    }
     std::filesystem::path destination;
     if (!resolve_sandboxed_cutscene_path(
             asset_root, cutscene_relative_path, true, destination, error)) {
@@ -1800,6 +1834,15 @@ bool load_cutscene_sequence_file(
     std::string& error) {
     out_sequence = {};
     error.clear();
+    if (auto view=metadata_io::view(asset_root)) {
+        try {
+            const auto* entry=view->lookup(cutscene_relative_path);
+            if (!entry) { error="Missing V2 cutscene_sequence"; return false; }
+            const auto bytes=view->read_all(*entry,maximum_cutscene_file_bytes);
+            return parse_cutscene_sequence_document(
+                {reinterpret_cast<const char*>(bytes.data()),bytes.size()},out_sequence,error,entry->kind=="meta");
+        } catch (const std::exception& ex) {error=ex.what();return false;}
+    }
     std::filesystem::path source_file;
     if (!resolve_sandboxed_cutscene_path(
             asset_root, cutscene_relative_path, false, source_file, error)) {

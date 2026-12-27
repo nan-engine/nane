@@ -10,6 +10,7 @@ void install_crash_handlers(
     int argc = 0,
     char** argv = nullptr) noexcept;
 
+void set_crash_root(const std::filesystem::path& root);
 void set_crash_stage(const char* stage) noexcept;
 
 void record_crash_diagnostic(std::string_view message) noexcept;

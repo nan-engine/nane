@@ -6,7 +6,10 @@
 #include "scene_io.hpp"
 #include "cooked_model_asset.hpp"
 #include "asset_importer.hpp"
+#include "binary_store.hpp"
 #include "cooked_texture_asset.hpp"
+#include "project_system.hpp"
+#include "storage_build.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -1334,6 +1337,57 @@ int main() {
                     nane::AssetImportErrorCode::invalid_asset_data &&
                 !has_staging_directory(import_root),
             "corrupt audio file is rejected transactionally without staging residue");
+
+#if defined(_WIN32)
+        const auto project = temporary.path() / "binary";
+        const auto binary_assets = project / "assets";
+        std::filesystem::create_directories(binary_assets / "scenes");
+        nane::ProjectManifest manifest;
+        manifest.name = "Import";
+        manifest.storage = nane::StorageMode::dev;
+        std::string why;
+        const auto initial_scene = binary_assets / manifest.startup_scene;
+        if (!nane::save_project_manifest(manifest, project / nane::project_manifest_filename, why) ||
+            !nane::save_scene_file(nane::SceneDocument::make_default(), initial_scene, why) ||
+            !nane::manage_storage(project, "--binary", {}, why)) {
+            expect(false, "prepare binary import fixture: " + why);
+            return 1;
+        }
+        std::filesystem::remove(initial_scene);
+        std::filesystem::remove(initial_scene.parent_path());
+        auto mount = nane::AssetVfs::open(project, true);
+        nane::publish_assets(binary_assets, mount);
+        const nane::ImportAssetOptions binary_options{.asset_root = binary_assets};
+        const auto audio = nane::import_asset(wav_source, binary_options);
+        const auto audio_view = nane::binary_view(binary_assets);
+        expect(audio && audio_view && audio_view->lookup(nane::content_name(audio->primary_asset)) &&
+                   !result_has_kind(*audio, ImportedAssetKind::source),
+               "publish a binary audio import: " + audio.error().message);
+        const auto duplicate = nane::import_asset(wav_source, binary_options);
+        expect(!duplicate && duplicate.error().code == AssetImportErrorCode::destination_exists,
+               "binary import preserves an existing virtual package");
+        expect(!nane::import_asset(bad_wav, binary_options), "reject corrupt binary import");
+        nane::TerrainCanvas terrain, restored;
+        terrain.brush(8.F, 9.F, 3.F, 1.F, -1);
+        std::string terrain_model;
+        const bool baked = nane::bake_world_surface(binary_assets, terrain, nullptr, 0.F, false, terrain_model, why);
+        expect(baked, "publish a binary terrain model: " + why);
+        if (baked) {
+            const bool loaded = nane::load_terrain_canvas(binary_assets, terrain_model, restored, why);
+            expect(loaded && restored.heights == terrain.heights, "restore the binary terrain brush recipe: " + why);
+        }
+        const nane::OpenLevelSettings level{.name = "nested", .heightmap = source_root / "heights.png",
+                                            .width_m = 660.F, .relief_m = 1000.F};
+        std::filesystem::path generated_scene;
+        nane::SceneDocument generated;
+        const bool level_loaded = nane::generate_open_level(binary_assets, level, generated_scene, why) &&
+                                  nane::load_scene_file(binary_assets / generated_scene, generated, why);
+        expect(level_loaded && generated.colliders().size() == 2, "publish terrain tiles and scene together: " + why);
+        for (const auto& item : std::filesystem::directory_iterator(binary_assets))
+            expect(item.path().filename() == "store.nane", "binary import left loose assets behind");
+        for (const auto& item : std::filesystem::directory_iterator(project / ".nane/work"))
+            expect(!item.path().filename().string().starts_with("import-"), "binary import left a staging tree");
+#endif
     }
 
     if (failures != 0) {

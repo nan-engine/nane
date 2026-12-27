@@ -1,6 +1,9 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "lod_fade.glsl"
+#ifdef NANE_PROFILE_MIPS
+#include "profile_depth.glsl"
+#endif
 #include "material_coverage.glsl"
 layout(location = 1) in vec4 inBaseColor;
 #ifdef NANE_TEMPORAL_COVERAGE
@@ -23,9 +26,19 @@ layout(push_constant) uniform MaterialCoveragePush { layout(offset = 12) uint co
 void main()
 {
     const vec2 uvDx = dFdx(inUv), uvDy = dFdy(inUv);
+#ifdef NANE_PROFILE_MIPS
+    vec2 coverageLod=textureQueryLod(materialBaseColorTexture,inUv);
+#endif
     // Opaque materials do not need a texture read in the depth/shadow pass.
     if (materialUsesAlpha(material.coverage, inWorldPosition, frame.cameraPosition, frame.foliageAlphaDistanceSquared)) {
         const float alpha = textureGrad(materialBaseColorTexture, inUv, uvDx, uvDy).a * inBaseColor.a;
+#ifdef NANE_PROFILE_MIPS
+        recordDepthMip(0u,coverageLod.x,textureQueryLevels(materialBaseColorTexture));
+        uint finer=uint(clamp(ceil(-coverageLod.y),0.0,14.0));
+        uint id=uint(feedbackRecord.traceSlot);
+        if (finer>0u && id<4096u && !gl_HelperInvocation)
+            atomicOr(sampledMips[id*5u],1u<<(15u+finer));
+#endif
         if (!materialKeepsAlpha(material.coverage, alpha)) discard;
     }
 #ifdef NANE_SELECTION

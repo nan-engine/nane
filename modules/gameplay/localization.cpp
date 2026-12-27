@@ -1,3 +1,5 @@
+#include "asset_vfs.hpp"
+#include "metadata_io.hpp"
 #include "localization.hpp"
 
 #include <algorithm>
@@ -414,17 +416,17 @@ std::string_view LocalizationSystem::format_into(
 
 bool LocalizationSystem::load_file(const std::filesystem::path& path, std::string* error_message)
 {
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        if (error_message != nullptr) {
-            *error_message = "Failed to open localization file: " + path.string();
-        }
-        return false;
-    }
-
     nlohmann::json root;
     try {
-        in >> root;
+        if (auto [view,name]=metadata_io::source(path); view) {
+            const auto* entry=view->lookup(name);
+            if (!entry) throw std::runtime_error("Missing localization");
+            auto bytes=view->read_all(*entry,64U<<20);
+            root=entry->kind=="meta" ? nlohmann::json::from_msgpack(bytes) : nlohmann::json::parse(bytes);
+        } else {
+            std::ifstream in(path,std::ios::binary);
+            in >> root;
+        }
     } catch (const std::exception& e) {
         if (error_message != nullptr) {
             *error_message = "Failed to parse localization JSON '" + path.string() + "': " + e.what();
@@ -493,6 +495,16 @@ bool LocalizationSystem::load_file(const std::filesystem::path& path, std::strin
 
 std::size_t LocalizationSystem::load_directory(const std::filesystem::path& directory, std::string* error_message)
 {
+    if (auto [view,name]=metadata_io::source(directory); view) {
+        std::size_t count=0;
+        for (const auto& [key,entry] : view->index().assets) {
+            if (key.ends_with(".json") && key.substr(0,key.rfind('/'))==name) {
+                const auto file=key.substr(name.size()+1);
+                count+=load_file(directory/std::filesystem::path(std::u8string(file.begin(),file.end())),error_message);
+            }
+        }
+        return count;
+    }
     std::error_code ec;
     if (!std::filesystem::exists(directory, ec) || !std::filesystem::is_directory(directory, ec)) {
         return 0U;
@@ -544,6 +556,11 @@ bool LocalizationSystem::save_file(
         {"entries", std::move(entries)},
     };
 
+    std::string error;
+    if (const auto saved = metadata_io::save(path,root,64U<<20,error)) {
+        if (!*saved && error_message) *error_message = std::move(error);
+        return *saved;
+    }
     std::error_code ec;
     if (path.has_parent_path()) {
         std::filesystem::create_directories(path.parent_path(), ec);

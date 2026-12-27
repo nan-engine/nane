@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -121,6 +122,8 @@ struct CookedTextureAsset {
     std::optional<std::array<float, 3U>> average_linear{};
     std::vector<std::uint8_t> pixels{};
     bool clamp_to_edge = false;
+    // Baked mip ordinal represented by pixels[0]. Kept inside the previous tail padding.
+    std::uint8_t first_mip{};
 };
 
 enum class CookedTextureLoadErrorCode : std::uint8_t {
@@ -210,5 +213,19 @@ struct CookedTextureLoadOptions {
     const std::filesystem::path& asset_root,
     const std::filesystem::path& texture_metadata_relative_path,
     const CookedTextureLoadOptions& options = {});
+
+class AssetVfs;
+struct ContentEntry;
+struct TextureMipSource {
+    std::shared_ptr<AssetVfs> mount;
+    const ContentEntry* source{}; // observer, immutable for the lifetime of mount
+    const ContentEntry* metadata{}; // observer, same mount
+    std::uint32_t width{},height{};
+    std::size_t bytes{};
+    static constexpr std::size_t limit=16U<<20;
+};
+[[nodiscard]] CookedTextureLoadResult load_cooked_texture_asset(
+    const std::filesystem::path&, const std::filesystem::path&,const CookedTextureLoadOptions&,
+    std::optional<TextureAlphaDistribution>& prepared_alpha, TextureMipSource* deferred=nullptr);
 
 } // namespace nane

@@ -1,3 +1,4 @@
+#include "local_storage.hpp"
 #include "crash_log.hpp"
 
 #include <algorithm>
@@ -42,8 +43,6 @@ struct CrashState {
 #ifdef _WIN32
     std::array<wchar_t, kPathBufferSize> exe_path_w{};
     std::array<wchar_t, kPathBufferSize> primary_log_w{};
-    std::array<wchar_t, kPathBufferSize> cwd_log_w{};
-    std::array<wchar_t, kPathBufferSize> temp_log_w{};
 #else
     std::array<char, kPathBufferSize> primary_log{};
     std::array<char, kPathBufferSize> cwd_log{};
@@ -112,21 +111,6 @@ void copy_wstr(wchar_t* dst, const std::size_t dst_size, const wchar_t* src) noe
     dst[i] = L'\0';
 }
 
-void append_wstr(wchar_t* dst, const std::size_t dst_size, const wchar_t* src) noexcept {
-    if (dst_size == 0 || src == nullptr) {
-        return;
-    }
-    std::size_t len = 0;
-    while (len < dst_size && dst[len] != L'\0') {
-        ++len;
-    }
-    std::size_t i = 0;
-    while (len + 1 < dst_size && src[i] != L'\0') {
-        dst[len++] = src[i++];
-    }
-    dst[len] = L'\0';
-}
-
 void wide_to_utf8(
     const wchar_t* src,
     char* dst,
@@ -142,81 +126,6 @@ void wide_to_utf8(
         CP_UTF8, 0, src, -1, dst, static_cast<int>(dst_size), nullptr, nullptr);
     if (written <= 0) {
         copy_cstr(dst, dst_size, "<utf8-conversion-failed>");
-    }
-}
-
-void build_log_filename_w(
-    const wchar_t* dir,
-    const wchar_t* stem,
-    wchar_t* out,
-    const std::size_t out_size) noexcept {
-    if (out_size == 0) {
-        return;
-    }
-    out[0] = L'\0';
-    if (dir == nullptr || dir[0] == L'\0') {
-        return;
-    }
-    copy_wstr(out, out_size, dir);
-    std::size_t len = std::wcslen(out);
-    if (len > 0 && out[len - 1] != L'\\' && out[len - 1] != L'/') {
-        append_wstr(out, out_size, L"\\");
-    }
-    if (stem != nullptr && stem[0] != L'\0') {
-        append_wstr(out, out_size, stem);
-        append_wstr(out, out_size, L"_crash.log");
-    } else {
-        append_wstr(out, out_size, L"crash.log");
-    }
-}
-
-void resolve_paths_windows(CrashState& state) noexcept {
-    const DWORD exe_len = GetModuleFileNameW(
-        nullptr, state.exe_path_w.data(), static_cast<DWORD>(state.exe_path_w.size()));
-    std::array<wchar_t, kPathBufferSize> exe_dir{};
-    std::array<wchar_t, 256> exe_stem{};
-    if (exe_len > 0 && exe_len < state.exe_path_w.size()) {
-        copy_wstr(exe_dir.data(), exe_dir.size(), state.exe_path_w.data());
-        wchar_t* last_slash = nullptr;
-        for (wchar_t* p = exe_dir.data(); *p != L'\0'; ++p) {
-            if (*p == L'\\' || *p == L'/') {
-                last_slash = p;
-            }
-        }
-        const wchar_t* filename = exe_dir.data();
-        if (last_slash != nullptr) {
-            *last_slash = L'\0';
-            filename = last_slash + 1;
-        }
-        copy_wstr(exe_stem.data(), exe_stem.size(), filename);
-        wchar_t* last_dot = nullptr;
-        for (wchar_t* p = exe_stem.data(); *p != L'\0'; ++p) {
-            if (*p == L'.') {
-                last_dot = p;
-            }
-        }
-        if (last_dot != nullptr) {
-            *last_dot = L'\0';
-        }
-        build_log_filename_w(
-            exe_dir.data(), exe_stem.data(),
-            state.primary_log_w.data(), state.primary_log_w.size());
-    }
-
-    std::array<wchar_t, kPathBufferSize> cwd{};
-    const DWORD cwd_len = GetCurrentDirectoryW(static_cast<DWORD>(cwd.size()), cwd.data());
-    if (cwd_len > 0 && cwd_len < cwd.size()) {
-        build_log_filename_w(
-            cwd.data(), exe_stem.data(),
-            state.cwd_log_w.data(), state.cwd_log_w.size());
-    }
-
-    std::array<wchar_t, kPathBufferSize> temp_dir{};
-    const DWORD temp_len = GetTempPathW(static_cast<DWORD>(temp_dir.size()), temp_dir.data());
-    if (temp_len > 0 && temp_len < temp_dir.size()) {
-        build_log_filename_w(
-            temp_dir.data(), exe_stem.data(),
-            state.temp_log_w.data(), state.temp_log_w.size());
     }
 }
 
@@ -523,19 +432,13 @@ std::filesystem::path write_crash_log_impl(
 
     if (dump) {
         auto* exception = static_cast<EXCEPTION_POINTERS*>(seh_pointers_void);
-        const bool written = write_minidump(state.primary_log_w.data(), exception) ||
-            write_minidump(state.cwd_log_w.data(), exception) ||
-            write_minidump(state.temp_log_w.data(), exception);
+        const bool written = write_minidump(state.primary_log_w.data(), exception);
         writer.append_sv(written ? "Minidump: written\n" : "Minidump: write failed\n");
     }
 
     std::filesystem::path written_path{};
     if (write_file_windows(state.primary_log_w.data(), report.data(), writer.length)) {
         written_path = std::filesystem::path(state.primary_log_w.data());
-    } else if (write_file_windows(state.cwd_log_w.data(), report.data(), writer.length)) {
-        written_path = std::filesystem::path(state.cwd_log_w.data());
-    } else if (write_file_windows(state.temp_log_w.data(), report.data(), writer.length)) {
-        written_path = std::filesystem::path(state.temp_log_w.data());
     }
     state.write_guard.clear(std::memory_order_release);
     return written_path;
@@ -603,6 +506,19 @@ LONG WINAPI seh_exception_filter(EXCEPTION_POINTERS* exception_info) noexcept {
 
 } // namespace
 
+void set_crash_root(const std::filesystem::path& root) {
+    std::string error;
+    const auto path = local_path(root, "saved/logs/nane_crash.log", true, error);
+    auto& state = crash_state();
+#ifdef _WIN32
+    copy_wstr(state.primary_log_w.data(), state.primary_log_w.size(),
+              path.native().size() < state.primary_log_w.size() ? path.c_str() : L"");
+#else
+    copy_cstr(state.primary_log.data(), state.primary_log.size(), path.string());
+#endif
+    if (path.empty()) std::fprintf(stderr, "Project log unavailable: %s\n", error.c_str());
+}
+
 void install_crash_handlers(
     const std::string_view app_name,
     const int argc,
@@ -622,10 +538,7 @@ void install_crash_handlers(
     }
 
 #ifdef _WIN32
-    resolve_paths_windows(state);
-#else
-    copy_cstr(state.primary_log.data(), state.primary_log.size(), "crash.log");
-    copy_cstr(state.cwd_log.data(), state.cwd_log.size(), "crash.log");
+    GetModuleFileNameW(nullptr, state.exe_path_w.data(), static_cast<DWORD>(state.exe_path_w.size()));
 #endif
 
     if (!state.handlers_installed.exchange(true, std::memory_order_acq_rel)) {
@@ -658,13 +571,7 @@ std::filesystem::path crash_log_path() {
     if (state.primary_log_w[0] != L'\0') {
         return std::filesystem::path(state.primary_log_w.data());
     }
-    if (state.cwd_log_w[0] != L'\0') {
-        return std::filesystem::path(state.cwd_log_w.data());
-    }
-    if (state.temp_log_w[0] != L'\0') {
-        return std::filesystem::path(state.temp_log_w.data());
-    }
-    return std::filesystem::path("crash.log");
+    return {};
 #else
     return std::filesystem::path(
         state.primary_log[0] != '\0' ? state.primary_log.data() : "crash.log");

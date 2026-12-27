@@ -19,7 +19,18 @@ layout(location = 13) flat in uint inLodToken;
 #ifdef NANE_SPOM_POINT
 layout(location = 17) flat in vec3 inPointLight;
 #endif
+#ifdef NANE_PROFILE_MIPS
+#include "profile_depth.glsl"
+void profileHeight(float mip);
+#endif
 #include "spom_trace.glsl"
+#ifdef NANE_PROFILE_MIPS
+bool recordedHeight=false;
+void profileHeight(float mip) {
+    if (!recordedHeight) recordDepthMip(4u,mip,textureQueryLevels(heightMap));
+    recordedHeight=true; // All steps of a ray use one explicit level.
+}
+#endif
 #ifdef NANE_SPOM_VISIBILITY
 // Reverse Z. The traced ray only moves away from the camera. The
 // visibility resolve consumes this exact depth, including the clamp below.

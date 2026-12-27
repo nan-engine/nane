@@ -20,6 +20,9 @@ void prepare_model_lods(CookedModelAsset &model, const std::filesystem::path& as
 // Lossless cold-path indexing/cache preparation. Coarse LOD vertices are packed
 // first so the frequently drawn distant instances fetch a compact working set.
 void optimize_model_geometry(CookedModelAsset &model);
+// Source vertex for each compacted tuple. The cooker permutes unsanitized wire
+// weights the same way so that the game still normalizes exactly once.
+void optimize_model_geometry(CookedModelAsset &model,std::vector<unsigned>& source_vertices);
 // Cold preparation of LOD1..LOD5. Legacy two-reference assets get a generated
 // fourth level from LOD2. Names map materials to LOD0; absent materials have a
 // finite error and an empty range, distinguishing authored removal from no LOD.

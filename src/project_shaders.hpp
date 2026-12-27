@@ -14,7 +14,9 @@ namespace nane {
 // Key is the renderer's stage filename. Values are relative to assets/shaders.
 // Loading is transactional, including validation of stages not used on this GPU.
 using ProjectShaderStages = std::map<std::string, std::filesystem::path, std::less<>>;
-inline constexpr auto project_shader_manifest = "stages.json";
+inline constexpr auto project_shader_manifest = "stages.nane";
+inline constexpr auto legacy_shader_manifest = "stages.json";
+[[nodiscard]] bool migrate_shader_manifest(const std::filesystem::path& shader_directory, std::string& error);
 [[nodiscard]] inline constexpr std::optional<std::uint32_t> shader_stage_model(std::string_view name) noexcept {
     if (name.ends_with(".vert.spv")) return 0;
     if (name.ends_with(".frag.spv")) return 4;

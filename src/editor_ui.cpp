@@ -1,5 +1,6 @@
 #include "editor_ui.hpp"
 #include "editor_panels.hpp"
+#include "storage_build.hpp"
 #include "editor_components.hpp"
 #include "editor_animation_controller.hpp"
 #include "editor_input_actions.hpp"
@@ -12,6 +13,7 @@
 #include "editor_agents.hpp"
 
 #include "asset_importer.hpp"
+#include "binary_store.hpp"
 #include "cinematic_camera.hpp"
 #include "cooked_audio_asset.hpp"
 #include "cooked_model_asset.hpp"
@@ -953,34 +955,33 @@ bool edit_water_surface(OceanSettings& water, WaterKind kind, float sea_state) {
     const std::filesystem::path& relative_path,
     MaterialEditorUiState& state,
     std::string& error) {
-    std::filesystem::path absolute_path;
-    if (!resolve_material_path(
-            asset_root,
-            relative_path,
-            absolute_path,
-            error)) {
-        return false;
-    }
-
-    std::error_code filesystem_error;
-    const std::uintmax_t file_size =
-        std::filesystem::file_size(
-            absolute_path, filesystem_error);
-    if (filesystem_error || file_size == 0U ||
-        file_size > maximum_material_file_bytes) {
-        error =
-            "Material file is empty or exceeds the 1 MiB safety limit.";
-        return false;
-    }
-    std::ifstream input(absolute_path, std::ios::binary);
-    if (!input) {
-        error = "Unable to open the material asset.";
-        return false;
-    }
-
     try {
-        nlohmann::json document =
-            nlohmann::json::parse(input, nullptr, false);
+        std::filesystem::path absolute_path;
+        nlohmann::json document;
+        if (auto view = binary_view(asset_root)) {
+            const auto name = path_to_utf8(relative_path);
+            const auto* entry = view->lookup(name);
+            if (!entry || entry->kind != "meta" || !name.ends_with(".nanematerial.json")) {
+                error = "Material is absent from the asset index.";
+                return false;
+            }
+            absolute_path = asset_root / relative_path;
+            document = nlohmann::json::from_msgpack(view->read_all(*entry, maximum_material_file_bytes));
+        } else {
+            if (!resolve_material_path(asset_root, relative_path, absolute_path, error)) return false;
+            std::error_code filesystem_error;
+            const auto file_size = std::filesystem::file_size(absolute_path, filesystem_error);
+            if (filesystem_error || file_size == 0U || file_size > maximum_material_file_bytes) {
+                error = "Material file is empty or exceeds the 1 MiB safety limit.";
+                return false;
+            }
+            std::ifstream input(absolute_path, std::ios::binary);
+            if (!input) {
+                error = "Unable to open the material asset.";
+                return false;
+            }
+            document = nlohmann::json::parse(input, nullptr, false);
+        }
         if (document.is_discarded() ||
             !document.is_object() ||
             document.value("schema", std::string{}) != "nane.asset" ||
@@ -1231,8 +1232,8 @@ bool edit_water_surface(OceanSettings& water, WaterKind kind, float sea_state) {
         state.status =
             "Loaded " + path_to_utf8(state.relative_path);
         return true;
-    } catch (const std::exception&) {
-        error = "Material JSON contains an invalid value.";
+    } catch (const std::exception& failure) {
+        error = std::string("Unable to read material: ") + failure.what();
         return false;
     }
 }
@@ -1450,28 +1451,21 @@ write_exclusive_material_file(
 #endif
 }
 
-[[nodiscard]] bool save_material_document(
-    const Renderer& renderer, bool& invalidate_cache, MaterialEditorUiState& state,
-    const std::filesystem::path& asset_root,
-    std::string& error) {
-    error.clear();
-    if (!state.loaded || state.absolute_path.empty()) {
-        error = "No material is loaded.";
-        return false;
-    }
-    const bool supports_relief = state.material.model != MaterialModel::gpu_grass &&
-        !state.document.contains("grass_wind") && !state.document.contains("tidal_surface") &&
-        !state.document.contains("landscape") &&
-        !(state.document.contains("stream_water") && state.document["stream_water"] == true);
-    if (state.tessellation.enabled() && (!supports_relief || state.alpha_mode == MaterialAlphaMode::mask)) {
-        error = "This material type does not support SPOM.";
-        return false;
-    }
-    if (state.document.contains("landscape") &&
-        (state.material.model != MaterialModel::standard || state.alpha_mode != MaterialAlphaMode::opaque ||
-         state.glass || state.tessellation.enabled())) {
-        error = "Landscape detail requires an opaque standard material.";
-        return false;
+[[nodiscard]] bool write_material_document(
+    const std::filesystem::path& asset_root, const MaterialEditorUiState& state, std::string& error) {
+    if (auto view = binary_view(asset_root)) {
+        const auto name = path_to_utf8(state.relative_path);
+        const auto* entry = view->lookup(name);
+        if (!entry || entry->kind != "meta" || !name.ends_with(".nanematerial.json") ||
+            state.absolute_path != asset_root / state.relative_path) {
+            error = "Material path changed after it was opened.";
+            return false;
+        }
+        if (nlohmann::json::to_msgpack(state.document).size() > maximum_material_file_bytes) {
+            error = "Prepared material exceeds the 1 MiB safety limit.";
+            return false;
+        }
+        return store_document(state.absolute_path, state.document, error);
     }
     std::filesystem::path revalidated_path;
     if (!resolve_material_path(
@@ -1493,6 +1487,79 @@ write_exclusive_material_file(
     if (filesystem_error ||
         material_permissions == std::filesystem::perms::unknown) {
         error = "Unable to read the material file permissions.";
+        return false;
+    }
+    const std::string serialized =
+        state.document.dump(2) + '\n';
+    if (serialized.size() > maximum_material_file_bytes) {
+        error =
+            "Serialized material exceeds the 1 MiB safety limit.";
+        return false;
+    }
+
+    std::filesystem::path temporary;
+    const auto unique_value =
+        std::chrono::steady_clock::now()
+            .time_since_epoch()
+            .count();
+    for (std::uint32_t attempt = 0U;
+         attempt < 32U;
+         ++attempt) {
+        temporary = state.absolute_path;
+        temporary +=
+            ".tmp." + std::to_string(unique_value) +
+            "." + std::to_string(attempt);
+        const ExclusiveFileWriteResult written =
+            write_exclusive_material_file(
+                temporary,
+                serialized,
+                material_permissions,
+                error);
+        if (written == ExclusiveFileWriteResult::written) {
+            break;
+        }
+        if (written == ExclusiveFileWriteResult::failed) {
+            std::error_code ignored;
+            std::filesystem::remove(temporary, ignored);
+            return false;
+        }
+        temporary.clear();
+    }
+    if (temporary.empty()) {
+        error =
+            "Unable to reserve a unique temporary material path.";
+        return false;
+    }
+    TemporaryMaterialPath temporary_lifetime(temporary);
+    if (!replace_material_file(
+            temporary, state.absolute_path, error)) {
+        temporary_lifetime.retain();
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool save_material_document(
+    const Renderer& renderer, bool& invalidate_cache, MaterialEditorUiState& state,
+    const std::filesystem::path& asset_root,
+    std::string& error) {
+    error.clear();
+    if (!state.loaded || state.absolute_path.empty()) {
+        error = "No material is loaded.";
+        return false;
+    }
+    const bool supports_relief = state.material.model != MaterialModel::gpu_grass &&
+        !state.document.contains("grass_wind") && !state.document.contains("tidal_surface") &&
+        !state.document.contains("landscape") &&
+        !(state.document.contains("stream_water") && state.document["stream_water"] == true);
+    if (state.tessellation.enabled() && (!supports_relief || state.alpha_mode == MaterialAlphaMode::mask)) {
+        error = "This material type does not support SPOM.";
+        return false;
+    }
+    if (state.document.contains("landscape") &&
+        (state.material.model != MaterialModel::standard || state.alpha_mode != MaterialAlphaMode::opaque ||
+         state.glass || state.tessellation.enabled())) {
+        error = "Landscape detail requires an opaque standard material.";
         return false;
     }
     const std::string_view name(state.name.data());
@@ -1612,53 +1679,7 @@ write_exclusive_material_file(
             state.document.erase("spom");
             state.document.erase("tessellation");
         }
-        const std::string serialized =
-            state.document.dump(2) + '\n';
-        if (serialized.size() > maximum_material_file_bytes) {
-            error =
-                "Serialized material exceeds the 1 MiB safety limit.";
-            return false;
-        }
-
-        std::filesystem::path temporary;
-        const auto unique_value =
-            std::chrono::steady_clock::now()
-                .time_since_epoch()
-                .count();
-        for (std::uint32_t attempt = 0U;
-             attempt < 32U;
-             ++attempt) {
-            temporary = state.absolute_path;
-            temporary +=
-                ".tmp." + std::to_string(unique_value) +
-                "." + std::to_string(attempt);
-            const ExclusiveFileWriteResult written =
-                write_exclusive_material_file(
-                    temporary,
-                    serialized,
-                    material_permissions,
-                    error);
-            if (written == ExclusiveFileWriteResult::written) {
-                break;
-            }
-            if (written == ExclusiveFileWriteResult::failed) {
-                std::error_code ignored;
-                std::filesystem::remove(temporary, ignored);
-                return false;
-            }
-            temporary.clear();
-        }
-        if (temporary.empty()) {
-            error =
-                "Unable to reserve a unique temporary material path.";
-            return false;
-        }
-        TemporaryMaterialPath temporary_lifetime(temporary);
-        if (!replace_material_file(
-                temporary, state.absolute_path, error)) {
-            temporary_lifetime.retain();
-            return false;
-        }
+        if (!write_material_document(asset_root, state, error)) return false;
         state.material = material;
         invalidate_cache |= std::exchange(state.reload_on_save,false);
         state.dirty = false;
@@ -1666,8 +1687,8 @@ write_exclusive_material_file(
         state.status =
             "Saved " + path_to_utf8(state.relative_path);
         return true;
-    } catch (const std::exception&) {
-        error = "Unable to encode the material as valid JSON.";
+    } catch (const std::exception& failure) {
+        error = std::string("Unable to save material: ") + failure.what();
         return false;
     }
 }
@@ -1938,8 +1959,7 @@ void EditorUi::initialize(
             scene_path_ =
                 asset_browser_.root() /
                 asset_root->startup_scene_relative_path;
-            scene_file_name_ =
-                scene_path_.filename().string();
+            scene_file_name_ = path_to_utf8(scene_path_.filename());
             scene_file_status_ =
                 "Game scene; Save updates assets/" +
                 asset_root->startup_scene_relative_path;
@@ -2770,6 +2790,7 @@ void EditorUi::build_workspace(
         ImGui::GetMainViewport();
     const ImGuiID dockspace_id = ImGui::DockSpaceOverViewport(
         0U, ImGui::GetMainViewport(), dock_flags);
+    if (dev_storage && storage_open_) build_storage_panel();
     bool new_layout = false;
     if (!default_layout_initialized_ ||
         reset_layout_requested_) {
@@ -2980,8 +3001,23 @@ void EditorUi::build_main_menu(
                 asset_browser_.root() / "scenes";
             std::error_code fs_ec;
             bool any_scene = false;
-            if (!asset_browser_.root().empty() &&
-                std::filesystem::is_directory(scenes_dir, fs_ec) && !fs_ec) {
+            const auto draw_scene = [&](const std::filesystem::path& candidate) {
+                any_scene = true;
+                const std::string label = path_to_utf8(candidate.lexically_relative(scenes_dir));
+                if (ImGui::MenuItem(label.c_str(), nullptr, candidate == scene_path_)) {
+                    pending_open_scene_path_ = candidate;
+                    open_requested_ = true;
+                }
+            };
+            if (auto view = binary_view(asset_browser_.root())) {
+                const auto& assets = view->index().assets;
+                for (auto it = assets.lower_bound("scenes/");
+                     it != assets.end() && it->first.starts_with("scenes/"); ++it) {
+                    if (it->second.kind == "scene")
+                        draw_scene(asset_browser_.root() / path_from_utf8(it->first));
+                }
+            } else if (!asset_browser_.root().empty() &&
+                       std::filesystem::is_directory(scenes_dir, fs_ec) && !fs_ec) {
                 std::vector<std::filesystem::path> scene_files;
                 for (const auto& entry :
                      std::filesystem::directory_iterator(scenes_dir, fs_ec)) {
@@ -2995,15 +3031,7 @@ void EditorUi::build_main_menu(
                     }
                 }
                 std::sort(scene_files.begin(), scene_files.end());
-                for (const std::filesystem::path& candidate : scene_files) {
-                    any_scene = true;
-                    const std::string label = candidate.filename().string();
-                    const bool is_current = candidate == scene_path_;
-                    if (ImGui::MenuItem(label.c_str(), nullptr, is_current)) {
-                        pending_open_scene_path_ = candidate;
-                        open_requested_ = true;
-                    }
-                }
+                for (const auto& candidate : scene_files) draw_scene(candidate);
             }
             if (!any_scene) {
                 ImGui::TextDisabled("No saved scenes in assets/scenes/");
@@ -8323,6 +8351,137 @@ void EditorUi::build_external_game_window(
     ImGui::End();
 }
 
+void EditorUi::storage_generation_changed() noexcept {
+    storage_summary_.clear();
+    refresh_asset_browser();
+    thumbnails_dirty_=true;
+}
+void EditorUi::load_storage_rules() {
+    using Json=nlohmann::json;
+    try {
+        const auto view=mounted_assets(asset_browser_.root());
+        if (!view) throw std::runtime_error("Missing Dev snapshot");
+        std::string error;
+        const auto file=local_path(asset_browser_.root().parent_path(),"pack_rules.json",false,error);
+        if (file.empty()) throw std::runtime_error(error);
+        AssetBytes bytes;
+        const bool missing=!std::filesystem::exists(file);
+        if (!missing && !read_local_file(file,1U<<20,bytes,error)) throw std::runtime_error(error);
+        std::string text;
+        if (missing) {
+            auto rules=Json::from_msgpack(view->index().rules);
+            std::erase_if(rules.get_ref<Json::object_t&>(),[](const auto& key){return key.first.starts_with("_");});
+            text=rules.dump(2);
+        } else text.assign(bytes.begin(),bytes.end());
+        if (text.size()>(1U<<20) || text.find(char{})!=text.npos)
+            throw std::runtime_error("Content rules must be UTF-8 text up to 1 MiB");
+        storage_revision_=SlotRevision(file,bytes,missing);
+        storage_rules_.assign((1U<<20)+1,0);
+        std::copy(text.begin(),text.end(),storage_rules_.begin());
+        storage_message_=missing ? "Generated defaults. Save to create pack_rules.json." : "Loaded pack_rules.json";
+    } catch (const std::exception& ex) {storage_message_=ex.what();}
+}
+void EditorUi::preview_ship() {
+    const auto root=path_from_utf8(preview_root_.data());
+    if (!root.is_absolute()) throw std::runtime_error("Enter an absolute path to a disposable Ship V2 build.");
+    std::shared_ptr<AssetVfs> snapshot;
+    const auto game=inspect_project_directory(root,&snapshot);
+    if (game.state!=ProjectDiskState::ready || game.manifest.storage!=StorageMode::ship ||
+        !snapshot || snapshot->index().development || !game.startup_scene_exists)
+        throw std::runtime_error(game.diagnostic.empty() ? "Select an existing Ship V2 snapshot." : game.diagnostic);
+    std::string error;
+    const auto app=local_path(game.project_directory,game.manifest.executable,false,error);
+    if (app.empty() || app.extension()!=".exe" || !std::filesystem::is_regular_file(app) ||
+        std::filesystem::exists(root/".nane"/"engine-bin.txt"))
+        throw std::runtime_error("Preview requires a standalone Windows executable without a Dev binding.");
+    for (const auto* file:{"nane_engine.dll","nane_game_host.dll","SDL3.dll"}) {
+        const auto path=local_path(game.project_directory,file,false,error);
+        if (path.empty() || !std::filesystem::is_regular_file(path))
+            throw std::runtime_error(std::string("Missing runtime file ")+file);
+    }
+    const auto exe=path_to_utf8(app),directory=path_to_utf8(game.project_directory);
+    const auto build=std::to_string(snapshot->index().build);
+    std::array<const char*,4> args{exe.c_str(),"--project",directory.c_str(),nullptr};
+    struct ChildProperties {
+        SDL_PropertiesID id=SDL_CreateProperties();
+        ~ChildProperties() noexcept { if (id) SDL_DestroyProperties(id); }
+    } properties;
+    std::unique_ptr<SDL_Environment,decltype(&SDL_DestroyEnvironment)> env(SDL_CreateEnvironment(true),SDL_DestroyEnvironment);
+    if (!properties.id || !env ||
+        !SDL_SetEnvironmentVariable(env.get(),"NANE_PREVIEW_SHIP_BUILD",build.c_str(),true) ||
+        !SDL_SetEnvironmentVariable(env.get(),"NANE_PROJECT_ROOT",directory.c_str(),true) ||
+        !SDL_SetEnvironmentVariable(env.get(),"NANE_ASSET_ROOT",path_to_utf8(game.assets_directory).c_str(),true) ||
+        !SDL_SetPointerProperty(properties.id,SDL_PROP_PROCESS_CREATE_ENVIRONMENT_POINTER,env.get()) ||
+        !SDL_SetPointerProperty(properties.id,SDL_PROP_PROCESS_CREATE_ARGS_POINTER,args.data()) ||
+        !SDL_SetStringProperty(properties.id,SDL_PROP_PROCESS_CREATE_WORKING_DIRECTORY_STRING,directory.c_str()) ||
+        !SDL_SetNumberProperty(properties.id,SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER,SDL_PROCESS_STDIO_NULL) ||
+        !SDL_SetNumberProperty(properties.id,SDL_PROP_PROCESS_CREATE_STDERR_NUMBER,SDL_PROCESS_STDIO_NULL))
+        throw std::runtime_error(SDL_GetError());
+    preview_process_.reset(SDL_CreateProcessWithProperties(properties.id));
+    if (!preview_process_) throw std::runtime_error(SDL_GetError());
+    storage_message_="Running Ship build "+build+" in its own directory.";
+}
+
+void EditorUi::build_storage_panel() {
+    ImGui::SetNextWindowSize({680,470},ImGuiCond_FirstUseEver);
+    if (editor_panels::begin("Content Storage",&storage_open_,panel_flags())) {
+        if (ImGui::BeginTabBar("##Storage")) {
+            if (editor_panels::begin_tab("Content Storage","Rules")) {
+                if (ImGui::Button("Reload from disk")) load_storage_rules();
+                if (!storage_rules_.empty()) {
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(play_state_!=EditorPlayState::edit);
+                    if (ImGui::Button("Validate and save")) try {
+                        const std::string_view text(storage_rules_.data());
+                        const auto view=mounted_assets(asset_browser_.root());
+                        if (!view) throw std::runtime_error("Missing Dev snapshot");
+                        validate_pack_rules(asset_browser_.root().parent_path(),view->index(),nlohmann::json::parse(text));
+                        std::string error;
+                        const auto path=storage_revision_.path;
+                        if (!atomic_local_write(path,std::as_bytes(std::span(text)),true,error,&storage_revision_))
+                            throw std::runtime_error(error);
+                        storage_message_="Saved. The running snapshot changes only after a successful build.";
+                    } catch (const std::exception& ex) { storage_message_=ex.what(); }
+                    ImGui::EndDisabled();
+                    ImGui::InputTextMultiline("##pack_rules",storage_rules_.data(),storage_rules_.size(),
+                        ImVec2(-1,-ImGui::GetTextLineHeightWithSpacing()*3),ImGuiInputTextFlags_AllowTabInput);
+                }
+                ImGui::TextWrapped("%s",storage_message_.c_str());
+                ImGui::EndTabItem();
+            }
+            if (editor_panels::begin_tab("Content Storage","Ship preview")) {
+                ImGui::TextWrapped("Choose a trusted, disposable export. The game uses its own content, saves and cache. No Dev rebuild runs.");
+                ImGui::InputText("Ship folder",preview_root_.data(),preview_root_.size());
+                if (preview_process_) {
+                    int code{};
+                    if (SDL_WaitProcess(preview_process_.get(),false,&code)) {
+                        storage_message_="Preview exit code "+std::to_string(code);
+                        preview_process_.reset();
+                    }
+                }
+                ImGui::BeginDisabled(bool(preview_process_) || play_state_!=EditorPlayState::edit || !preview_root_[0]);
+                if (ImGui::Button("Run Ship snapshot")) try { preview_ship(); }
+                    catch (const std::exception& e) { storage_message_=e.what(); }
+                ImGui::EndDisabled();
+                ImGui::TextWrapped("%s",storage_message_.c_str());
+                ImGui::EndTabItem();
+            }
+            if (editor_panels::begin_tab("Content Storage","Active chunks")) {
+                if (storage_summary_.empty()) try {
+                    const auto view=mounted_assets(asset_browser_.root());
+                    storage_summary_=view ? storage_report(view->index()).dump(2) : "Missing Dev snapshot";
+                } catch (const std::exception& ex) {storage_summary_=ex.what();}
+                ImGui::BeginChild("##chunk_details",ImVec2(0,0),0,ImGuiWindowFlags_HorizontalScrollbar);
+                ImGui::TextUnformatted(storage_summary_.c_str());
+                ImGui::EndChild();
+                ImGui::EndTabItem();
+            }
+            ImGui::EndTabBar();
+        }
+    }
+    ImGui::End();
+}
+
 void EditorUi::build_assets(
     SceneDocument& scene,
     Renderer& renderer) {
@@ -8340,6 +8499,14 @@ void EditorUi::build_assets(
         return;
     }
     const bool revealing = std::exchange(focus_assets_, false);
+    if (dev_storage) {
+        if (ImGui::Button("Storage")) {
+            storage_open_=true;
+            if (storage_rules_.empty()) load_storage_rules();
+            ImGui::SetWindowFocus("Content Storage");
+        }
+        ImGui::SameLine();
+    }
 #ifdef NANE_TEAM_UI
     if (team_ui.enabled()) {
         if (ImGui::Button("Canvas assets")) show_team(team::Action::canvas_list);
@@ -8637,6 +8804,11 @@ void EditorUi::build_assets(
                     entry.kind == AssetEntryKind::directory) {
                     pending_asset_directory_ =
                         entry.relative_path;
+                } else if (row_result.double_clicked && entry.kind == AssetEntryKind::scene &&
+                           play_state_ == EditorPlayState::edit &&
+                           valid_project_scene_relative_path(entry.relative_display)) {
+                    pending_open_scene_path_ = asset_browser_.root() / entry.relative_path;
+                    open_requested_ = true;
                 } else if (row_result.double_clicked &&
                            entry.kind ==
                                AssetEntryKind::material) {
@@ -9223,8 +9395,12 @@ void EditorUi::build_landscape(
             std::string path(sublevel_path_.data());
             std::error_code ec;
             const auto file = asset_browser_.root() / path_from_utf8(path);
-            if (!valid_project_scene_relative_path(path) || !std::filesystem::is_regular_file(file, ec) ||
-                std::filesystem::equivalent(file, scene_path_, ec) || scene.sublevels.size() == max_sublevels ||
+            const auto view = binary_view(asset_browser_.root());
+            const auto* entry = view ? view->lookup(path) : nullptr;
+            const bool usable = valid_project_scene_relative_path(path) &&
+                (view ? entry && entry->kind == "scene" && file != scene_path_
+                      : std::filesystem::is_regular_file(file, ec) && !std::filesystem::equivalent(file, scene_path_, ec));
+            if (!usable || scene.sublevels.size() == max_sublevels ||
                 std::ranges::any_of(scene.sublevels, [&](const auto& entry) { return entry.scene_path == path; })) {
                 asset_error_ = "Choose another existing scene under scenes/.";
             } else {
@@ -9713,55 +9889,63 @@ bool EditorUi::add_model_asset_to_scene(
     stop_sequencer_preview(scene, &renderer, nullptr);
 
     try {
-        std::error_code filesystem_error;
-        const std::filesystem::path canonical_root =
-            std::filesystem::weakly_canonical(
-                asset_browser_.root(), filesystem_error);
-        if (filesystem_error || canonical_root.empty()) {
-            asset_error_ =
-                "The configured asset root is unavailable.";
-            return false;
-        }
-        const std::filesystem::path relative =
-            path_from_utf8(relative_path);
-        std::filesystem::path component_path = canonical_root;
-        for (const auto& component : relative) {
-            component_path /= component;
-            const auto status =
-                std::filesystem::symlink_status(
-                    component_path, filesystem_error);
+        if (auto view = binary_view(asset_browser_.root())) {
+            const auto* entry = view->lookup(relative_path);
+            if (!entry || entry->kind != "meta") {
+                asset_error_ = "The selected model is absent from the asset index.";
+                return false;
+            }
+        } else {
+            std::error_code filesystem_error;
+            const std::filesystem::path canonical_root =
+                std::filesystem::weakly_canonical(
+                    asset_browser_.root(), filesystem_error);
+            if (filesystem_error || canonical_root.empty()) {
+                asset_error_ =
+                    "The configured asset root is unavailable.";
+                return false;
+            }
+            const std::filesystem::path relative =
+                path_from_utf8(relative_path);
+            std::filesystem::path component_path = canonical_root;
+            for (const auto& component : relative) {
+                component_path /= component;
+                const auto status =
+                    std::filesystem::symlink_status(
+                        component_path, filesystem_error);
+                if (filesystem_error) {
+                    asset_error_ =
+                        "Unable to inspect the selected model path.";
+                    return false;
+                }
+                if (std::filesystem::is_symlink(status)) {
+                    asset_error_ =
+                        "Symbolic links are not followed for scene models.";
+                    return false;
+                }
+            }
+            const std::filesystem::path canonical_asset =
+                std::filesystem::weakly_canonical(
+                    canonical_root / relative, filesystem_error);
             if (filesystem_error) {
                 asset_error_ =
-                    "Unable to inspect the selected model path.";
+                    "The selected model asset is unavailable.";
                 return false;
             }
-            if (std::filesystem::is_symlink(status)) {
+            const std::filesystem::path rooted_relative =
+                std::filesystem::relative(
+                    canonical_asset,
+                    canonical_root,
+                    filesystem_error);
+            if (filesystem_error ||
+                path_escapes_asset_root(rooted_relative) ||
+                !std::filesystem::is_regular_file(
+                    canonical_asset, filesystem_error) ||
+                filesystem_error) {
                 asset_error_ =
-                    "Symbolic links are not followed for scene models.";
+                    "The selected model is outside Assets or inaccessible.";
                 return false;
             }
-        }
-        const std::filesystem::path canonical_asset =
-            std::filesystem::weakly_canonical(
-                canonical_root / relative, filesystem_error);
-        if (filesystem_error) {
-            asset_error_ =
-                "The selected model asset is unavailable.";
-            return false;
-        }
-        const std::filesystem::path rooted_relative =
-            std::filesystem::relative(
-                canonical_asset,
-                canonical_root,
-                filesystem_error);
-        if (filesystem_error ||
-            path_escapes_asset_root(rooted_relative) ||
-            !std::filesystem::is_regular_file(
-                canonical_asset, filesystem_error) ||
-            filesystem_error) {
-            asset_error_ =
-                "The selected model is outside Assets or inaccessible.";
-            return false;
         }
 
         constexpr std::string_view manifest_suffix =
@@ -11428,16 +11612,13 @@ void EditorUi::build_ui_localization_panel(
         loc.reset_to_builtins();
         std::string err;
         const std::filesystem::path loc_dir = asset_root() / "localization";
-        const std::size_t loaded_loc =
-            std::filesystem::exists(loc_dir) ? loc.load_directory(loc_dir, &err) : 0U;
+        const std::size_t loaded_loc = loc.load_directory(loc_dir, &err);
         if (!active_loc.empty()) {
             static_cast<void>(loc.set_locale(active_loc));
         }
         gameplay_session_->game_ui().clear_dialogues();
         const std::filesystem::path dlg_dir = asset_root() / "dialogues";
-        const std::size_t loaded_dlg = std::filesystem::exists(dlg_dir)
-            ? gameplay_session_->game_ui().load_dialogue_directory(dlg_dir, &err)
-            : 0U;
+        const std::size_t loaded_dlg = gameplay_session_->game_ui().load_dialogue_directory(dlg_dir, &err);
         ui_loc_status_ = "Loaded " + std::to_string(loaded_loc) +
                          " locale files, " + std::to_string(loaded_dlg) + " dialogue files.";
         if (!err.empty()) {
@@ -11559,6 +11740,12 @@ void scan_cutscene_files(
     std::vector<std::string>& out_files) {
     out_files.clear();
     if (asset_root.empty()) {
+        return;
+    }
+    if (auto view = binary_view(asset_root)) {
+        for (const auto& [name, entry] : view->index().assets) {
+            if (name.ends_with(".naneseq.json")) out_files.push_back(name);
+        }
         return;
     }
     std::error_code ec;
@@ -14352,6 +14539,9 @@ void EditorUi::build_performance(
         lighting_changed = true;
     }
     ImGui::BeginDisabled(!lighting.voxel_gi);
+    lighting_changed |= ImGui::Checkbox("Directional SSILVB (experimental)", &lighting.ssilvb);
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("Refine voxel indirect light with nearby visible surfaces at half resolution.");
     const bool bg_gi_supported = renderer.background_gi_supported();
     bool bg_gi = bg_gi_supported && lighting.background_gi;
     ImGui::BeginDisabled(!bg_gi_supported);
@@ -14515,7 +14705,10 @@ void EditorUi::process_file_commands(
                 auto target = asset_browser_.root() / "scenes" / path_from_utf8(name);
                 if (target.extension() != ".json") target += ".json";
                 std::error_code ec;
-                if (std::filesystem::exists(target, ec) && target != scene_path_) {
+                const auto view = binary_view(asset_browser_.root());
+                const auto key = path_to_utf8(target.lexically_relative(asset_browser_.root()));
+                const bool exists = view ? view->lookup(key) != nullptr : std::filesystem::exists(target, ec);
+                if (exists && target != scene_path_) {
                     save_as_error_ = "A scene with that name already exists.";
                 } else {
                     stop_sequencer_preview(scene, &renderer, &camera);
@@ -14525,6 +14718,7 @@ void EditorUi::process_file_commands(
                         saved_content_revision_ = scene.content_revision();
                         saved_structure_revision_ = scene.structure_revision();
                         scene_file_status_ = "Saved " + path_to_utf8(scene_path_);
+                        refresh_asset_browser();
                         ImGui::CloseCurrentPopup();
                     }
                 }
@@ -14590,7 +14784,7 @@ void EditorUi::process_file_commands(
             "%s",
             target_scene_path.empty()
                 ? "(scene path unavailable)"
-                : target_scene_path.string().c_str());
+                : path_to_utf8(target_scene_path).c_str());
         if (ImGui::Button("Discard and open")) {
             stop_sequencer_preview(scene, &renderer, &camera);
             open_scene(scene);
@@ -14686,8 +14880,7 @@ void EditorUi::open_scene(SceneDocument& scene) {
     pending_model_parent_ = {};
     saved_content_revision_ = scene.content_revision();
     saved_structure_revision_ = scene.structure_revision();
-    scene_file_status_ =
-        "Opened " + scene_path_.string();
+    scene_file_status_ = "Opened " + path_to_utf8(scene_path_);
     scene_replaced_ = true;
     startup_camera_requested_ = true;
     additional_selection_.clear();
@@ -14781,7 +14974,8 @@ bool EditorUi::save_scene_external(
     } else {
         saved_content_revision_ = scene.content_revision();
         saved_structure_revision_ = scene.structure_revision();
-        scene_file_status_ = "Saved " + scene_path_.string();
+        scene_file_status_ = "Saved " + path_to_utf8(scene_path_);
+        refresh_asset_browser();
         return true;
     }
     scene_file_status_ = "Save failed: " + error;

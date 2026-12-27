@@ -161,6 +161,7 @@ void PerformanceMetrics::record_frame(const FrameTimings& timings) noexcept {
     accumulate(TimingIndex::gpu_display, timings.gpu_display_ms);
     accumulate(TimingIndex::gpu_exposure, timings.gpu_exposure_ms);
     accumulate(TimingIndex::gpu_subsurface, timings.gpu_subsurface_ms);
+    accumulate(TimingIndex::gpu_ssilvb, timings.gpu_ssilvb_ms);
     accumulate(TimingIndex::gpu_motion_blur, timings.gpu_motion_blur_ms);
     accumulate(TimingIndex::gpu_depth_prepass, timings.gpu_depth_prepass_ms);
     accumulate(TimingIndex::gpu_voxel_geometry, timings.gpu_voxel_geometry_ms);
@@ -203,6 +204,7 @@ PerformanceSnapshot PerformanceMetrics::snapshot(const bool include_percentile) 
     result.average.gpu_display_ms = average(TimingIndex::gpu_display);
     result.average.gpu_exposure_ms = average(TimingIndex::gpu_exposure);
     result.average.gpu_subsurface_ms = average(TimingIndex::gpu_subsurface);
+    result.average.gpu_ssilvb_ms = average(TimingIndex::gpu_ssilvb);
     result.average.gpu_motion_blur_ms = average(TimingIndex::gpu_motion_blur);
     result.average.gpu_depth_prepass_ms = average(TimingIndex::gpu_depth_prepass);
     result.average.gpu_voxel_geometry_ms = average(TimingIndex::gpu_voxel_geometry);
@@ -457,6 +459,7 @@ BenchmarkResult make_benchmark_result(
     result.average_gpu_display_ms = snapshot.average.gpu_display_ms;
     result.average_gpu_exposure_ms = snapshot.average.gpu_exposure_ms;
     result.average_gpu_subsurface_ms = snapshot.average.gpu_subsurface_ms;
+    result.average_gpu_ssilvb_ms = snapshot.average.gpu_ssilvb_ms;
     result.average_gpu_motion_blur_ms = snapshot.average.gpu_motion_blur_ms;
     result.average_gpu_depth_prepass_ms = snapshot.average.gpu_depth_prepass_ms;
     result.average_gpu_voxel_geometry_ms = snapshot.average.gpu_voxel_geometry_ms;
@@ -521,6 +524,7 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     timing("average_gpu_display_ms", result.average_gpu_display_ms);
     timing("average_gpu_exposure_ms", result.average_gpu_exposure_ms);
     timing("average_gpu_subsurface_ms", result.average_gpu_subsurface_ms);
+    timing("average_gpu_ssilvb_ms", result.average_gpu_ssilvb_ms);
     timing("average_gpu_motion_blur_ms", result.average_gpu_motion_blur_ms);
     timing("average_gpu_depth_prepass_ms", result.average_gpu_depth_prepass_ms);
     append_key(output, "depth_prepass_requested");
@@ -620,6 +624,7 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     boolean("scene_walls", result.scene_walls);
     boolean("dynamic_lighting", result.lighting.dynamic);
     boolean("voxel_gi", result.lighting.voxel_gi);
+    boolean("ssilvb", result.lighting.ssilvb);
     boolean("background_gi", result.lighting.background_gi);
     boolean("background_clouds", result.lighting.background_clouds);
     boolean("background_snow", result.lighting.background_snow);

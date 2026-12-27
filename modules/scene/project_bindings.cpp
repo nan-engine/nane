@@ -1,3 +1,5 @@
+#include "prepared_document.hpp"
+#include "binary_store.hpp"
 #include "project_bindings.hpp"
 #include "gameplay_defaults.hpp"
 #include "contact_properties.hpp"
@@ -120,9 +122,25 @@ bool check_file(const fs::path& root, const fs::path& rel, bool optional) {
     return !ec && actual == target && (fs::is_regular_file(target) || (optional && !fs::exists(target)));
 }
 
-bool read_file(const fs::path& root, std::string_view model, Json& result, std::string& error) {
+bool read_file(const fs::path& root, std::string_view model, Json& result, std::string& error,
+               const std::shared_ptr<AssetVfs>& view) {
     const auto rel = ProjectBindings::file(model);
-    if (rel.empty() || !check_file(root, rel, true)) {
+    if (rel.empty()) {
+        error = "Invalid project binding path.";
+        return false;
+    }
+    if (view) {
+        if (const auto* entry = view->lookup(content_name(rel))) {
+            const auto bytes = view->read_all(*entry,maximum_bytes);
+            result = entry->kind == "meta" ? Json::from_msgpack(bytes) : Json::parse(bytes);
+            if (!ProjectBindings::validate(result,!model.empty(),error)) return false;
+            view->confirm(*entry,0,bytes.size());
+            return true;
+        }
+        result = {{"version",1},{"slots",Json::object()}};
+        return true;
+    }
+    if (!check_file(root, rel, true)) {
         error = "Invalid project binding path.";
         return false;
     }
@@ -320,13 +338,18 @@ bool ProjectBindings::load(const fs::path& assets, std::string_view model, std::
     error.clear();
     try {
         std::error_code ec;
-        auto root = weakly_canonical_asset_path(fs::absolute(assets), ec);
-        if (ec || assets.empty() || !fs::is_directory(root)) {
+        auto view=assets.is_absolute() && assets==assets.lexically_normal() ? mounted_assets(assets) : nullptr;
+        auto root = view ? assets : weakly_canonical_asset_path(fs::absolute(assets), ec);
+        if (!ec && !view && !assets.empty()) view = mounted_assets(root);
+        if (!ec && !view && root.filename() == "assets") view = binary_view(root);
+        if (view && view->index().binary)
+            if (auto pending = view->pending_edit.load()) view = std::move(pending);
+        if (ec || assets.empty() || (!view && !fs::is_directory(root))) {
             error = "Invalid asset root for bindings.";
             return false;
         }
         Json next;
-        if (!read_file(root, model, next, error)) return false;
+        if (!read_file(root, model, next, error, view)) return false;
         model_ = model;
         root_ = std::move(root);
         document_ = std::move(next);
@@ -341,18 +364,27 @@ bool ProjectBindings::save(const Json& candidate, std::string& error) {
     try {
         if (root_.empty()) { error = "Load project bindings before saving."; return false; }
         if (!validate(candidate, !model_.empty(), error)) return false;
+        const auto view = root_.filename() == "assets" ? binary_view(root_) : nullptr;
+        const auto mount = mounted_assets(root_);
+        if (mount && !mount->index().development) {
+            error = "Cannot save bindings to a read-only content package.";
+            return false;
+        }
         const auto still_current = [&] {
             Json disk;
-            if (!read_file(root_, model_, disk, error)) return false;
+            if (!read_file(root_, model_, disk, error, view ? binary_view(root_) : nullptr)) return false;
             if (disk == document_) return true;
             error = "Bindings changed on disk. Reload before saving.";
             return false;
         };
         if (!still_current()) return false;
+        const auto exists = [&](const std::string& name) {
+            return view ? view->lookup(name) != nullptr : check_file(root_,utf8_path(name),false);
+        };
         const auto asset_exists = [&](const std::string& id, const Json& item) {
             if (!asset_type(item.at("type").get_ref<const std::string&>())) return true;
             const auto& name = item.at("value").get_ref<const std::string&>();
-            if (name.empty() || check_file(root_,utf8_path(name),false)) return true;
+            if (name.empty() || exists(name)) return true;
             error = "Missing or redirected asset for " + id + ": " + name;
             return false;
         };
@@ -366,7 +398,7 @@ bool ProjectBindings::save(const Json& candidate, std::string& error) {
                 if (source.starts_with('@')) {
                     if (project.document().empty() && !project.load(root_,{},error)) return false;
                     if (project.slot(std::string_view(source).substr(1),"audio")) continue;
-                } else if (check_file(root_, utf8_path(source), false)) {
+                } else if (exists(source)) {
                     continue;
                 }
                 error.assign("Unknown audio source for marker on ").append(id).append(": ").append(source);
@@ -379,9 +411,18 @@ bool ProjectBindings::save(const Json& candidate, std::string& error) {
                     if (!asset_exists(std::string(type).append(".").append(key),item)) return false;
         if (!model_.empty() && !validate_model(candidate, error)) return false;
         auto updated = candidate;
+        const auto path = root_ / file(model_);
+        if (view) {
+            if (Json::to_msgpack(updated).size() > maximum_bytes) {
+                error = "Project bindings exceed 4 MiB.";
+                return false;
+            }
+            if (!still_current() || !store_document(path,updated,error)) return false;
+            document_.swap(updated);
+            return true;
+        }
         const auto bytes = updated.dump(2) + "\n";
         if (bytes.size() > maximum_bytes) { error = "Project bindings exceed 4 MiB."; return false; }
-        const auto path = root_ / file(model_);
         fs::create_directories(path.parent_path());
         auto tmp = path;
         tmp += ".tmp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());

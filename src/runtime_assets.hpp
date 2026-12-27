@@ -4,6 +4,7 @@
 #include "solar_day.hpp"
 
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -13,6 +14,7 @@ namespace nane {
 inline constexpr const char* canonical_scene_relative_path =
     "scenes/editor_scene.json";
 
+class AssetVfs;
 struct RuntimeAssetRoot {
     std::filesystem::path path{};
     std::filesystem::path project_root{};
@@ -22,6 +24,8 @@ struct RuntimeAssetRoot {
     std::string startup_scene_relative_path{canonical_scene_relative_path};
     bool project_owned = false;
     bool project_keyboard_shortcuts = false;
+    bool prepared = false;
+    bool development = false;
     std::string ocean_shader{};
     std::string surface_shader{};
     bool temporal_anti_aliasing = false;
@@ -37,6 +41,14 @@ struct RuntimeAssetRoot {
         return ocean_shader.empty() ? std::filesystem::path{} : path / "shaders" / ocean_shader;
     }
 };
+
+struct DevUpdates {
+    virtual ~DevUpdates()=default;
+    // No lock, allocation or OS query while there are no pending changes.
+    virtual std::shared_ptr<AssetVfs> take(std::string& error)=0;
+};
+std::unique_ptr<DevUpdates> observe_dev_assets(const RuntimeAssetRoot& root);
+std::shared_ptr<AssetVfs> mount_runtime_assets(const RuntimeAssetRoot& root);
 
 // Assets installed alongside a host are independent of the open game project.
 [[nodiscard]] std::optional<std::filesystem::path> executable_directory();
@@ -55,6 +67,7 @@ struct RuntimeAssetRoot {
 //    project executables work from any working directory.
 // 5. Current working directory inside a valid project (project.naneproject.json).
 // 6. Engine checkout (CMakeLists.txt + assets/) or packaged <exe>/assets.
+[[nodiscard]] std::optional<RuntimeAssetRoot> find_runtime_asset_root(std::string_view,std::shared_ptr<AssetVfs>*);
 [[nodiscard]] std::optional<RuntimeAssetRoot> find_runtime_asset_root(
     std::string_view explicit_project_path = {});
 

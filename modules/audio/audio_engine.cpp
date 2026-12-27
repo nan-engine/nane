@@ -1,4 +1,6 @@
 #include "audio_engine.hpp"
+#include <bit>
+#include "asset_vfs.hpp"
 #include "project_bindings.hpp"
 #include "audio_math.hpp"
 #include "weather_recordings.hpp"
@@ -150,6 +152,11 @@ struct StereoStreamRing final {
 #endif
 
 struct ResidentClipSlot final {
+    std::string source;
+    std::uint64_t source_hash{}, request_hash{};
+    AudioPcmRange range{};
+    std::atomic<std::uint64_t> played_prefix{};
+    bool pinned{};
     std::string key{};
     std::vector<float> samples{};
     std::uint32_t channels = 2U;
@@ -161,6 +168,8 @@ struct ResidentClipSlot final {
 struct StreamSlot final {
     StereoStreamRing ring{};
     AudioStreamReader reader{};
+    // Worker-owned, reinitialized before active_for_worker publishes a new reader.
+    std::size_t refill_goal{};
     bool loop = false;
     std::atomic<bool> active_for_worker{false};
     std::atomic<std::uint32_t> active_voices{0U};
@@ -323,6 +332,7 @@ struct MixerCommand final {
     bool flag_b = false;
     bool flag_c = false;
     bool flag_d = false;
+    bool probe = false;
     AudioListenerState listener{};
     AudioSpatialParams spatial{};
     AudioReverbState reverb{};
@@ -354,6 +364,19 @@ struct MixerVoice final {
     float stream_curr_l = 0.0F;
     float stream_curr_r = 0.0F;
     bool stream_primed = false;
+    bool stream_last = false;
+    bool probe = false;
+    VoicePlaybackSample measurement{};
+
+    void record(float gain) noexcept {
+        auto& sample=measurement;
+        ++sample.frames;
+        for (const float value:{lp_state_l*smooth_gain_l*gain, lp_state_r*smooth_gain_r*gain}) {
+            sample.peak=std::max(sample.peak,std::abs(value));
+            sample.invalid|=!std::isfinite(value);
+            sample.pcm_hash=(sample.pcm_hash^std::bit_cast<std::uint32_t>(value))*1099511628211ULL;
+        }
+    }
     float base_volume = 1.0F;
     float base_pitch = 1.0F;
     float envelope_gain = 1.0F;
@@ -457,6 +480,9 @@ struct AudioEngineState {
 
     // Lock-free command channel to real-time mixer.
     SpscRingQueue<MixerCommand, command_queue_capacity> command_queue{};
+    SpscRingQueue<VoicePlaybackSample,2> finished_probes{};
+    AudioPcmRange probe_range{};
+    bool probe_pending{}; // Host only, prevents overlapping measurements.
     std::uint64_t next_command_seq = 1U;
     // Stop cannot be dropped even if the normal mixer command queue is full.
     std::atomic<std::uint64_t> stop_thunder_through{0};
@@ -514,6 +540,7 @@ struct AudioEngineState {
         if (!v.active) {
             return;
         }
+        if (v.probe) (void)finished_probes.try_push(v.measurement);
         release_voice_resource_on_mixer(v);
         v.active = false;
         v.generation = 0U;
@@ -610,6 +637,8 @@ struct AudioEngineState {
                 v.spatial = cmd.flag_b;
                 v.is_streaming = cmd.flag_c;
                 v.is_preview = cmd.flag_d;
+                v.probe = cmd.probe;
+                v.measurement.streaming = v.is_streaming;
                 v.spatial_params = cmd.spatial;
                 if (cmd.fade_seconds > 1.0e-4F) {
                     v.envelope_gain = 0.0F;
@@ -861,6 +890,7 @@ struct AudioEngineState {
                     }
                 }
 
+                const auto first_cursor=v.cursor;
                 for (std::size_t f = 0U; f < frames; ++f) {
                     if (is_thunder && v.thunder_frames_left == 0) {
                         finished = true;
@@ -935,6 +965,7 @@ struct AudioEngineState {
                     }
                     bus_out[f * 2U] += v.lp_state_l * v.smooth_gain_l * env;
                     bus_out[f * 2U + 1U] += v.lp_state_r * v.smooth_gain_r * env;
+                    if (v.probe) v.record(env);
 
                     if (reverb_send_gain > 1.0e-4F) {
                         const float send = 0.5F * (v.lp_state_l + v.lp_state_r) *
@@ -945,18 +976,33 @@ struct AudioEngineState {
 
                     v.cursor += static_cast<double>(effective_pitch);
                 }
+                if (!is_thunder && effective_pitch==1.F && (target_l!=0.F || target_r!=0.F)) {
+                    // Single audio writer. The host never touches the samples or issues I/O here.
+                    auto& prefix=resident_clips[v.resource_index].played_prefix;
+                    const auto previous=prefix.load(std::memory_order_relaxed);
+                    if (first_cursor<=static_cast<double>(previous) && v.cursor>static_cast<double>(previous))
+                        prefix.store(static_cast<std::uint64_t>(v.cursor),std::memory_order_relaxed);
+                }
             } else {
                 if (v.resource_index >= max_stream_slots) {
                     deactivate_mixer_voice(slot);
                     continue;
                 }
                 StereoStreamRing& ring = stream_slots[v.resource_index].ring;
+                if (v.probe && !ring.reached_eof.load(std::memory_order_acquire)) {
+                    const auto available=static_cast<std::uint32_t>(ring.available_to_read());
+                    auto& sample=v.measurement;
+                    sample.min_buffered=std::min(sample.min_buffered,available);
+                    sample.max_buffered=std::max(sample.max_buffered,available);
+                    if (!v.stream_primed && !available) ++sample.starved;
+                }
                 if (!v.stream_primed) {
                     float l0 = 0.0F, r0 = 0.0F, l1 = 0.0F, r1 = 0.0F;
                     if (ring.pop_frame(l0, r0)) {
                         if (!ring.pop_frame(l1, r1)) {
                             l1 = l0;
                             r1 = r0;
+                            v.stream_last=ring.reached_eof.load(std::memory_order_acquire);
                         }
                         v.stream_prev_l = l0;
                         v.stream_prev_r = r0;
@@ -974,6 +1020,10 @@ struct AudioEngineState {
                         while (v.cursor >= 1.0) {
                             float next_l = 0.0F;
                             float next_r = 0.0F;
+                            if (v.stream_last) {
+                                finished=true;
+                                break;
+                            }
                             if (ring.pop_frame(next_l, next_r)) {
                                 v.stream_prev_l = v.stream_curr_l;
                                 v.stream_prev_r = v.stream_curr_r;
@@ -982,8 +1032,16 @@ struct AudioEngineState {
                                 v.cursor -= 1.0;
                             } else {
                                 if (ring.reached_eof.load(std::memory_order_acquire)) {
-                                    finished = true;
+                                    // A producer can publish the last frames between pop and EOF.
+                                    if (ring.available_to_read()) continue;
+                                    // The final interpolation endpoint still belongs to the signal.
+                                    v.stream_prev_l=v.stream_curr_l;
+                                    v.stream_prev_r=v.stream_curr_r;
+                                    v.stream_last=true;
+                                    v.cursor-=1.;
+                                    continue;
                                 } else {
+                                    if (v.probe) ++v.measurement.starved;
                                     // Temporary starvation: hold silence cleanly.
                                     v.stream_prev_l = 0.0F;
                                     v.stream_prev_r = 0.0F;
@@ -1035,6 +1093,7 @@ struct AudioEngineState {
                         const float env = v.envelope_gain;
                         bus_out[f * 2U] += v.lp_state_l * v.smooth_gain_l * env;
                         bus_out[f * 2U + 1U] += v.lp_state_r * v.smooth_gain_r * env;
+                        if (v.probe) v.record(env);
 
                         if (reverb_send_gain > 1.0e-4F) {
                             const float send =
@@ -1241,10 +1300,19 @@ struct AudioEngineState {
             if (slot.ring.reached_eof.load(std::memory_order_relaxed)) {
                 continue;
             }
-            while (slot.ring.available_to_write() >= stream_refill_chunk_frames) {
+            // Start at four refill quanta. Expand only after a slow read or a low-water event.
+            const auto buffered=slot.ring.available_to_read();
+            if (buffered<stream_refill_chunk_frames/2)
+                slot.refill_goal=std::min(stream_ring_frames,slot.refill_goal*2);
+            while (slot.active_voices.load(std::memory_order_acquire) &&
+                   slot.ring.available_to_write()>=stream_ring_frames-slot.refill_goal+stream_refill_chunk_frames) {
+                const auto begin=std::chrono::steady_clock::now();
                 bool reached_end = false;
                 const std::size_t got = slot.reader.read_stereo_frames(
                     temp, slot.loop, reached_end);
+                const auto latency=std::chrono::steady_clock::now()-begin;
+                if (latency>std::chrono::milliseconds(15))
+                    slot.refill_goal=std::min(stream_ring_frames,slot.refill_goal*2);
                 if (got > 0U) {
                     slot.ring.push_frames(temp.data(), got);
                 }
@@ -1334,7 +1402,8 @@ struct AudioEngineState {
     void evict_unused_resident_clips_if_needed(const std::size_t incoming_bytes) {
         if (resident_pcm_bytes + incoming_bytes <=
                 options.maximum_resident_pcm_bytes &&
-            clip_index_by_key.size() < max_resident_clips) {
+            clip_index_by_key.size() < max_resident_clips &&
+            std::ranges::any_of(resident_clips,[](const auto& slot){return !slot.ready.load(std::memory_order_acquire);})) {
             return;
         }
         const std::uint64_t ack =
@@ -1346,13 +1415,17 @@ struct AudioEngineState {
         }
         for (std::uint32_t i = 0U; i < max_resident_clips; ++i) {
             ResidentClipSlot& slot = resident_clips[i];
-            if (!slot.ready.load(std::memory_order_acquire) ||
+            if (slot.pinned || !slot.ready.load(std::memory_order_acquire) ||
                 slot.active_voices.load(std::memory_order_acquire) != 0U) {
                 continue;
             }
             const std::size_t freed = slot.samples.size() * sizeof(float);
             slot.ready.store(false, std::memory_order_release);
-            clip_index_by_key.erase(slot.key);
+            if (const auto it=clip_index_by_key.find(slot.key);it!=clip_index_by_key.end() && it->second==i)
+                clip_index_by_key.erase(it);
+            slot.source.clear();
+            slot.range={};
+            slot.played_prefix.store(0,std::memory_order_relaxed);
             slot.key.clear();
             slot.samples.clear();
             slot.samples.shrink_to_fit();
@@ -1381,8 +1454,9 @@ struct AudioEngineState {
         const std::string key(relative_path);
 
         CookedAudioAsset decoded{};
+        AudioPcmRange range;
         if (!load_cooked_audio_asset(
-                canonical_root, relative_path, decoded, error, sample_rate)) {
+                canonical_root, relative_path, decoded, error, sample_rate,range)) {
             if (error.find("enable streaming") != std::string::npos) {
                 out_prefer_stream = true;
             }
@@ -1414,6 +1488,15 @@ struct AudioEngineState {
 
         ResidentClipSlot& slot = resident_clips[chosen];
         slot.key = key;
+        slot.source=content_name(decoded.resolved_source_relative_path);
+        slot.range=range;
+        slot.pinned=false;
+        if (auto mount=mounted_assets(canonical_root)) {
+            const auto* source=mount->lookup(slot.source);
+            const auto* request=mount->lookup(key);
+            slot.source_hash=source ? source->hash : 0;
+            slot.request_hash=request ? request->hash : 0;
+        }
         slot.channels = decoded.channels;
         slot.frame_count = decoded.frame_count;
         slot.samples = std::move(decoded.samples);
@@ -1454,6 +1537,7 @@ struct AudioEngineState {
         slot.ring.allocate_once();
         slot.ring.reset();
         slot.loop = loop;
+        slot.refill_goal=4*stream_refill_chunk_frames;
 
         // Synchronous prefill of ~85 ms eliminates initial callback underrun.
         std::array<float, stream_prefill_frames * 2U> prefill{};
@@ -1707,13 +1791,70 @@ void AudioEngine::stop_all_audio() noexcept {
 
 bool AudioEngine::reload_bindings(std::string& error) {
     if (!state_) { error = "AudioEngine is not initialized."; return false; }
-    return state_->bindings.load(state_->canonical_root, {}, error);
+    if (!state_->bindings.load(state_->canonical_root, {}, error)) return false;
+    if (auto mount=mounted_assets(state_->canonical_root)) {
+        // Active mixer voices keep their immutable slot. Only subsequent starts resolve a changed clip.
+        std::erase_if(state_->clip_index_by_key,[&](const auto& pair) {
+            auto& slot=state_->resident_clips[pair.second];
+            if (slot.source.empty()) return false;
+            const auto* source=mount->lookup(slot.source);
+            const auto* request=mount->lookup(pair.first);
+            if (source && request && slot.source_hash==source->hash && slot.request_hash==request->hash) return false;
+            slot.pinned=false;
+            return true;
+        });
+    }
+    return true;
 }
 
-AudioVoiceHandle AudioEngine::play_asset(
+void AudioEngine::confirm_playback() const {
+    if (!state_) return;
+    const auto mount=mounted_assets(state_->canonical_root);
+    if (!mount) return;
+    for (const auto& slot:state_->resident_clips) {
+        if (!slot.range.stride || !slot.ready.load(std::memory_order_acquire)) continue;
+        const auto* source=mount->lookup(slot.source);
+        const auto frames=slot.played_prefix.load(std::memory_order_relaxed);
+        if (source && slot.source_hash==source->hash && frames && frames<=slot.frame_count)
+            mount->confirm(*source,slot.range.offset,frames*slot.range.stride);
+    }
+}
+
+bool AudioEngine::pin_clip(std::string_view path,std::string& error) {
+    if (!state_) { error="Audio engine not initialized"; return false; }
+    std::uint32_t index{};
+    bool stream{};
+    if (!state_->acquire_resident_clip(path,index,stream,error)) return false;
+    state_->resident_clips[index].pinned=true;
+    return true;
+}
+
+AudioVoiceHandle AudioEngine::play_asset(std::string_view path,const AudioPlayParams& params,std::string& error) {
+    return play_asset_impl(path,params,error,false);
+}
+
+AudioVoiceHandle AudioEngine::play_probe(std::string_view path,bool streaming,std::string& error) {
+    if (!state_ || state_->probe_pending) {
+        error="Audio probe unavailable or busy";
+        return {};
+    }
+    // Keep diagnostics below the audible level without changing the device or other voices.
+    auto result=play_asset_impl(path,{.volume=0.000001F,.streaming=streaming},error,true);
+    state_->probe_pending=bool(result);
+    return result;
+}
+
+bool AudioEngine::take_probe(VoicePlaybackSample& sample) noexcept {
+    if (!state_ || !state_->probe_pending || !state_->finished_probes.try_pop(sample)) return false;
+    sample.source=state_->probe_range;
+    state_->probe_pending=false;
+    return true;
+}
+
+AudioVoiceHandle AudioEngine::play_asset_impl(
     std::string_view relative_asset_path,
     const AudioPlayParams& params,
-    std::string& error) {
+    std::string& error, bool probe) {
     error.clear();
     if (!state_) {
         error = "AudioEngine is not initialized.";
@@ -1817,7 +1958,9 @@ AudioVoiceHandle AudioEngine::play_asset(
     state_->mixer_live_generations[handle.slot].store(
         handle.generation, std::memory_order_release);
 
-    state_->push_command(MixerCommand{
+    if (probe) state_->probe_range=use_streaming ? state_->stream_slots[resource_index].reader.pcm_range_info()
+                                                 : state_->resident_clips[resource_index].range;
+    if (!state_->push_command(MixerCommand{
         .kind = MixerCommandKind::start_voice,
         .handle = handle,
         .bus = effective.bus,
@@ -1829,8 +1972,15 @@ AudioVoiceHandle AudioEngine::play_asset(
         .flag_b = effective.spatial,
         .flag_c = use_streaming,
         .flag_d = effective.is_preview,
+        .probe = probe,
         .spatial = effective.spatial_params,
-    });
+    })) {
+        state_->mixer_live_generations[handle.slot].store(0U,std::memory_order_release);
+        if (use_streaming) state_->stream_slots[resource_index].active_voices.fetch_sub(1U,std::memory_order_acq_rel);
+        else state_->resident_clips[resource_index].active_voices.fetch_sub(1U,std::memory_order_acq_rel);
+        error="Audio command queue full";
+        return {};
+    }
     return handle;
 }
 

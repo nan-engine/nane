@@ -47,6 +47,8 @@ struct LightingSettings {
     bool cycle = true;
     // Optional independent cascade refresh; full-atlas baseline remains available.
     bool cascade_cache = false;
+    // Optional current-frame directional screen-space refinement of voxel GI.
+    bool ssilvb = false;
     double hour = 14.0;
     double day_seconds = 600.0;
     float gi_extent = 64.0F;

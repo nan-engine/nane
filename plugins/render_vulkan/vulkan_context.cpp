@@ -558,6 +558,15 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
     VkPhysicalDeviceFeatures2 features2{};
     features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features2.pNext = &features11;
+    VkPhysicalDeviceSubgroupProperties mip_subgroup{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceProperties2 mip_props{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,.pNext=&mip_subgroup};
+    vkGetPhysicalDeviceProperties2(physical_device_,&mip_props);
+    mip_feedback_=supported2.features.fragmentStoresAndAtomics && properties_.limits.maxPerStageDescriptorStorageBuffers>=16 &&
+        (mip_subgroup.supportedStages&VK_SHADER_STAGE_FRAGMENT_BIT) &&
+        (mip_subgroup.supportedOperations&VK_SUBGROUP_FEATURE_QUAD_BIT);
+    if (const auto* profile=SDL_getenv("NANE_PROFILE_MIPS"); profile && std::string_view(profile)=="1" && !mip_feedback_)
+        throw std::runtime_error("Mip diagnostics require fragment atomics, quad operations and 16 storage buffers");
+    features2.features.fragmentStoresAndAtomics=mip_feedback_ ? VK_TRUE : VK_FALSE;
     features2.features.shaderInt16 =
         fsr3_device_compatible_ ? VK_TRUE : VK_FALSE;
     indirect_first_instance_ = supported2.features.drawIndirectFirstInstance == VK_TRUE;

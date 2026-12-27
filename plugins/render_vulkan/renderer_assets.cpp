@@ -1,4 +1,5 @@
 #include "vulkan_renderer.hpp"
+#include "asset_vfs.hpp"
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
@@ -449,6 +450,179 @@ void VulkanRenderer::preload_editor_models_batch(
         flush_sub_batch();
     }
 }
+void VulkanRenderer::select_cold_groups(const SceneDocument& scene,const SceneRenderView& view,
+    const std::filesystem::path& root) {
+    auto old=std::move(cold_instances_);
+    auto previous=std::move(cold_models_);
+    cold_instances_.clear();
+    cold_models_.clear();
+    if (cluster_lod_enabled_ || mesh_shader_mode_!=MeshShaderMode::off ||
+        (async_assets_ && old.empty()) || root.empty()) return;
+    const auto mount=mounted_assets(root);
+    if (!mount || !mount->trace_enabled()) return;
+    // Preserve geometry that can contribute to a GI cascade for any recorded
+    // entry. Include a full brick of margin for snapping and cone filtering.
+    const auto& origins=mount->index().entry_eyes;
+    if (gi_provisioned_ && origins.empty()) return;
+    const auto extent=lighting_settings_.gi_extent*(1U<<(gi_cascade_count-1))*
+        (.5F+float(gi_brick_size)/gi_resolution);
+    std::unordered_map<std::uint64_t,const ColdInstance*> by_id;
+    auto key=[](SceneNodeId id) { return (std::uint64_t(id.generation)<<32)|id.index; };
+    for (const auto& item:old) by_id.emplace(key(item.id),&item);
+    auto& sorted=editor_model_sort_scratch_;
+    std::size_t output{};
+    for (std::size_t i=0;i<sorted.size();) {
+        const auto name=view.models[sorted[i]].asset_path;
+        auto end=i+1;
+        while (end<sorted.size() && view.models[sorted[end]].asset_path==name) ++end;
+        const auto* entry=mount->lookup(name);
+        // Visual deferral is never permission to postpone a collider or a rig.
+        bool eligible=entry && entry->entry_bounds && !find_editor_model_asset_index(name);
+        for (auto j=i;j<end && eligible;++j) {
+            const auto& instance=view.models[sorted[j]];
+            const auto shape=scene.collider(instance.id);
+            eligible=instance.id && !instance.layer_id && !instance.placement && shape && !shape->get().enabled;
+            if (eligible && gi_provisioned_) {
+                const auto& box=*entry->entry_bounds;
+                const auto b=transform_bounds({{box[0],box[1],box[2]},{box[3],box[4],box[5]}},
+                    instance.model_row_0,instance.model_row_1,instance.model_row_2);
+                for (const auto eye:origins)
+                    if (glm::all(glm::lessThanEqual(glm::abs(glm::vec3(eye[0],eye[1],eye[2])-b.center),b.extent+extent))) eligible=false;
+            }
+            if (async_assets_ && eligible) {
+                const auto prior=by_id.find(key(instance.id));
+                eligible=prior!=by_id.end() && previous[prior->second->request].key==name;
+            }
+        }
+        if (!eligible) {
+            for (;i<end;++i) sorted[output++]=sorted[i];
+            continue;
+        }
+        const auto& box=*entry->entry_bounds;
+        const auto request=static_cast<unsigned>(cold_models_.size());
+        cold_models_.push_back({{root,std::string(name)},std::string(name)});
+        auto& model=cold_models_.back();
+        // Visibility of a distant group is not a demand for its finest LOD.
+        // Start with its available fallback, and let camera and shadow draws
+        // request exactly the missing level through the normal promotion path.
+        model.request.requested_lod=entry->entry_lod;
+        model.queued=std::ranges::any_of(asset_requests_,[&](const auto& job){return job.path==name;});
+        for (;i<end;++i) {
+            const auto& item=view.models[sorted[i]];
+            auto& object=cold_instances_.emplace_back();
+            if (const auto old_node=by_id.find(key(item.id));old_node!=by_id.end()) object=*old_node->second;
+            object.id=item.id;
+            object.initial={item.model_row_0,item.model_row_1,item.model_row_2};
+            object.local={{box[0],box[1],box[2]},{box[3],box[4],box[5]}};
+            object.request=request;
+        }
+    }
+    sorted.resize(output);
+}
+
+void VulkanRenderer::request_visible_geometry() {
+    if (!async_assets_ || asset_requests_pending_>=2 || asset_requests_.size()>=1024) return;
+    const auto& vp=previous_unjittered_view_projection_;
+    const glm::vec3 direction=glm::normalize(glm::vec3(vp[0].w,vp[1].w,vp[2].w));
+    const ViewFrustum camera(vp);
+    std::array<std::optional<ViewFrustum>,4> shadows;
+    if (visibility_settings_.dynamic_shadows && lighting_settings_.dynamic)
+        for (unsigned i=0;i<shadows.size();++i) shadows[i].emplace(lighting_uniforms_.shadow_matrices[i]);
+    unsigned best=UINT32_MAX;
+    float rank=-1.F;
+    for (auto& instance:cold_instances_) {
+        auto& model=cold_models_[instance.request];
+        if (model.queued || !runtime_transforms_.contains(instance.id)) continue;
+        const auto rows=runtime_transforms_.current(instance.id);
+        const auto bounds=transform_bounds(instance.local,rows.x,rows.y,rows.z);
+        unsigned visible=camera.intersects(bounds) ? 1U : 0U;
+        for (unsigned i=0;i<shadows.size();++i)
+            if (shadows[i] && shadows[i]->intersects(bounds)) visible|=2U<<i;
+        const auto coverage=lighting_settings_.gi_extent*(1U<<(gi_cascade_count-1))*
+            (.5F+float(gi_brick_size)/gi_resolution);
+        if (gi_provisioned_ && glm::all(glm::lessThanEqual(glm::abs(lod_camera_position_-bounds.center),bounds.extent+coverage)))
+            visible|=32U;
+        if (instance.initial_visibility==UINT32_MAX) {
+            instance.initial_visibility=visible&31U;
+            instance.initial_camera=lod_camera_position_;
+            instance.initial_direction=direction;
+            if (!(visible&32U)) continue;
+        }
+        if (!visible) continue;
+        const auto delta=instance.initial_camera-lod_camera_position_;
+        // A newly intersected cascade needs the original caster even when the
+        // camera cannot see it. A turn may uncover previously occluded surfaces.
+        if (!(visible&~instance.initial_visibility) && rows==instance.initial &&
+            glm::dot(instance.initial_direction,direction)>=std::cos(.125F) &&
+            glm::dot(delta,delta)<=glm::dot(bounds.extent,bounds.extent)*.015625F) continue;
+        const auto eye=lod_camera_position_-bounds.center;
+        const float priority=(visible&1U ? 1.F : 0.F)+
+            glm::length(bounds.extent)/std::max(glm::length(eye)+glm::length(bounds.extent),1.e-6F);
+        if (priority>rank) {best=instance.request;rank=priority;}
+    }
+    if (best==UINT32_MAX) return;
+    auto& model=cold_models_[best];
+    model.queued=true;
+    asset_requests_.push_back(std::move(model.request));
+    ++asset_requests_pending_;
+}
+
+void VulkanRenderer::request_finer_model(unsigned index,unsigned level) noexcept {
+    auto& asset=editor_model_assets_[index];
+    if (level<asset.entry_lod && asset.ready && !asset.promoting) {
+        asset.requested_lod=std::min(asset.requested_lod,level);
+        asset.finer_requested=geometry_requested_=true;
+    }
+}
+
+void VulkanRenderer::pump_geometry() {
+    if (!async_assets_ || asset_requests_pending_>=2 || asset_requests_.size()>=1024) return;
+    for (auto it=deferred_models_.begin();it!=deferred_models_.end();++it) {
+        const auto current=find_editor_model_asset_index(it->path);
+        if (!current || !editor_model_assets_[*current].finer_requested) continue;
+        // Requests own their path storage from initial preparation. Never issue
+        // speculative reads for an invisible model merely because the queue is idle.
+        it->requested_lod=editor_model_assets_[*current].requested_lod;
+        asset_requests_.push_back(std::move(*it));
+        deferred_models_.erase(it);
+        editor_model_assets_[*current].promoting=true;
+        editor_model_assets_[*current].finer_requested=false;
+        ++asset_requests_pending_;
+        return;
+    }
+    geometry_requested_=false;
+}
+
+void VulkanRenderer::promote_model(unsigned completed) {
+    auto& next=editor_model_assets_[completed];
+    next.ready=true;
+    const auto current=find_editor_model_asset_index(next.relative_path);
+    if (!current || *current==completed) return;
+    auto& resident=editor_model_assets_[*current];
+    if (next.entry_lod>=resident.entry_lod || next.vertex_count<resident.vertex_count)
+        throw std::runtime_error("Incompatible streaming model replacement");
+    std::uint64_t needed=skinned_pool_vertex_cursor_;
+    for (const auto& slot:skinned_node_slots_) if (slot.asset_index==*current)
+        needed+=next.vertex_count-slot.vertex_count;
+    if (needed>max_skinned_pool_vertices_)
+        throw std::runtime_error("Streamed pose exceeds skinned vertex pool");
+    // The old slot stays owned by the bounded residency group until retirement.
+    // The previous frame may still reference its buffers, descriptors and palette.
+    std::swap(resident,next);
+    if (profile_content_) next.profile_source=std::move(next.relative_path);
+    next.relative_path.clear();
+    next.ready=false;
+    if (resident.is_skinned()) {
+        for (auto& slot:skinned_node_slots_) if (slot.asset_index==*current) {
+            slot.vertex_count=resident.vertex_count;
+            slot.initialized_prev_pool=false;
+            slot.dirty_pools_remaining=2;
+            slot.posed_bounds.reset();
+        }
+        compact_skinned_node_slots();
+    }
+}
+
 bool VulkanRenderer::poll_assets() {
     if (!async_assets_ || asset_requests_pending_ == 0) {
         return false;
@@ -459,7 +633,7 @@ bool VulkanRenderer::poll_assets() {
             return false;
         }
         if (uploading_model_) {
-            editor_model_assets_[*uploading_model_].ready = true;
+            promote_model(*uploading_model_);
         }
         asset_requests_[*uploading_request_].done = true;
         --asset_requests_pending_;
@@ -472,7 +646,7 @@ bool VulkanRenderer::poll_assets() {
     if (auto completed = asset_preparation_.poll(); completed.has_value()) {
         auto &prepared = completed.value();
         const auto request = std::ranges::find_if(
-            asset_requests_, [&](const auto &r) { return r.path == prepared.path; });
+            asset_requests_, [&](const auto &r) { return !r.done && r.path == prepared.path; });
         assert(request != asset_requests_.end());
         if (!prepared.model) {
             request->error = std::move(prepared.error);
@@ -491,7 +665,7 @@ bool VulkanRenderer::poll_assets() {
     }
     for (auto &request : asset_requests_) {
         if (!request.done && !request.queued) {
-            if (!asset_preparation_.request(request.root, request.path, resident_editor_texture_paths(), cluster_lod_enabled_, mesh_shader_mode_)) {
+            if (!asset_preparation_.request(request.root, request.path, resident_editor_texture_paths(), cluster_lod_enabled_, mesh_shader_mode_,request.requested_lod)) {
                 break;
             }
             request.queued = true;

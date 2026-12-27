@@ -1,3 +1,6 @@
+#include "asset_vfs.hpp"
+#include "metadata_io.hpp"
+#include "local_storage.hpp"
 #include "game_overlay.hpp"
 #include "camera_projection.hpp"
 #include "png_encoder.hpp"
@@ -10,7 +13,9 @@
 #include <glm/vec4.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -676,6 +681,43 @@ bool save_game_ui_font_atlas_file(
         return false;
     }
 
+    nlohmann::json glyph_array = nlohmann::json::array();
+    for (const auto& g : atlas.glyphs) {
+        glyph_array.push_back(nlohmann::json{
+            {"codepoint", g.codepoint},
+            {"uv_min", {g.uv_min.x, g.uv_min.y}},
+            {"uv_max", {g.uv_max.x, g.uv_max.y}},
+            {"size_px", {g.size_px.x, g.size_px.y}},
+            {"bearing_px", {g.bearing_px.x, g.bearing_px.y}},
+            {"advance_px", g.advance_px},
+        });
+    }
+
+    nlohmann::json root{
+        {"format", "nane_font_atlas_v1"},
+        {"width", atlas.width},
+        {"height", atlas.height},
+        {"base_pixel_size", atlas.base_pixel_size},
+        {"cap_height_px", atlas.cap_height_px},
+        {"line_height_px", atlas.line_height_px},
+        {"sdf", atlas.sdf},
+        {"sdf_spread_px", atlas.sdf_spread_px},
+        {"solid_uv_min", {atlas.solid_uv_min.x, atlas.solid_uv_min.y}},
+        {"solid_uv_max", {atlas.solid_uv_max.x, atlas.solid_uv_max.y}},
+        {"glyphs", std::move(glyph_array)},
+    };
+
+    for (auto base=json_path.parent_path(); !base.empty() && base!=base.root_path(); base=base.parent_path()) {
+        if (!metadata_io::managed(base)) continue;
+        // One atomic record keeps metrics and their R8 texels in sync.
+        root["pixels_r8"] = nlohmann::json::binary(atlas.pixels_r8);
+        std::string error;
+        const auto saved = metadata_io::save(json_path,root,16U<<20,error);
+        if (!saved.value_or(false) && error_message)
+            *error_message = saved ? std::move(error) : "Font store is no longer available.";
+        return saved.value_or(false);
+    }
+
     std::error_code ec;
     if (json_path.has_parent_path()) {
         std::filesystem::create_directories(json_path.parent_path(), ec);
@@ -723,33 +765,7 @@ bool save_game_ui_font_atlas_file(
         return false;
     }
 
-    nlohmann::json glyph_array = nlohmann::json::array();
-    for (const auto& g : atlas.glyphs) {
-        glyph_array.push_back(nlohmann::json{
-            {"codepoint", g.codepoint},
-            {"uv_min", {g.uv_min.x, g.uv_min.y}},
-            {"uv_max", {g.uv_max.x, g.uv_max.y}},
-            {"size_px", {g.size_px.x, g.size_px.y}},
-            {"bearing_px", {g.bearing_px.x, g.bearing_px.y}},
-            {"advance_px", g.advance_px},
-        });
-    }
-
-    const nlohmann::json root{
-        {"format", "nane_font_atlas_v1"},
-        {"image", png_path.filename().string()},
-        {"width", atlas.width},
-        {"height", atlas.height},
-        {"base_pixel_size", atlas.base_pixel_size},
-        {"cap_height_px", atlas.cap_height_px},
-        {"line_height_px", atlas.line_height_px},
-        {"sdf", atlas.sdf},
-        {"sdf_spread_px", atlas.sdf_spread_px},
-        {"solid_uv_min", {atlas.solid_uv_min.x, atlas.solid_uv_min.y}},
-        {"solid_uv_max", {atlas.solid_uv_max.x, atlas.solid_uv_max.y}},
-        {"glyphs", std::move(glyph_array)},
-    };
-
+    root["image"] = png_path.filename().string();
     std::ofstream out(json_path, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
         if (error_message != nullptr) {
@@ -771,17 +787,18 @@ bool load_game_ui_font_atlas_file(
     const std::filesystem::path& json_path,
     GameUiFontAtlas& out_atlas,
     std::string* error_message) {
-    std::ifstream in(json_path, std::ios::binary);
-    if (!in.is_open()) {
-        if (error_message != nullptr) {
-            *error_message = "Failed to open font JSON: " + json_path.string();
-        }
-        return false;
-    }
-
     nlohmann::json root;
+    auto [view,key]=metadata_io::source(json_path);
     try {
-        in >> root;
+        if (view) {
+            const auto* entry=view->lookup(key);
+            if (!entry) throw std::runtime_error("Missing V2 font");
+            const auto data=view->read_all(*entry,16U<<20);
+            root=entry->kind=="meta" ? nlohmann::json::from_msgpack(data) : nlohmann::json::parse(data);
+        } else {
+            std::ifstream in(json_path,std::ios::binary);
+            in>>root;
+        }
     } catch (const std::exception& e) {
         if (error_message != nullptr) {
             *error_message = "Failed to parse font JSON '" + json_path.string() + "': " + e.what();
@@ -789,31 +806,69 @@ bool load_game_ui_font_atlas_file(
         return false;
     }
 
-    if (!root.is_object() || !root.contains("image") || !root["image"].is_string()) {
-        if (error_message != nullptr) {
-            *error_message = "Font JSON missing valid 'image' path: " + json_path.string();
-        }
-        return false;
-    }
-
-    const std::filesystem::path image_rel = root.value("image", std::string{});
-    const std::filesystem::path image_path =
-        image_rel.is_absolute() ? image_rel : (json_path.parent_path() / image_rel);
-
-    int img_w = 0;
-    int img_h = 0;
-    int img_comp = 0;
-    const StbiPixels loaded(stbi_load(image_path.string().c_str(), &img_w, &img_h, &img_comp, STBI_grey));
-    if (!loaded || img_w <= 0 || img_h <= 0) {
-        if (error_message != nullptr) {
-            *error_message = "Failed to load font atlas PNG '" + image_path.string() + "'";
-        }
-        return false;
-    }
-
     GameUiFontAtlas atlas{};
-    atlas.width = static_cast<std::uint32_t>(img_w);
-    atlas.height = static_cast<std::uint32_t>(img_h);
+    if (view && root.contains("pixels_r8")) {
+        if (!root.at("pixels_r8").is_binary() || !root.contains("width") || !root.contains("height") ||
+            !root.at("width").is_number_unsigned() || !root.at("height").is_number_unsigned() ||
+            root.at("width") > UINT32_MAX || root.at("height") > UINT32_MAX) {
+            if (error_message) *error_message = "Invalid binary font atlas.";
+            return false;
+        }
+        atlas.width = root.at("width").get<std::uint32_t>();
+        atlas.height = root.at("height").get<std::uint32_t>();
+        atlas.pixels_r8 = std::move(root.at("pixels_r8").get_binary());
+    } else {
+        if (!root.is_object() || !root.contains("image") || !root["image"].is_string()) {
+            if (error_message) *error_message = "Font atlas has no image or pixels.";
+            return false;
+        }
+        const std::filesystem::path image_rel = root.at("image").get<std::string>();
+        const auto image_path = json_path.parent_path() / image_rel;
+        AssetBytes png;
+        bool prepared = false;
+        if (view) {
+            try {
+                const auto source=content_name(image_rel);
+                if (!canonical_asset_name(source)) throw std::runtime_error("Invalid font image reference");
+                const auto* image=view->lookup(key.substr(0,key.rfind('/')+1)+source);
+                if (!image) throw std::runtime_error("Missing V2 font image");
+                prepared = image->kind == "gray8";
+                if (prepared) {
+                    if (image->size < 16 || image->size > (64U<<20)) throw std::runtime_error("Invalid font image size");
+                    std::array<std::uint8_t,16> header{};
+                    view->read_range(*image,0,header);
+                    std::memcpy(&atlas.width,header.data()+8,4);
+                    std::memcpy(&atlas.height,header.data()+12,4);
+                    if (std::memcmp(header.data(),"NANEGRY1",8) ||
+                        std::uint64_t(atlas.width)*atlas.height != image->size-16)
+                        throw std::runtime_error("Invalid R8 font image");
+                    atlas.pixels_r8.resize(static_cast<std::size_t>(image->size-16));
+                    view->read_range(*image,16,atlas.pixels_r8);
+                } else {
+                    png=view->read_all(*image,64U<<20);
+                }
+            } catch (const std::exception& ex) {
+                if (error_message) *error_message=ex.what();
+                return false;
+            }
+        }
+        if (!prepared) {
+            int w{}, h{}, channels{};
+            const StbiPixels loaded(view ? stbi_load_from_memory(png.data(),static_cast<int>(png.size()),
+                &w,&h,&channels,STBI_grey) : stbi_load(image_path.string().c_str(),&w,&h,&channels,STBI_grey));
+            if (!loaded || w <= 0 || h <= 0) {
+                if (error_message) *error_message = "Failed to load font atlas PNG '" + image_path.string() + "'";
+                return false;
+            }
+            atlas.width = static_cast<std::uint32_t>(w);
+            atlas.height = static_cast<std::uint32_t>(h);
+            atlas.pixels_r8.assign(loaded.get(),loaded.get()+std::size_t(w)*h);
+        }
+    }
+    if (!atlas.width || !atlas.height || std::uint64_t(atlas.width)*atlas.height != atlas.pixels_r8.size()) {
+        if (error_message) *error_message = "Invalid font atlas dimensions.";
+        return false;
+    }
     atlas.base_pixel_size = root.value("base_pixel_size", 20.0F);
     atlas.cap_height_px = root.value("cap_height_px", 22.2F);
     atlas.line_height_px = root.value("line_height_px", 27.5F);
@@ -827,10 +882,6 @@ bool load_game_ui_font_atlas_file(
         atlas.solid_uv_max = glm::vec2(
             root["solid_uv_max"][0U].get<float>(), root["solid_uv_max"][1U].get<float>());
     }
-
-    const std::size_t pixel_count =
-        static_cast<std::size_t>(img_w) * static_cast<std::size_t>(img_h);
-    atlas.pixels_r8.assign(loaded.get(), loaded.get() + pixel_count);
 
     if (root.contains("glyphs") && root["glyphs"].is_array()) {
         atlas.glyphs.reserve(root["glyphs"].size());

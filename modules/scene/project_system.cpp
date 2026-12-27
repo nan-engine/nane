@@ -1,3 +1,5 @@
+#include "asset_vfs.hpp"
+#include "binary_store.hpp"
 #include "project_system.hpp"
 #ifdef _WIN32
 #include "project_plugins.hpp"
@@ -1214,6 +1216,10 @@ bool save_project_manifest(
         {"created_utc",
          manifest.created_utc.empty() ? current_utc_iso8601() : manifest.created_utc},
     };
+    if (manifest.storage != StorageMode::legacy) {
+        encoded["version"] = 2;
+        encoded["storage"] = {{"mode",manifest.storage == StorageMode::dev ? "dev" : "ship"}};
+    }
     if (!manifest.game_module.empty()) {
         encoded["game_module"] = manifest.game_module;
     }
@@ -1298,7 +1304,7 @@ bool load_project_manifest(
     if (root.is_discarded() || !root.is_object() ||
         root.value("format", std::string{}) != project_manifest_format ||
         !root.contains("version") || !root["version"].is_number_unsigned() ||
-        root["version"].get<std::uint64_t>() != project_manifest_version) {
+        (root["version"] != project_manifest_version && root["version"] != 2)) {
         error = "Project manifest format or version is invalid.";
         return false;
     }
@@ -1307,6 +1313,15 @@ bool load_project_manifest(
         return false;
     }
     ProjectManifest parsed{};
+    if (root["version"] == 2) {
+        if (!root.contains("storage") || !root["storage"].is_object() ||
+            !root["storage"].contains("mode") ||
+            (root["storage"]["mode"] != "dev" && root["storage"]["mode"] != "ship")) {
+            error = "V2 project requires storage.mode dev or ship";
+            return false;
+        }
+        parsed.storage = root["storage"]["mode"] == "dev" ? StorageMode::dev : StorageMode::ship;
+    }
     if (const auto it = root.find("solar_day"); it != root.end()) {
         const auto& sun = *it;
         const auto number = [&](const char* key) { return sun.contains(key) && sun[key].is_number(); };
@@ -1501,8 +1516,11 @@ bool load_project_manifest(
     return true;
 }
 
-ProjectInspection inspect_project_directory(
-    const std::filesystem::path& candidate_path) {
+ProjectInspection inspect_project_directory(const std::filesystem::path& candidate_path) {
+    return inspect_project_directory(candidate_path,nullptr);
+}
+ProjectInspection inspect_project_directory(const std::filesystem::path& candidate_path,
+                                            std::shared_ptr<AssetVfs>* retain) {
     ProjectInspection result{};
     if (candidate_path.empty()) {
         result.state = ProjectDiskState::missing_directory;
@@ -1597,6 +1615,24 @@ ProjectInspection inspect_project_directory(
         return result;
     }
 
+    const bool binary_dev=result.manifest.storage==StorageMode::dev && binary_store(result.project_directory);
+    if (result.manifest.storage == StorageMode::ship || binary_dev) {
+        try {
+            auto view = mounted_assets(result.assets_directory);
+            if (!view) view = AssetVfs::open(result.project_directory,binary_dev);
+            for (const auto& [name,entry] : view->index().assets)
+                if (entry.kind == "scene") result.scene_relative_paths.push_back(name);
+            const auto* entry = view->lookup(result.manifest.startup_scene);
+            if (!entry || entry->kind != "scene") throw std::runtime_error("Missing V2 startup scene");
+            result.startup_scene_exists = true;
+            if (retain) *retain=std::move(view);
+            result.state = ProjectDiskState::ready;
+        } catch (const std::exception& ex) {
+            result.state = ProjectDiskState::missing_assets;
+            result.diagnostic = ex.what();
+        }
+        return result;
+    }
     const std::filesystem::path scenes_dir = result.assets_directory / "scenes";
     if (std::filesystem::is_directory(scenes_dir, ec) && !ec) {
         for (const auto& entry :

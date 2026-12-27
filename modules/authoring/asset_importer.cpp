@@ -1,9 +1,12 @@
 #include "asset_importer.hpp"
 
+#include "binary_store.hpp"
 #include "cooked_audio_asset.hpp"
 #include "cooked_texture_asset.hpp"
+#include "local_storage.hpp"
 #include "pbr_material.hpp"
 #include "skeletal_animation.hpp"
+#include "studio_asset_publication.hpp"
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_inverse.hpp>
@@ -388,7 +391,8 @@ copy_source_file(
     if (filesystem_error || !copied) {
         return make_unexpected_asset_import_error(make_error(
             AssetImportErrorCode::filesystem_error,
-            "Unable to copy an asset source file.",
+            "Unable to copy an asset source file to '" + path_to_utf8(destination) +
+                "' (" + std::to_string(filesystem_error.value()) + "): " + filesystem_error.message(),
             source));
     }
     const std::uintmax_t copied_size =
@@ -559,8 +563,7 @@ prepare_import(
          ++attempt) {
         staging_directory =
             canonical_destination /
-            (".nane-import-" + slug + "-" +
-             std::to_string(attempt));
+            (".nane-import-" + std::to_string(attempt));
         const bool created =
             std::filesystem::create_directory(
                 staging_directory, filesystem_error);
@@ -2833,12 +2836,12 @@ import_model(
 
     if (source_has_animations && !exported_clips) {
         context.result.warnings.push_back(
-            "Animations remain in the copied source, but no normalized "
+            "Animations remain in the original source, but no normalized "
             "runtime clips were exported.");
     }
     if (source_has_bones && !skeleton_relative.has_value()) {
         context.result.warnings.push_back(
-            "Skinning data remains in the copied source and is not present "
+            "Skinning data remains in the original source and is not present "
             "in the normalized static runtime mesh.");
     }
     return commit_import(context);
@@ -2919,8 +2922,9 @@ bool asset_source_is_supported(
         AssetSourceKind::unsupported;
 }
 
+namespace {
 AssetImportOutcome<AssetImportResult>
-import_asset(
+import_to_directory(
     const std::filesystem::path& source,
     const ImportAssetOptions& options) {
     const AssetSourceKind source_kind =
@@ -2952,6 +2956,60 @@ import_asset(
         return import_audio(source, std::move(*context));
     }
     return import_model(source, std::move(*context));
+}
+} // namespace
+
+AssetImportOutcome<AssetImportResult>
+import_asset(const std::filesystem::path& source, const ImportAssetOptions& options) {
+    namespace fs = std::filesystem;
+    try {
+        auto root = options.asset_root.lexically_normal();
+        if (root.filename().empty() && root.has_relative_path()) root = root.parent_path();
+        if (root.filename() != "assets" || !binary_store(root.parent_path()))
+            return import_to_directory(source, options);
+
+        const auto package = (options.destination_directory /
+                              sanitize_imported_asset_slug(path_to_utf8(source.stem()))).lexically_normal();
+        const auto key = content_name(package);
+        const auto view = binary_view(root);
+        if (!view || path_escapes_root(options.destination_directory) || !canonical_asset_name(key)) {
+            return make_unexpected_asset_import_error(make_error(
+                AssetImportErrorCode::invalid_destination, "Invalid binary import destination.", package));
+        }
+        const auto& catalog = view->index().assets;
+        const auto prefix = key + "/";
+        const auto first = catalog.lower_bound(prefix);
+        if (catalog.contains(key) || (first != catalog.end() && first->first.starts_with(prefix))) {
+            return make_unexpected_asset_import_error(make_error(
+                AssetImportErrorCode::destination_exists, "An imported asset with this name already exists.", package));
+        }
+
+        StudioAssetPublication publication;
+        std::string error;
+        if (!publication.begin(root, package, error) || !publication.binary()) {
+            return make_unexpected_asset_import_error(make_error(
+                AssetImportErrorCode::filesystem_error,
+                error.empty() ? "The project's binary store is unavailable." : std::move(error), package));
+        }
+        // Reuse all source validation and decoding with the final logical names.
+        // Only the isolated tree sees intermediate source copies and manifests.
+        auto staged = options;
+        staged.asset_root = publication.staging_root();
+        staged.destination_directory = package.parent_path();
+        if (!staged.destination_directory.empty())
+            fs::create_directories(staged.asset_root / staged.destination_directory);
+        auto imported = import_to_directory(source, staged);
+        if (!imported) return imported;
+        if (!publication.commit(std::span(&package, 1), error)) {
+            return make_unexpected_asset_import_error(make_error(
+                AssetImportErrorCode::filesystem_error, std::move(error), package));
+        }
+        std::erase_if(imported->files, [](const auto& file) { return file.kind == ImportedAssetKind::source; });
+        return imported;
+    } catch (const std::exception& failure) {
+        return make_unexpected_asset_import_error(make_error(
+            AssetImportErrorCode::filesystem_error, failure.what(), source));
+    }
 }
 
 } // namespace nane

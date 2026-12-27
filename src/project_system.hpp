@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -70,6 +71,8 @@ enum class ProjectTemplateKind : std::uint8_t {
 [[nodiscard]] const char* project_template_description(
     ProjectTemplateKind kind) noexcept;
 
+enum class StorageMode : std::uint8_t { legacy, dev, ship };
+
 struct ProjectManifest {
     std::string name{};
     std::string description{};
@@ -80,6 +83,8 @@ struct ProjectManifest {
     std::string game_module{};
     std::string created_utc{};
     bool project_keyboard_shortcuts = false;
+    // Use the pre-existing alignment gap so V1 DLLs can still receive ProjectInspection.
+    StorageMode storage = StorageMode::legacy;
     std::string ocean_shader{};
     std::string surface_shader{};
     bool temporal_anti_aliasing = false;
@@ -339,6 +344,8 @@ enum class ProjectRuntimeTarget { development, ship };
     ProjectManifest& output,
     std::string& error);
 
+[[nodiscard]] ProjectInspection inspect_project_directory(
+    const std::filesystem::path&,std::shared_ptr<class AssetVfs>* retain);
 [[nodiscard]] ProjectInspection inspect_project_directory(
     const std::filesystem::path& candidate_path);
 

@@ -1,3 +1,5 @@
+#include "local_storage.hpp"
+#include "asset_vfs.hpp"
 #include "game_module_loader.hpp"
 
 #include "gameplay_session.hpp"
@@ -212,7 +214,16 @@ bool LoadedGameModule::load(
         error = "Game module host context is incomplete.";
         return false;
     }
-    if (!open(dll_path, shadow_copy_dll, error)) return false;
+    if (!open(dll_path, shadow_copy_dll, error, host.asset_root->parent_path())) return false;
+#ifdef _WIN32
+    if (const auto view=mounted_assets(*host.asset_root); view && view->requires_vfs_module() &&
+        (!GetProcAddress(static_cast<HMODULE>(library_handle_),"nane_vfs_only_v1") ||
+         !nane_service<NaneVfsV1>(host.services,"nane.vfs"))) {
+        unload();
+        error="VFS-only project requires a migrated module declaring NANE_DECLARE_VFS_ONLY and the nane.vfs service";
+        return false;
+    }
+#endif
     instance_id_ = api_->create_instance();
     if (instance_id_ == 0U) {
         unload();
@@ -250,10 +261,10 @@ std::span<const SnowControl> LoadedGameModule::snow_controls() const noexcept {
 }
 
 bool LoadedGameModule::load_editor_preview(const std::filesystem::path& dll_path, bool lights, bool snow,
-                                          std::string& error, bool materials) {
+                                          std::string& error, bool materials, const std::filesystem::path& root) {
     unload();
     error.clear();
-    if (!open(dll_path, true, error)) return false;
+    if (!open(dll_path, true, error, root)) return false;
     if (!materials) materials_ = nullptr;
     else if (!materials_) {
         unload();
@@ -299,7 +310,7 @@ bool LoadedGameModule::load_editor_preview(const std::filesystem::path& dll_path
 }
 
 bool LoadedGameModule::open(
-    const std::filesystem::path& dll_path, const bool shadow_copy_dll, std::string& error) {
+    const std::filesystem::path& dll_path, const bool shadow_copy_dll, std::string& error, const std::filesystem::path& root) {
     if (dll_path.empty()) {
         error = "Project game module path is empty.";
         return false;
@@ -324,33 +335,9 @@ bool LoadedGameModule::open(
     std::filesystem::path created_shadow{};
     if (shadow_copy_dll) {
         ec.clear();
-        const std::filesystem::path temp_root =
-            std::filesystem::temp_directory_path(ec) / "nane_live_modules";
-        if (ec) {
-            error = "Unable to resolve temporary directory for module shadow copy: " +
-                    ec.message();
-            return false;
-        }
-        const auto root_status = std::filesystem::symlink_status(temp_root, ec);
-        if (!ec && std::filesystem::is_symlink(root_status)) {
-            error = "Refusing shadow copy through symbolic link directory: " +
-                    path_to_utf8_local(temp_root);
-            return false;
-        }
-        ec.clear();
-        std::filesystem::create_directories(temp_root, ec);
-        if (ec) {
-            error = "Unable to create module shadow-copy directory: " +
-                    ec.message();
-            return false;
-        }
-        const auto post_status = std::filesystem::symlink_status(temp_root, ec);
-        if (ec || !std::filesystem::is_directory(post_status) ||
-            std::filesystem::is_symlink(post_status)) {
-            error = "Shadow-copy directory is invalid or is a symbolic link: " +
-                    path_to_utf8_local(temp_root);
-            return false;
-        }
+        const auto temp = local_path(root, ".nane/work/modules/shadow.dll", true, error);
+        if (temp.empty()) return false;
+        const auto temp_root = temp.parent_path();
         const std::uint64_t serial =
             g_shadow_copy_serial.fetch_add(1U, std::memory_order_relaxed) + 1U;
         const std::string stem = resolved_source.stem().empty()

@@ -4,7 +4,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <fstream>
+#include <stdexcept>
+#include <utility>
 #include <set>
 #include <vector>
 
@@ -29,7 +32,132 @@ bool is_local(const fs::path& directory, const fs::path& relative) {
     return fs::is_regular_file(path) && fs::canonical(path) ==
         fs::canonical(directory.parent_path()) / directory.filename() / relative;
 }
+
+constexpr std::size_t max_manifest_size = 256U << 10;
+struct ShaderCatalog {
+    std::map<std::string,std::string> stages;
+    std::vector<std::uint16_t> programs;
+    std::vector<std::string> tones;
+    bool operator==(const ShaderCatalog&) const = default;
+};
+
+void require(bool condition) {
+    if (!condition) throw std::runtime_error("Invalid shader stage index or version.");
+}
+
+ShaderCatalog read_catalog(const fs::path& directory, bool binary) {
+    const auto name = binary ? project_shader_manifest : legacy_shader_manifest;
+    const auto path = directory / name;
+    require(is_local(directory,name) && fs::file_size(path) <= max_manifest_size);
+    std::ifstream input(path,std::ios::binary);
+    ShaderCatalog result;
+    if (binary) {
+        input.exceptions(std::ios::failbit | std::ios::badbit);
+        // NANESHD1 uses little-endian 16-bit counts, string lengths and material IDs.
+        char magic[8];
+        input.read(magic,sizeof(magic));
+        require(std::string_view(magic,sizeof(magic)) == "NANESHD1");
+        const auto number = [&] {
+            unsigned char bytes[2];
+            input.read(reinterpret_cast<char*>(bytes),2);
+            return static_cast<std::uint16_t>(bytes[0] | (bytes[1] << 8));
+        };
+        const auto token = [&] {
+            const auto length = number();
+            require(length && length <= 512);
+            std::string text(length,'\0');
+            input.read(text.data(),length);
+            return text;
+        };
+        auto stages = number(), programs = number(), tones = number();
+        require(stages <= 1024 && programs <= 16384 && tones <= 256);
+        for (unsigned i=0; i<stages; ++i) {
+            auto key = token();
+            require(result.stages.emplace(std::move(key),token()).second);
+        }
+        for (unsigned i=0; i<programs; ++i) result.programs.push_back(number());
+        for (unsigned i=0; i<tones; ++i) result.tones.push_back(token());
+        require(input.peek() == std::char_traits<char>::eof());
+    } else {
+        using Json = nlohmann::json;
+        std::set<std::string> root_keys, stage_keys;
+        const auto root = Json::parse(input,[&](int depth, Json::parse_event_t event, Json& data) {
+            require(depth <= 3);
+            if (event == Json::parse_event_t::key)
+                require((depth == 1 ? root_keys : stage_keys).insert(data.get<std::string>()).second);
+            return true;
+        });
+        require(root.is_object() && root.size() == 2U + root.contains("programs") + root.contains("tone_mappers") &&
+                root.at("version") == 1 && root.at("stages").is_object() && root.at("stages").size() <= 1024);
+        root.at("stages").get_to(result.stages);
+        if (const auto list = root.find("tone_mappers"); list != root.end()) {
+            require(list->is_array() && !list->empty() && list->size() <= 256);
+            list->get_to(result.tones);
+        }
+        if (const auto ids = root.find("programs"); ids != root.end()) {
+            require(ids->is_array() && ids->size() <= 16384);
+            for (const auto& id : *ids) {
+                require(id.is_number_integer() && id >= 1 && id <= 65535);
+                result.programs.push_back(id.get<std::uint16_t>());
+            }
+        }
+    }
+    std::uint16_t previous{};
+    for (const auto id : result.programs) {
+        require(id > previous);
+        previous = id;
+    }
+    return result;
+}
 } // namespace
+
+bool migrate_shader_manifest(const fs::path& directory,std::string& error) {
+    error.clear();
+    try {
+        if (!fs::exists(directory / legacy_shader_manifest)) return true;
+        const auto catalog = read_catalog(directory,false);
+        const auto target = directory / project_shader_manifest;
+        if (fs::exists(target)) {
+            require(read_catalog(directory,true) == catalog);
+            return true;
+        }
+        std::string bytes = "NANESHD1";
+        const auto number = [&](std::size_t value) {
+            require(value <= 65535U);
+            bytes.push_back(static_cast<char>(value & 255U));
+            bytes.push_back(static_cast<char>(value >> 8));
+        };
+        const auto token = [&](const std::string& text) {
+            require(!text.empty() && text.size() <= 512);
+            number(text.size());
+            bytes += text;
+        };
+        number(catalog.stages.size());
+        number(catalog.programs.size());
+        number(catalog.tones.size());
+        for (const auto& [key,path] : catalog.stages) { token(key); token(path); }
+        for (const auto id : catalog.programs) number(id);
+        for (const auto& tone : catalog.tones) token(tone);
+        require(bytes.size() <= max_manifest_size);
+        auto tmp = target;
+        tmp += ".tmp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+        std::ofstream out(tmp,std::ios::binary | std::ios::noreplace);
+        if (!out) throw std::runtime_error("Cannot create temporary shader stage index.");
+        struct Cleanup {
+            fs::path path;
+            ~Cleanup() { if (!path.empty()) { std::error_code ec; fs::remove(path,ec); } }
+        } cleanup{tmp};
+        out.write(bytes.data(),static_cast<std::streamsize>(bytes.size()));
+        out.close();
+        if (!out) throw std::runtime_error("Cannot write shader stage index.");
+        fs::rename(tmp,target);
+        cleanup.path.clear();
+        return true;
+    } catch (const std::exception& ex) {
+        error = std::string("Cannot migrate shader stage index: ") + ex.what();
+        return false;
+    }
+}
 
 bool load_project_shaders(const fs::path& directory, const fs::path& stock,
                           ProjectShaderStages& stages, std::string& error,
@@ -40,36 +168,13 @@ bool load_project_shaders(const fs::path& directory, const fs::path& stock,
         ProjectShaderStages next;
         std::vector<ToneMapper> available{ToneMapper::reinhard, ToneMapper::gt7};
         std::vector<std::uint16_t> compiled;
-        const auto manifest = directory / project_shader_manifest;
-        if (!directory.empty() && fs::exists(manifest)) {
-            using Json = nlohmann::json;
-            if (!is_local(directory, project_shader_manifest) || fs::file_size(manifest) > std::uintmax_t{256} * 1024) {
-                error = "Invalid project shader manifest location or size.";
-                return false;
-            }
-            std::ifstream input(manifest, std::ios::binary);
-            bool duplicate = false;
-            std::set<std::string> root_keys;
-            const auto root = Json::parse(input, [&](int depth, Json::parse_event_t event, Json& data) {
-                if (depth > 3) throw std::runtime_error("Unexpected nested shader manifest field");
-                if (event == Json::parse_event_t::key && depth == 1 &&
-                    !root_keys.insert(data.get<std::string>()).second) duplicate = true;
-                if (event == Json::parse_event_t::key && depth == 2 &&
-                    !next.try_emplace(data.get<std::string>()).second) duplicate = true;
-                return true;
-            });
-            if (duplicate || !root.is_object() || root.size() != 2U + root.contains("programs") + root.contains("tone_mappers") || !root.contains("version") ||
-                root.at("version") != 1 || !root.at("stages").is_object() ||
-                next.size() != root.at("stages").size() || next.size() > 1024) {
-                error = "Expected version 1 and a unique stages object in shaders/stages.json.";
-                return false;
-            }
-            if (const auto list = root.find("tone_mappers"); list != root.end()) {
+        const bool binary = !directory.empty() && fs::exists(directory / project_shader_manifest);
+        if (binary || (!directory.empty() && fs::exists(directory / legacy_shader_manifest))) {
+            auto catalog = read_catalog(directory,binary);
+            if (!catalog.tones.empty()) {
                 error = "Expected up to 256 sorted unique project tone mappers.";
-                if (!list->is_array() || list->empty() || list->size() > 256) return false;
-                for (const auto& item : *list) {
-                    if (!item.is_string()) return false;
-                    const auto name = parse_tone_mapper(item.get_ref<const std::string&>());
+                for (const auto& item : catalog.tones) {
+                    const auto name = parse_tone_mapper(item);
                     if (!name || !name->project() ||
                         (available.size() > 2 && name->token() <= available.back().token())) return false;
                     available.push_back(*name);
@@ -79,36 +184,24 @@ bool load_project_shaders(const fs::path& directory, const fs::path& stock,
                         "motion_blur_reconstructed", "smaa_neighborhood", "smaa_neighborhood_blurred",
                         "smaa_temporal_resolve"}) {
                     const std::string key = std::string(stage) + ".frag.spv";
-                    if (!next.contains(key) || root.at("stages").at(key) != "tone_mappers/" + key) {
+                    if (!catalog.stages.contains(key) || catalog.stages.at(key) != "tone_mappers/" + key) {
                         error = "Incomplete tone mapper library. Rebuild --tone-mappers for " + key;
                         return false;
                     }
                 }
                 error.clear();
             }
-            if (const auto ids = root.find("programs"); ids != root.end()) {
-                if (!ids->is_array() || ids->size()>16384 ||
-                    (!ids->empty() && !surface_family && !next.contains("editor_model.frag.spv"))) {
-                    error = "Material programs require a list of IDs and a model shader.";
-                    return false;
-                }
-                for (const auto& id : *ids) {
-                    if (!id.is_number_integer() || id<1 || id>65535 ||
-                        (!compiled.empty() && id<=compiled.back())) {
-                        error = "Expected ascending unique material program numbers in [1,65535].";
-                        return false;
-                    }
-                    compiled.push_back(id.get<std::uint16_t>());
-                }
+            if (!catalog.programs.empty() && !surface_family && !catalog.stages.contains("editor_model.frag.spv")) {
+                error = "Material programs require a list of IDs and a model shader.";
+                return false;
             }
-            for (auto& [key, file] : next) {
-                const auto& value = root.at("stages").at(key);
+            compiled = std::move(catalog.programs);
+            for (const auto& [key,name] : catalog.stages) {
                 const auto model = shader_stage_model(key);
-                if (!model || !valid_name(key) || !fs::is_regular_file(stock / key) || !value.is_string()) {
+                if (!model || !valid_name(key) || !fs::is_regular_file(stock / key)) {
                     error = "Unknown project shader stage or invalid mapping: " + key;
                     return false;
                 }
-                const auto& name = value.get_ref<const std::string&>();
                 if (name.starts_with("tone_mappers/") &&
                     (available.size() <= 2 || name != "tone_mappers/" + key)) {
                     error = "Display stage lacks a matching project tone mapper registry: " + key;
@@ -121,6 +214,7 @@ bool load_project_shaders(const fs::path& directory, const fs::path& stock,
                     error = "Invalid shader path or stage for " + key;
                     return false;
                 }
+                auto& file = next[key];
                 file = fs::path(name).make_preferred();
                 if (!std::ranges::all_of(file, [](const auto& part) { return valid_name(part.string()); }) ||
                     !is_local(directory, file)) {
@@ -128,15 +222,8 @@ bool load_project_shaders(const fs::path& directory, const fs::path& stock,
                     return false;
                 }
                 const auto path = directory / file;
-                const auto bytes = fs::file_size(path);
-                if (bytes < 20 || bytes % 4 || bytes > std::uintmax_t{16} * 1024 * 1024) {
-                    error = "Invalid shader byte count: " + name;
-                    return false;
-                }
-                std::vector<std::uint32_t> words(static_cast<std::size_t>(bytes / 4));
-                std::ifstream binary(path, std::ios::binary);
-                if (!binary.read(reinterpret_cast<char*>(words.data()), static_cast<std::streamsize>(bytes)) ||
-                    !has_shader_entry(words, *model)) {
+                const auto words=read_shader_words(path);
+                if (!has_shader_entry(words, *model)) {
                     error.assign("Invalid SPIR-V main for ").append(key).append(" in ").append(name);
                     return false;
                 }
@@ -147,7 +234,7 @@ bool load_project_shaders(const fs::path& directory, const fs::path& stock,
         if (mappers) mappers->swap(available);
         return true;
     } catch (const std::exception& ex) {
-        error = std::string("Cannot load shaders/stages.json: ") + ex.what();
+        error = std::string("Cannot load project shader stage index: ") + ex.what();
         return false;
     }
 }

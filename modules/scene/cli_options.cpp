@@ -736,7 +736,7 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
             continue;
         }
         if (argument.name == "--lighting" || argument.name == "--gi" ||
-            argument.name == "--bg-gi" || argument.name == "--bg-clouds" || argument.name == "--bg-snow" ||
+            argument.name == "--ssilvb" || argument.name == "--bg-gi" || argument.name == "--bg-clouds" || argument.name == "--bg-snow" ||
             argument.name == "--day-cycle" || argument.name == "--time-of-day" ||
             argument.name == "--day-length" || argument.name == "--gi-extent" ||
             argument.name == "--gi-distance" || argument.name == "--gi-strength" || argument.name == "--gi-update-hz" ||
@@ -760,6 +760,10 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
                 valid = value == "voxel" || value == "off";
                 overrides.voxel_gi = true;
                 s.voxel_gi = value == "voxel";
+            } else if (argument.name == "--ssilvb") {
+                valid = value == "on" || value == "off";
+                overrides.ssilvb = true;
+                s.ssilvb = value == "on";
             } else if (argument.name == "--bg-gi") {
                 valid = value == "on" || value == "off";
                 overrides.background_gi = true;
@@ -1206,6 +1210,7 @@ LightingSettings resolve_scene_lighting(
     auto result = authored.value_or(options.lighting);
     if (options.lighting_overrides.dynamic) result.dynamic = options.lighting.dynamic;
     if (options.lighting_overrides.voxel_gi) result.voxel_gi = options.lighting.voxel_gi;
+    if (options.lighting_overrides.ssilvb) result.ssilvb = options.lighting.ssilvb;
     if (options.lighting_overrides.background_gi) result.background_gi = options.lighting.background_gi;
     if (options.lighting_overrides.background_clouds) result.background_clouds = options.lighting.background_clouds;
     if (options.lighting_overrides.background_snow) result.background_snow = options.lighting.background_snow;
@@ -1386,6 +1391,7 @@ std::string cli_usage(std::string_view executable_name) {
                   "  --fog-filter-shafts on|off      Depth-aware light shaft filtering (off)\n"
                   "  --fog-max-opacity 0..1     Maximum fog opacity (0.95)\n"
                   "  --fog-color-r/g/b 0..16    Linear HDR color channels (0.55/0.65/0.8)\n"
+                  "  --ssilvb on|off             Directional screen-space refinement of voxel GI (off)\n"
                   "  --gi voxel|off             Dynamic diffuse GI (voxel by default)\n"
                   "  --shadow-resolution N      Atlas edge: 1024|2048|4096|8192 (2048)\n"
                   "  --shadow-depth auto|d32|d16 Startup shadow depth profile (auto)\n"

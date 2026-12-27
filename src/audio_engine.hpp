@@ -76,6 +76,16 @@ struct AudioPlayParams {
     AudioSpatialParams spatial_params{};
 };
 
+// Per-voice diagnostic at the input of the bus, before summation with other voices.
+struct VoicePlaybackSample {
+    std::uint64_t frames{};
+    AudioPcmRange source{};
+    std::uint64_t pcm_hash{14695981039346656037ULL};
+    std::uint32_t starved{}, min_buffered{UINT32_MAX}, max_buffered{};
+    float peak{};
+    bool streaming{}, invalid{};
+};
+
 struct AudioBusSnapshot {
     float volume = 1.0F;
     bool muted = false;
@@ -182,10 +192,16 @@ public:
     // asset_root.
     // Explicit editor operation. Active voices retain their decoded resources.
     [[nodiscard]] bool reload_bindings(std::string& error);
+    void confirm_playback() const;
+    [[nodiscard]] bool pin_clip(std::string_view path, std::string& error);
     [[nodiscard]] AudioVoiceHandle play_asset(
         std::string_view relative_asset_path,
         const AudioPlayParams& params,
         std::string& error);
+
+    // One diagnostic voice at a time. Collect the previous sample before reuse.
+    [[nodiscard]] AudioVoiceHandle play_probe(std::string_view path, bool streaming, std::string& error);
+    [[nodiscard]] bool take_probe(VoicePlaybackSample& sample) noexcept;
 
     // Plays an in-memory clip directly (used by procedural preview or tests).
     [[nodiscard]] AudioVoiceHandle play_pcm_clip(
@@ -245,6 +261,8 @@ public:
     void render_frames_for_test(std::span<float> interleaved_stereo) noexcept;
 
 private:
+    AudioVoiceHandle play_asset_impl(std::string_view path, const AudioPlayParams& params,
+                                     std::string& error, bool probe);
     std::unique_ptr<AudioEngineState> state_;
 };
 

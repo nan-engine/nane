@@ -6,7 +6,7 @@
 #include <stdexcept>
 
 namespace nane {
-void UploadBatch::begin(VulkanContext &context, std::size_t capacity) {
+void UploadBatch::reserve(VulkanContext &context, std::size_t capacity) {
     if (pending_ || recording_ || capacity > maximum_prepared_asset_bytes) {
         throw std::logic_error("Invalid upload arena reuse or capacity");
     }
@@ -40,6 +40,9 @@ void UploadBatch::begin(VulkanContext &context, std::size_t capacity) {
                             VMA_ALLOCATION_CREATE_MAPPED_BIT,
                         "asset upload arena");
     }
+}
+void UploadBatch::begin(VulkanContext &context, std::size_t capacity) {
+    reserve(context,capacity);
     VK_CHECK(vkResetCommandPool(context.device(), pool_.get(), 0));
     const VkCommandBufferBeginInfo begin{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};

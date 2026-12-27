@@ -18,6 +18,7 @@ inline constexpr std::size_t maximum_prepared_asset_bytes = 512ULL * 1024 * 1024
 struct PreparedTexture {
     std::string path, error;
     std::optional<CookedTextureAsset> texture;
+    TextureMipSource deferred;
     glm::vec3 average_linear{1};
     TextureAlphaDistribution alpha_distribution{};
     std::vector<std::uint8_t> mip_chain_rgba{};
@@ -36,6 +37,7 @@ struct PreparedMeshlets {
 [[nodiscard]] PreparedMeshlets prepare_meshlets(const CookedModelAsset& model, MeshShaderMode mode,
                                                std::size_t byte_budget);
 struct PreparedModel {
+    unsigned entry_lod{};
     std::filesystem::path root;
     std::string path, error;
     std::optional<CookedModelAsset> model;
@@ -49,7 +51,7 @@ struct PreparedModel {
 };
 // Resident paths are an owned snapshot at the queue boundary.
 [[nodiscard]] PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
-    std::span<const std::string> resident_textures = {}, bool clustered = false, MeshShaderMode mesh_shaders = MeshShaderMode::off);
+    std::span<const std::string> resident_textures = {}, bool clustered = false, MeshShaderMode mesh_shaders = MeshShaderMode::off, unsigned requested_lod = 0);
 
 struct BatchPreparedAssets {
     std::vector<PreparedTexture> shared_textures{};
@@ -89,7 +91,7 @@ class AssetPreparation final {
     void start();
     void stop() noexcept;
     [[nodiscard]] bool request(std::filesystem::path root, std::string path,
-        std::vector<std::string> resident_textures = {}, bool clustered = false, MeshShaderMode mesh_shaders = MeshShaderMode::off);
+        std::vector<std::string> resident_textures = {}, bool clustered = false, MeshShaderMode mesh_shaders = MeshShaderMode::off, unsigned requested_lod = 0);
     [[nodiscard]] std::optional<PreparedModel> poll();
     [[nodiscard]] std::size_t high_water() const noexcept {
         return high_water_;
@@ -102,6 +104,7 @@ class AssetPreparation final {
         std::vector<std::string> resident_textures;
         bool clustered = false;
         MeshShaderMode mesh_shaders = MeshShaderMode::off;
+        unsigned requested_lod{};
     };
     std::mutex mutex_;
     std::condition_variable wake_;

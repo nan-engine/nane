@@ -177,8 +177,8 @@ struct ImportAssetOptions {
     const std::filesystem::path& source);
 
 // Import is an editor/cooker operation, never a render-loop operation.
-// The destination is staged beside the final directory and atomically renamed
-// only after every binary and metadata file has been written successfully.
+// Binary projects publish a new catalog after staging under .nane/work.
+// Loose projects publish a completed directory by atomic rename.
 [[nodiscard]] AssetImportOutcome<AssetImportResult>
 import_asset(
     const std::filesystem::path& source,

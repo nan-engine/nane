@@ -1,5 +1,8 @@
 #ifndef NANE_EDITOR_MODEL_FRAGMENT_GLSL
 #define NANE_EDITOR_MODEL_FRAGMENT_GLSL
+#if defined(NANE_PROFILE_MIPS) && defined(NANE_SPOM)
+#extension GL_KHR_shader_subgroup_quad : require
+#endif
 
 #ifndef NANE_SURFACE_SHADOW_EXPLICIT_LOD
 #define NANE_SURFACE_SHADOW_EXPLICIT_LOD 1
@@ -15,6 +18,9 @@
 #include "surface_lighting_common.glsl"
 #include "entity_material.glsl"
 #ifdef NANE_PROJECT_SURFACE
+#ifdef NANE_PROFILE_MIPS
+vec4 profileSurfaceGrad(uint channel,sampler2D imageSampler,vec2 uv,vec2 dx,vec2 dy);
+#endif
 #include "project_surface.glsl"
 #endif
 #include "tidal_surface.glsl"
@@ -92,6 +98,9 @@ layout(set = 1, binding = 0) uniform sampler2D materialBaseColorTexture;
 layout(depth_less) out float gl_FragDepth;
 layout(set = 0, binding = 6) uniform usampler2D spomVisibility;
 #endif
+#ifdef NANE_PROFILE_MIPS
+void profileHeight(float mip);
+#endif
 #include "spom_trace.glsl"
 vec2 materialSampleUv;
 #ifdef NANE_SSS_TEMPORAL
@@ -143,12 +152,21 @@ layout(set = 1, binding = 5, std140) uniform MaterialEmission
     layout(offset = 88) float programId;
     float programParameter;
 #endif
+#ifdef NANE_PROFILE_MIPS
+    layout(offset = 96) float traceSlot;
+#endif
 } materialEmission;
 #endif
 
 #ifdef NANE_PROJECT_MATERIALS
 #include "project_material_api.glsl"
 #include "nane_material_programs.glsl"
+#endif
+
+#ifdef NANE_PROFILE_MIPS
+#include "profile_mips.glsl"
+#else
+#define NANE_GRAD(slot, tex, uv, dx, dy) textureGrad(tex, uv, dx, dy)
 #endif
 
 vec3 safeNormalize(vec3 value, vec3 fallback)
@@ -193,7 +211,7 @@ vec3 sampleWorldNormal(vec2 uvDx, vec2 uvDy, bool foliage, out float mapVariance
 #endif
         ? -unorientedBitangent
         : unorientedBitangent;
-    const vec3 sampleValue = textureGrad(materialNormalTexture, materialSampleUv, uvDx, uvDy).xyz;
+    const vec3 sampleValue = NANE_GRAD(1u, materialNormalTexture, materialSampleUv, uvDx, uvDy).xyz;
     vec3 filtered = sampleValue * 2.0 - 1.0;
     if (materialEmission.normalXYEncoding != 0.0) {
         const vec2 xy = materialEmission.normalXYEncoding > 0.0 ? filtered.xy : sampleValue.xy;
@@ -222,6 +240,9 @@ vec3 sampleWorldNormal(vec2 uvDx, vec2 uvDy, bool foliage, out float mapVariance
 
 void main()
 {
+#ifdef NANE_PROFILE_MIPS
+    queryMaterialLods();
+#endif
 #ifdef NANE_SPOM
     gl_FragDepth = gl_FragCoord.z;
 #endif
@@ -308,12 +329,12 @@ void main()
 #ifndef NANE_OPAQUE_EARLY_Z
         if (!lodKeep(inLodToken, uvec2(gl_FragCoord.xy))) discard;
 #endif
-        vec3 albedo = textureGrad(materialBaseColorTexture, inUv, dx, dy).rgb * inBaseColor.rgb;
+        vec3 albedo = NANE_GRAD(0u, materialBaseColorTexture, inUv, dx, dy).rgb * inBaseColor.rgb;
         vec3 settings = materialEmission.emissiveFactor;
         float range = distance(inWorldPosition, frame.cameraPosition.xyz);
         if (range < settings.z) {
             vec2 repeats = vec2(settings.x, materialEmission.normalXYEncoding);
-            vec3 detail = textureGrad(materialEmissiveTexture, inUv * repeats,
+            vec3 detail = NANE_GRAD(3u, materialEmissiveTexture, inUv * repeats,
                                       dx * repeats, dy * repeats).rgb;
             float weight = 1.0 - smoothstep(settings.y, settings.z, range);
             albedo *= mix(vec3(1.0), 2.0 * detail, weight);
@@ -446,9 +467,12 @@ void main()
             uvDx *= frame.materialGradientScale.x;
             uvDy *= frame.materialGradientScale.y;
         }
-        sampledBaseColor = textureGrad(materialBaseColorTexture, materialSampleUv, uvDx, uvDy);
+#if defined(NANE_PROFILE_MIPS) && defined(NANE_SPOM)
+        queryCorrectedLods(uvDx,uvDy);
+#endif
+        sampledBaseColor = NANE_GRAD(0u, materialBaseColorTexture, materialSampleUv, uvDx, uvDy);
         if (adjust && (pushConstants.padding & (kMaterialAlphaMaskBit | kFoliageCardBit)) != 0u)
-            sampledBaseColor.a = textureGrad(materialBaseColorTexture, materialSampleUv, rawUvDx, rawUvDy).a;
+            sampledBaseColor.a = NANE_GRAD(0u, materialBaseColorTexture, materialSampleUv, rawUvDx, rawUvDy).a;
     }
     float subsurfaceStrength = inSubsurfaceStrength;
     vec3 surfaceNormal = geomNormal;
@@ -456,7 +480,7 @@ void main()
     float hairTanVar = 0.0;
     if (model != 1u) {
         if (litImpostor) {
-            const vec4 normalDepth = textureGrad(materialNormalTexture, materialSampleUv, uvDx, uvDy) * 2.0 - 1.0;
+            const vec4 normalDepth = NANE_GRAD(1u, materialNormalTexture, materialSampleUv, uvDx, uvDy) * 2.0 - 1.0;
             const mat3 objectNormalToWorld = mat3(inWorldTangent, inWorldBitangent, inWorldNormal);
             surfaceNormal = safeNormalize(objectNormalToWorld * normalDepth.xyz,
                                           safeNormalize(objectNormalToWorld[1], vec3(0,1,0)));
@@ -554,7 +578,7 @@ void main()
     lightingComponents.specular = vec3(0.0);
     if (model != 1u) {
         const vec4 sampledMetallicRoughness =
-            textureGrad(materialMetallicRoughnessTexture, materialSampleUv, uvDx, uvDy);
+            NANE_GRAD(2u, materialMetallicRoughnessTexture, materialSampleUv, uvDx, uvDy);
         if (litImpostor) subsurfaceStrength *= sampledMetallicRoughness.a;
         surfaceMaterialParameters = vec3(
             min(1.0, inMaterialParameters.x * sampledMetallicRoughness.b * emissionMetallic.w),
@@ -606,7 +630,7 @@ void main()
             } else if (!proceduralHair) {
                 // The card atlas resolves the fiber ridges across a lock. Tilt
                 // the fiber frame together so highlights still follow the flow.
-                vec2 tilt = textureGrad(materialNormalTexture, materialSampleUv, uvDx, uvDy).rg;
+                vec2 tilt = NANE_GRAD(1u, materialNormalTexture, materialSampleUv, uvDx, uvDy).rg;
                 if (materialEmission.normalXYEncoding >= 0.0) tilt = tilt * 2.0 - 1.0;
                 vec3 along = safeNormalize(inWorldTangent, vec3(0.0, -1.0, 0.0));
                 vec3 across = safeNormalize(cross(geomNormal, along), vec3(1.0, 0.0, 0.0));
@@ -655,7 +679,7 @@ void main()
 
     vec3 emittedRadiance = vec3(0.0);
     if (any(greaterThan(materialEmission.emissiveFactor.rgb, vec3(0.0)))) {
-        emittedRadiance = textureGrad(materialEmissiveTexture, materialSampleUv, uvDx, uvDy).rgb
+        emittedRadiance = NANE_GRAD(3u, materialEmissiveTexture, materialSampleUv, uvDx, uvDy).rgb
             * materialEmission.emissiveFactor.rgb * emissionMetallic.rgb;
 #ifdef NANE_PROJECT_SURFACE
         emittedRadiance *= surfaceExposure;

@@ -1,6 +1,7 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -8,6 +9,12 @@
 namespace nane::team {
 using Json = nlohmann::json;
 namespace fs = std::filesystem;
+struct CanvasStorage {
+    bool (*binary)(const fs::path& project){};
+    std::optional<Json> (*read)(const fs::path& assets, std::string_view name, std::size_t limit){};
+    bool (*save)(const fs::path& file, Json document, std::string& error){};
+    bool (*erase)(const fs::path& file, std::string& error){};
+};
 std::string utf8(const fs::path& path);
 std::string uid();
 bool valid_uid(std::string_view text) noexcept;
@@ -37,6 +44,7 @@ struct Item {
 };
 struct Store {
     explicit Store(const fs::path& root);
+    CanvasStorage canvases{};
     fs::path dir;
     std::vector<Column> columns;
     std::vector<Item> items;

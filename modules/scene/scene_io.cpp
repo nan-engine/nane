@@ -1,3 +1,5 @@
+#include "prepared_document.hpp"
+#include "binary_store.hpp"
 #include "water_json.hpp"
 #include "light_emitter.hpp"
 #include "ocean_bathymetry.hpp"
@@ -21,6 +23,7 @@
 #include <fstream>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 #include <type_traits>
@@ -37,6 +40,29 @@ namespace nane {
 namespace {
 
 using Json = nlohmann::json;
+
+// Tools can load or save a single scene without starting an editor session.
+// Resolve the same logical asset root even when there is no published mount.
+[[nodiscard]] std::filesystem::path binary_scene_root(const std::filesystem::path& path) {
+    for (auto root = path.parent_path(); !root.empty() && root != root.root_path(); root = root.parent_path()) {
+        if (root.filename() == "assets" && binary_store(root.parent_path())) return root;
+    }
+    return {};
+}
+
+[[nodiscard]] auto scene_content(const std::filesystem::path& path) {
+    auto content = content_file(path);
+    if (content.first) {
+        if (auto pending = content.first->pending_edit.load()) content.first = std::move(pending);
+    } else {
+        if (const auto root = binary_scene_root(path); !root.empty()) {
+            content.first = binary_view(root);
+            content.second = content_name(path.lexically_relative(root));
+            if (!content.first) throw std::runtime_error("Unable to open the binary scene store.");
+        }
+    }
+    return content;
+}
 
 [[nodiscard]] std::string_view serialized_kind(
     const SceneNodeKind kind) noexcept {
@@ -192,7 +218,7 @@ template <typename T>
     }
     for (const auto &[key, target] : std::array{
              std::pair{"dynamic", &s.dynamic}, std::pair{"voxel_gi", &s.voxel_gi},
-             std::pair{"background_gi", &s.background_gi},
+             std::pair{"background_gi", &s.background_gi}, std::pair{"ssilvb", &s.ssilvb},
              std::pair{"background_clouds", &s.background_clouds},
              std::pair{"background_snow", &s.background_snow},
              std::pair{"cycle", &s.cycle}, std::pair{"cascade_cache", &s.cascade_cache}}) {
@@ -221,7 +247,7 @@ template <typename T>
 
 [[nodiscard]] Json lighting_json(const LightingSettings &s) {
     return Json{{"dynamic", s.dynamic}, {"voxel_gi", s.voxel_gi},
-                {"background_gi", s.background_gi},
+                {"background_gi", s.background_gi}, {"ssilvb", s.ssilvb},
                 {"background_clouds", s.background_clouds},
                 {"background_snow", s.background_snow}, {"cycle", s.cycle},
                 {"hour", s.hour}, {"day_seconds", s.day_seconds}, {"gi_extent", s.gi_extent},
@@ -784,7 +810,13 @@ bool save_scene_file(
     std::error_code filesystem_error;
     const std::filesystem::path parent =
         destination.parent_path();
-    if (!parent.empty()) {
+    const auto mount = content_file(destination).first;
+    if (mount && !mount->index().development) {
+        error = "Cannot edit a read-only content package.";
+        return false;
+    }
+    const bool binary = mount ? mount->index().binary : !binary_scene_root(destination).empty();
+    if (!binary && !parent.empty()) {
         std::filesystem::create_directories(
             parent, filesystem_error);
         if (filesystem_error) {
@@ -1041,19 +1073,23 @@ bool save_scene_file(
         metadata["fog"] = fog_json(*scene.fog);
     }
 
-    std::filesystem::path temporary = destination;
-    temporary += ".tmp";
-    std::ofstream output(
-        temporary,
-        std::ios::binary | std::ios::trunc);
-    if (!output) {
-        error = "Unable to open the temporary scene file.";
-        return false;
+    std::filesystem::path temporary;
+    std::ofstream output;
+    if (binary) {
+        metadata["nodes"] = Json::array();
+        metadata["nodes"].get_ref<Json::array_t&>().reserve(records.size());
+    } else {
+        temporary = destination;
+        temporary += ".tmp";
+        output.open(temporary, std::ios::binary | std::ios::trunc);
+        if (!output) {
+            error = "Unable to open the temporary scene file.";
+            return false;
+        }
+        auto header = metadata.dump();
+        header.pop_back();
+        output << header << ",\"nodes\":[";
     }
-
-    auto header = metadata.dump();
-    header.pop_back();
-    output << header << ",\"nodes\":[";
     for (std::size_t index = 0U;
          index < records.size();
          ++index) {
@@ -1221,6 +1257,10 @@ bool save_scene_file(
             }
             encoded["components"] = std::move(components);
         }
+        if (binary) {
+            metadata["nodes"].push_back(std::move(encoded));
+            continue;
+        }
         if (index != 0U) {
             output.put(',');
         }
@@ -1231,6 +1271,7 @@ bool save_scene_file(
             return false;
         }
     }
+    if (binary) return store_document(destination, std::move(metadata), error);
     output << "]}\n";
     output.flush();
     if (!output) {
@@ -1256,9 +1297,8 @@ bool save_scene_file(
     }
     return replace_scene_file(
         temporary, destination, error);
-    } catch (const std::exception&) {
-        error =
-            "Unable to encode the scene as valid UTF-8 JSON.";
+    } catch (const std::exception& failure) {
+        error = std::string("Unable to encode the scene: ") + failure.what();
         return false;
     }
 }
@@ -1268,6 +1308,13 @@ bool load_startup_scene(
     SceneDocument& output,
     std::string& error) {
     std::error_code filesystem_error;
+    try {
+        if (content_file(source).first || !binary_scene_root(source).empty())
+            return load_scene_file(source, output, error);
+    } catch (const std::exception& failure) {
+        error = failure.what();
+        return false;
+    }
     const bool exists = std::filesystem::exists(source, filesystem_error);
     if (filesystem_error) {
         error = "Unable to inspect startup scene: " + filesystem_error.message();
@@ -1286,27 +1333,28 @@ bool load_scene_file(
     SceneDocument& output,
     std::string& error) {
     error.clear();
-    std::error_code filesystem_error;
-    const std::uintmax_t file_size =
-        std::filesystem::file_size(
-            source, filesystem_error);
-    if (filesystem_error ||
-        file_size == 0U ||
-        file_size > maximum_scene_file_bytes) {
-        error =
-            "Scene file is unavailable, empty, or exceeds 128 MiB.";
-        return false;
-    }
-
-    std::ifstream input(source, std::ios::binary);
-    if (!input) {
-        error = "Unable to open the scene file.";
-        return false;
-    }
-
     try {
-        Json root =
-            Json::parse(input, nullptr, false);
+        Json root;
+        std::optional<PreparedRows> rows;
+        if (auto [view,name] = scene_content(source); view) {
+            auto* entry = view->lookup(name);
+            if (!entry || entry->kind != "scene") {
+                error = "Missing V2 scene: " + name;
+                return false;
+            }
+            if (entry->sections.size()>1 && entry->sections[1].kind=="hierarchy")
+                rows.emplace(*view,*entry,root);
+            else root=restore_document(*view,*entry);
+        } else {
+            std::error_code ec;
+            const auto size = std::filesystem::file_size(source,ec);
+            if (ec || !size || size > maximum_scene_file_bytes) {
+                error = "Scene file is unavailable, empty, or exceeds 128 MiB.";
+                return false;
+            }
+            std::ifstream input(source,std::ios::binary);
+            root = Json::parse(input,nullptr,false);
+        }
         if (root.is_discarded() ||
             !root.is_object() ||
             root.value("format", std::string{}) !=
@@ -1315,26 +1363,28 @@ bool load_scene_file(
             !root["version"].is_number_unsigned() ||
             root["version"].get<std::uint64_t>() !=
                 scene_file_version ||
-            !root.contains("nodes") ||
-            !root["nodes"].is_array()) {
+            (!rows && (!root.contains("nodes") ||
+            !root["nodes"].is_array()))) {
             error = "Scene file header or version is invalid.";
             return false;
         }
-        const Json& nodes = root["nodes"];
-        if (nodes.size() > max_scene_nodes) {
+        const auto count=rows ? rows->count : root.at("nodes").size();
+        PreparedRows::Node row;
+        if (count > max_scene_nodes) {
             error = "Scene file exceeds the bounded node capacity.";
             return false;
         }
 
         SceneDocument loaded;
         std::vector<SceneNodeId> ids;
-        ids.reserve(nodes.size());
+        ids.reserve(count);
         std::uint32_t local_light_count = 0U;
         for (std::size_t index = 0U;
-             index < nodes.size();
+             index < count;
              ++index) {
-            const Json& encoded = nodes[index];
-            if (!encoded.is_object() ||
+            if (rows) rows->next(row);
+            const Json& encoded=rows ? row.properties : root.at("nodes").at(index);
+            if (!rows && (!encoded.is_object() ||
                 !encoded.contains("name") ||
                 !encoded["name"].is_string() ||
                 !encoded.contains("kind") ||
@@ -1346,18 +1396,18 @@ bool load_scene_file(
                 !encoded["expanded"].is_boolean() ||
                 !encoded.contains("transform") ||
                 !encoded["transform"].is_object() ||
-                !encoded.contains("color")) {
+                !encoded.contains("color"))) {
                 error = "Scene node schema is invalid.";
                 return false;
             }
             const std::string& name =
-                encoded["name"].get_ref<const std::string&>();
+                rows ? row.name : encoded["name"].get_ref<const std::string&>();
             if (name.size() > max_scene_node_name_bytes) {
                 error = "Scene node name exceeds 255 bytes.";
                 return false;
             }
             const std::string& kind_text =
-                encoded["kind"].get_ref<const std::string&>();
+                rows ? row.kind : encoded["kind"].get_ref<const std::string&>();
             const auto kind = parse_kind(kind_text);
             if (!kind) {
                 error = "Scene node kind is unknown.";
@@ -1412,8 +1462,9 @@ bool load_scene_file(
             }
 
             SceneNodeId parent_id{};
-            const Json& parent_value = encoded["parent"];
-            if (!parent_value.is_null()) {
+            if (rows) {
+                if (row.parent!=UINT32_MAX) parent_id=ids.at(row.parent);
+            } else if (const Json& parent_value=encoded["parent"]; !parent_value.is_null()) {
                 if (!parent_value.is_number_unsigned()) {
                     error = "Scene parent index is invalid.";
                     return false;
@@ -1430,10 +1481,10 @@ bool load_scene_file(
                         parent_index)];
             }
 
-            const Json& transform = encoded["transform"];
-            if (!transform.contains("translation") ||
+            const Json& transform=rows ? encoded : encoded["transform"];
+            if (!rows && (!transform.contains("translation") ||
                 !transform.contains("rotation_degrees") ||
-                !transform.contains("scale")) {
+                !transform.contains("scale"))) {
                 error = "Scene transform schema is invalid.";
                 return false;
             }
@@ -1441,13 +1492,22 @@ bool load_scene_file(
             std::array<float, 3> rotation{};
             std::array<float, 3> scale{};
             std::array<float, 4> color{};
-            if (!read_float_array(
+            if (rows) {
+                auto copy=[](const auto& values,auto& dst) {
+                    std::ranges::transform(values,dst.begin(),[](double x){return static_cast<float>(x);});
+                };
+                copy(row.translation,translation);
+                copy(row.rotation,rotation);
+                copy(row.scale,scale);
+                copy(row.color,color);
+            }
+            if ((!rows && (!read_float_array(
                     transform["translation"], translation) ||
                 !read_float_array(
                     transform["rotation_degrees"], rotation) ||
                 !read_float_array(
                     transform["scale"], scale) ||
-                !read_float_array(encoded["color"], color) ||
+                !read_float_array(encoded["color"], color))) ||
                 scale[0] < 0.0001F ||
                 scale[1] < 0.0001F ||
                 scale[2] < 0.0001F ||
@@ -1908,9 +1968,9 @@ bool load_scene_file(
                 return false;
             }
             node->get().visible =
-                encoded["visible"].get<bool>();
+                rows ? row.visible : encoded["visible"].get<bool>();
             node->get().expanded =
-                encoded["expanded"].get<bool>();
+                rows ? row.expanded : encoded["expanded"].get<bool>();
             node->get().transform = SceneTransform{
                 .translation = {
                     translation[0],
@@ -2199,8 +2259,8 @@ bool load_scene_file(
         }
         output = std::move(loaded);
         return true;
-    } catch (const std::exception&) {
-        error = "Scene JSON contains an invalid numeric or string value.";
+    } catch (const std::exception& ex) {
+        error = std::string("Invalid scene: ") + ex.what();
         return false;
     }
 }

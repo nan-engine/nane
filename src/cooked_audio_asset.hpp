@@ -32,6 +32,11 @@ struct AudioSourceFormatInfo {
     bool stream_recommended = false;
 };
 
+// Cook a WAV in place into a versioned header and mixer-ready interleaved
+// float32 PCM. Existing prepared clips are validated and left unchanged.
+[[nodiscard]] bool prepare_wav_clip(
+    std::vector<std::uint8_t>& data, AudioSourceFormatInfo& info, std::string& error);
+
 struct CookedAudioAsset {
     std::filesystem::path requested_relative_path{};
     std::filesystem::path resolved_source_relative_path{};
@@ -71,6 +76,13 @@ struct CookedAudioAsset {
     std::string& error,
     std::uint32_t target_sample_rate = default_audio_sample_rate);
 
+// Optional trace for seek-free, unresampled PCM. Other codecs remain unattributed.
+struct AudioPcmRange {
+    std::uint64_t offset{}, stride{};
+};
+[[nodiscard]] bool load_cooked_audio_asset(
+    const std::filesystem::path&,std::string_view,CookedAudioAsset&,std::string&,std::uint32_t,AudioPcmRange&);
+
 struct AudioStreamReaderImpl;
 
 // Move-only RAII frame-by-frame stereo float32 streaming decoder for long
@@ -96,6 +108,7 @@ public:
     [[nodiscard]] bool is_open() const noexcept;
     [[nodiscard]] std::uint32_t sample_rate() const noexcept;
     [[nodiscard]] double duration_seconds() const noexcept;
+    [[nodiscard]] AudioPcmRange pcm_range_info() const noexcept;
 
     // Reads up to interleaved_stereo.size() / 2 stereo frames. When loop is
     // true and EOF is reached, seamlessly wraps back to frame 0.

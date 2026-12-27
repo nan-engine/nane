@@ -1,3 +1,4 @@
+#include "asset_vfs.hpp"
 #include "sound_cue_io.hpp"
 
 #include <nlohmann/json.hpp>
@@ -335,47 +336,56 @@ bool load_sound_cue_file(
         return false;
     }
 
-    std::error_code fs_err;
-    const std::filesystem::path canonical_root =
-        std::filesystem::weakly_canonical(asset_root, fs_err);
-    if (fs_err || !std::filesystem::is_directory(canonical_root, fs_err) || fs_err) {
-        error = "Asset root is not an accessible directory.";
-        return false;
-    }
-
-    const std::filesystem::path rel_path = utf8_to_path(cue_relative_path);
-    if (path_escapes_root(rel_path) ||
-        has_symlink_along_path(canonical_root, rel_path, false, error)) {
-        if (error.empty()) {
-            error = "Sound cue path escapes asset_root.";
-        }
-        return false;
-    }
-
-    const std::filesystem::path full_path =
-        std::filesystem::weakly_canonical(canonical_root / rel_path, fs_err);
-    if (fs_err || !std::filesystem::is_regular_file(full_path, fs_err) || fs_err) {
-        error = "Sound cue file does not exist.";
-        return false;
-    }
-    const std::uintmax_t bytes = std::filesystem::file_size(full_path, fs_err);
-    if (fs_err || bytes > maximum_sound_cue_file_bytes) {
-        error = "Sound cue file exceeds maximum metadata size.";
-        return false;
-    }
-
-    std::ifstream in(full_path, std::ios::binary);
-    if (!in) {
-        error = "Unable to open sound cue file.";
-        return false;
-    }
-
     Json doc;
-    try {
-        in >> doc;
-    } catch (const std::exception& ex) {
-        error = std::string("Invalid JSON in sound cue: ") + ex.what();
-        return false;
+    if (auto view=mounted_assets(asset_root)) {
+        try {
+            auto* entry=view->lookup(cue_relative_path);
+            if (!entry) throw std::runtime_error("V2 sound cue not found");
+            const auto bytes=view->read_all(*entry,maximum_sound_cue_file_bytes);
+            doc=entry->kind=="meta" ? Json::from_msgpack(bytes) : Json::parse(bytes);
+        } catch (const std::exception& ex) { error=ex.what(); return false; }
+    } else {
+        std::error_code fs_err;
+        const std::filesystem::path canonical_root =
+            std::filesystem::weakly_canonical(asset_root, fs_err);
+        if (fs_err || !std::filesystem::is_directory(canonical_root, fs_err) || fs_err) {
+            error = "Asset root is not an accessible directory.";
+            return false;
+        }
+
+        const std::filesystem::path rel_path = utf8_to_path(cue_relative_path);
+        if (path_escapes_root(rel_path) ||
+            has_symlink_along_path(canonical_root, rel_path, false, error)) {
+            if (error.empty()) {
+                error = "Sound cue path escapes asset_root.";
+            }
+            return false;
+        }
+
+        const std::filesystem::path full_path =
+            std::filesystem::weakly_canonical(canonical_root / rel_path, fs_err);
+        if (fs_err || !std::filesystem::is_regular_file(full_path, fs_err) || fs_err) {
+            error = "Sound cue file does not exist.";
+            return false;
+        }
+        const std::uintmax_t bytes = std::filesystem::file_size(full_path, fs_err);
+        if (fs_err || bytes > maximum_sound_cue_file_bytes) {
+            error = "Sound cue file exceeds maximum metadata size.";
+            return false;
+        }
+
+        std::ifstream in(full_path, std::ios::binary);
+        if (!in) {
+            error = "Unable to open sound cue file.";
+            return false;
+        }
+
+        try {
+            in >> doc;
+        } catch (const std::exception& ex) {
+            error = std::string("Invalid JSON in sound cue: ") + ex.what();
+            return false;
+        }
     }
     if (!doc.is_object() ||
         doc.value("schema", std::string{}) != sound_cue_schema ||

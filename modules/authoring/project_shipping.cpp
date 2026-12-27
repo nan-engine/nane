@@ -1,3 +1,7 @@
+#include "storage_build.hpp"
+#include "binary_store.hpp"
+#include "prepared_collision.hpp"
+#include "prepared_topology.hpp"
 #include "project_system.hpp"
 #ifdef _WIN32
 #include "project_plugins.hpp"
@@ -158,6 +162,7 @@ public:
     ShippingStaging& operator=(const ShippingStaging&) = delete;
     void create() { owned_ = std::filesystem::create_directory(path_); }
     [[nodiscard]] bool owned() const noexcept { return owned_; }
+    void keep() noexcept { owned_=false; }
     void publish(const std::filesystem::path& destination) {
         std::filesystem::rename(path_, destination);
         owned_ = false;
@@ -211,21 +216,8 @@ struct DiskMeshEntry {
     std::string key{};
 };
 
-struct CookedModelOutput {
-    std::string json_key{};
-    std::vector<std::uint8_t> json_bytes{};
-    bool has_cooked_mesh = false;
-    std::string mesh_key{};
-    std::vector<std::uint8_t> mesh_bytes{};
-    std::vector<std::pair<std::string, float>> alpha_cutoffs{};
-};
-
-struct CookedTextureOutput {
-    std::string json_key{};
-    std::vector<std::uint8_t> json_bytes{};
-    std::string nanetex_key{};
-    std::vector<std::uint8_t> nanetex_bytes{};
-};
+using CookedModelOutput = ModelBake;
+using CookedTextureOutput = TextureBake;
 
 class PakCacheInvalidator final {
 public:
@@ -376,7 +368,7 @@ void repack_contiguous_lod0_indices(CookedModelAsset& model) {
     const std::filesystem::path& root,
     const PendingModelCook& item,
     CookedModelOutput& out,
-    std::string& local_error) {
+    std::string& local_error,bool clusters=false,MeshShaderMode mode=MeshShaderMode::off,bool prepared=false) {
     try {
         auto loaded = load_cooked_model_asset(root, item.rel);
         if (!loaded) {
@@ -402,7 +394,14 @@ void repack_contiguous_lod0_indices(CookedModelAsset& model) {
                 utf8(material.base_color_texture->lexically_normal()),
                 cutoff);
         }
-        if (model.is_skinned() || item.doc.contains("skeleton")) {
+        const bool skinned=model.is_skinned() || item.doc.contains("skeleton");
+        // Vertex-addressed morphs, hair simulation and authored levels require
+        // their own mapping. Preserve the established loader for these sources.
+        const bool fixed_skin=prepared && model.is_skinned() && !model.generate_lods &&
+            model.lods.empty() && !model.prebaked_lods && !item.doc.contains("morphs") &&
+            !model.tressfx.present();
+        if (skinned && !fixed_skin) {
+            if (prepared) out.collision=bake_collision(model.collision);
             out.json_key = item.name;
             out.json_bytes = json_to_bytes(item.doc);
             out.has_cooked_mesh = false;
@@ -456,7 +455,30 @@ void repack_contiguous_lod0_indices(CookedModelAsset& model) {
                 }
                 prepare_authored_model_lods(model, levels, geometry_budget, root);
             }
-            optimize_model_geometry(model);
+            if (fixed_skin) {
+                const auto file=item.rel.parent_path()/from_utf8(item.doc.at("skeleton").get<std::string>());
+                std::vector<std::uint8_t> raw;
+                if (!read_binary_file_bytes(root/file,raw,local_error)) return false;
+                constexpr auto stride=sizeof(CookedSkinVertex);
+                unsigned count{};
+                if (raw.size()<32) throw std::runtime_error("Truncated skin");
+                std::memcpy(&count,raw.data()+16,4);
+                if (count!=model.skin_vertices.size() || count>(raw.size()-32)/stride)
+                    throw std::runtime_error("Inconsistent skin geometry");
+                const auto header=raw.size()-stride*count;
+                std::vector<unsigned> sources;
+                optimize_model_geometry(model,sources);
+                if (sources.size()!=model.vertices.size() || sources.size()>count)
+                    throw std::runtime_error("Incomplete skin remap");
+                out.skin.resize(header+sources.size()*stride);
+                std::memcpy(out.skin.data(),raw.data(),header);
+                const auto kept=static_cast<unsigned>(sources.size());
+                std::memcpy(out.skin.data()+16,&kept,4);
+                for (std::size_t i=0;i<sources.size();++i) {
+                    if (sources[i]>=count) throw std::runtime_error("Invalid skin remap");
+                    std::memcpy(out.skin.data()+header+i*stride,raw.data()+header+sources[i]*stride,stride);
+                }
+            } else optimize_model_geometry(model);
         }
 
         repack_contiguous_lod0_indices(model);
@@ -469,6 +491,7 @@ void repack_contiguous_lod0_indices(CookedModelAsset& model) {
         }
 
         Json doc = item.doc;
+        if (!out.skin.empty()) doc["skeleton"]=utf8(item.rel.filename())+".bound.naneskin";
         doc["prebaked_lods"] = true;
         doc["generate_lods"] = false;
         doc.erase("lods");
@@ -542,8 +565,14 @@ void repack_contiguous_lod0_indices(CookedModelAsset& model) {
 
         out.json_key = item.name;
         out.json_bytes = json_to_bytes(doc);
+        if (prepared) {
+            if (!skinned) rebuild_prepared_collision(model,doc);
+            out.collision=bake_collision(model.collision);
+        }
         out.mesh_key = utf8(model.mesh_relative_path.lexically_normal());
         out.has_cooked_mesh = true;
+        if (clusters || mode!=MeshShaderMode::off)
+            out.topology=bake_topology(model,root,clusters,mode);
         return true;
     } catch (const std::exception& exception) {
         local_error =
@@ -551,6 +580,70 @@ void repack_contiguous_lod0_indices(CookedModelAsset& model) {
             exception.what();
         return false;
     }
+}
+
+bool cook_exported_texture(const std::filesystem::path& root, const PendingTextureCook& item,
+                           const std::unordered_map<std::string,float>& alpha_cutoffs,
+                           CookedTextureOutput& out, std::string& local_error) {
+    const auto cooked = load_cooked_texture_asset(root, item.rel);
+    if (!cooked) {
+        local_error =
+            "Texture cook failed for '" + item.name + "': " +
+            cooked.error().message;
+        return false;
+    }
+    const auto tex_key = utf8(item.rel.lexically_normal());
+    if (is_block_compressed_format(cooked->pixel_format)) {
+        // Preserve authored mip levels and signed/HDR formats. Each
+        // metadata entry owns its package key even if sources coincide.
+        auto payload = item.rel;
+        payload += cooked->source_relative_path.extension().native();
+        auto package = item.rel.parent_path();
+        if (package.filename() == "textures") package = package.parent_path();
+        Json doc = item.doc;
+        doc["source"] = utf8(package.empty() ? payload : payload.lexically_relative(package));
+        out.json_key = tex_key;
+        out.json_bytes = json_to_bytes(doc);
+        out.nanetex_key = utf8(payload);
+        return read_binary_file_bytes(root / cooked->source_relative_path, out.nanetex_bytes, local_error);
+    }
+    const auto cutoff_it = alpha_cutoffs.find(tex_key);
+    const float alpha_cutoff =
+        cutoff_it != alpha_cutoffs.end() ? cutoff_it->second : 0.0F;
+    const CookedTexturePixelFormat target_format =
+        select_shipped_texture_format(cooked->semantic);
+    std::uint32_t mip_levels = 0U;
+    if (!cook_texture_to_nanetex(
+            *cooked,
+            alpha_cutoff,
+            target_format,
+            out.nanetex_bytes,
+            mip_levels,
+            local_error)) {
+        local_error =
+            "Texture cook failed for '" + item.name + "': " + local_error;
+        return false;
+    }
+    auto payload = item.rel;
+    payload += ".nanetex";
+    auto package = item.rel.parent_path();
+    if (package.filename() == "textures") {
+        package = package.parent_path();
+    }
+    const std::filesystem::path source_rel =
+        package.empty() ? payload : payload.lexically_relative(package);
+    Json doc = item.doc;
+    doc["source"] = utf8(source_rel);
+    doc.erase("decode");
+    doc["storage"] = target_format == CookedTexturePixelFormat::bc4_unorm
+        ? "bc4"
+        : "bc7";
+    doc["dimensions"] = {cooked->width, cooked->height};
+    doc["mip_levels"] = mip_levels;
+    out.json_key = tex_key;
+    out.json_bytes = json_to_bytes(doc);
+    out.nanetex_key = utf8(payload.lexically_normal());
+    return true;
 }
 
 template <typename Fn>
@@ -1045,66 +1138,7 @@ template <typename Fn>
                 pending_textures.size(),
                 [&](const std::size_t idx, std::string& local_error) {
                     const auto& item = pending_textures[idx];
-                    const auto cooked = load_cooked_texture_asset(root, item.rel);
-                    if (!cooked) {
-                        local_error =
-                            "Texture cook failed for '" + item.name + "': " +
-                            cooked.error().message;
-                        return false;
-                    }
-                    const auto tex_key = utf8(item.rel.lexically_normal());
-                    CookedTextureOutput& out = cooked_textures[idx];
-                    if (is_block_compressed_format(cooked->pixel_format)) {
-                        // Preserve authored mip levels and signed/HDR formats. Each
-                        // metadata entry owns its package key even if sources coincide.
-                        auto payload = item.rel;
-                        payload += cooked->source_relative_path.extension().native();
-                        auto package = item.rel.parent_path();
-                        if (package.filename() == "textures") package = package.parent_path();
-                        Json doc = item.doc;
-                        doc["source"] = utf8(package.empty() ? payload : payload.lexically_relative(package));
-                        out.json_key = tex_key;
-                        out.json_bytes = json_to_bytes(doc);
-                        out.nanetex_key = utf8(payload);
-                        return read_binary_file_bytes(root / cooked->source_relative_path, out.nanetex_bytes, local_error);
-                    }
-                    const auto cutoff_it = alpha_cutoffs.find(tex_key);
-                    const float alpha_cutoff =
-                        cutoff_it != alpha_cutoffs.end() ? cutoff_it->second : 0.0F;
-                    const CookedTexturePixelFormat target_format =
-                        select_shipped_texture_format(cooked->semantic);
-                    std::uint32_t mip_levels = 0U;
-                    if (!cook_texture_to_nanetex(
-                            *cooked,
-                            alpha_cutoff,
-                            target_format,
-                            out.nanetex_bytes,
-                            mip_levels,
-                            local_error)) {
-                        local_error =
-                            "Texture cook failed for '" + item.name + "': " + local_error;
-                        return false;
-                    }
-                    auto payload = item.rel;
-                    payload += ".nanetex";
-                    auto package = item.rel.parent_path();
-                    if (package.filename() == "textures") {
-                        package = package.parent_path();
-                    }
-                    const std::filesystem::path source_rel =
-                        package.empty() ? payload : payload.lexically_relative(package);
-                    Json doc = item.doc;
-                    doc["source"] = utf8(source_rel);
-                    doc.erase("decode");
-                    doc["storage"] = target_format == CookedTexturePixelFormat::bc4_unorm
-                        ? "bc4"
-                        : "bc7";
-                    doc["dimensions"] = {cooked->width, cooked->height};
-                    doc["mip_levels"] = mip_levels;
-                    out.json_key = tex_key;
-                    out.json_bytes = json_to_bytes(doc);
-                    out.nanetex_key = utf8(payload.lexically_normal());
-                    return true;
+                    return cook_exported_texture(root,item,alpha_cutoffs,cooked_textures[idx],local_error);
                 },
                 error)) {
             return false;
@@ -1300,6 +1334,32 @@ template <typename Fn>
 
 } // namespace
 
+ModelBake prepare_model(const std::filesystem::path& root,const std::string& name,Json doc,bool clusters,MeshShaderMode mode) {
+    ModelBake out;
+    std::string error;
+    doc.erase("source");
+    if (!cook_exported_model(root,{from_utf8(name),name,std::move(doc)},out,error,clusters,mode,true)) throw std::runtime_error(error);
+    return out;
+}
+
+TextureBake prepare_texture(const std::filesystem::path& root, const std::string& name, Json doc, float cutoff) {
+    TextureBake out;
+    std::string error;
+    if (!cook_exported_texture(root,{from_utf8(name),name,std::move(doc)},{{name,cutoff}},out,error))
+        throw std::runtime_error(error);
+    auto& bytes = out.nanetex_bytes;
+    if (out.nanetex_key.ends_with(".nanetex") && bytes.size() >= nanetex_header_bytes &&
+        std::memcmp(bytes.data(),"VCRTEX01",8) == 0) {
+        CookedTextureAsset texture;
+        const auto format = bytes[8] == 1 ? CookedTexturePixelFormat::bc7_unorm : CookedTexturePixelFormat::bc4_unorm;
+        if (!decode_nanetex_bytes(bytes,format,{},texture,error)) throw std::runtime_error(error);
+        const auto q = texture_alpha_distribution(texture).quantiles;
+        bytes.insert(bytes.begin()+nanetex_header_bytes,q.begin(),q.end());
+        bytes[7] = '2';
+    }
+    return out;
+}
+
 bool ship_project(
     const std::filesystem::path& project_directory,
     const std::filesystem::path& output_directory,
@@ -1317,7 +1377,7 @@ bool ship_project(
             return false;
         }
         const auto source = std::filesystem::canonical(inspection.project_directory);
-        if (!regular_unlinked_file(source, std::filesystem::path("assets") /
+        if (!binary_store(source) && !regular_unlinked_file(source, std::filesystem::path("assets") /
                 from_utf8(inspection.manifest.startup_scene), error)) return false;
         const auto destination = std::filesystem::weakly_canonical(
             std::filesystem::absolute(output_directory));
@@ -1392,9 +1452,21 @@ bool ship_project(
             if (!compile_project_game_module(source, compiled, error, "Release")) return false;
         }
         std::filesystem::create_directories(destination.parent_path());
-        auto staging_path = destination;
-        staging_path += ".shipping-" + std::to_string(
-            std::chrono::steady_clock::now().time_since_epoch().count());
+        const bool pack_v2 = inspection.manifest.storage == StorageMode::dev;
+        ShippingStaging reservation(destination);
+        auto staging_path=destination;
+        if (pack_v2) {
+            reservation.create();
+            if (!reservation.owned()) {
+                error="Cannot reserve a new Ship directory";
+                return false;
+            }
+            std::filesystem::create_directories(destination/".nane/work");
+            staging_path=destination/".nane/work/ship";
+        } else {
+            staging_path += ".shipping-" + std::to_string(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+        }
         ShippingStaging staging(staging_path);
         staging.create();
         if (!staging.owned()) {
@@ -1405,6 +1477,10 @@ bool ship_project(
         auto manifest = inspection.manifest;
         if (manifest.executable.empty()) {
             manifest.executable = default_project_executable_filename(utf8(source.filename()));
+        }
+        if (manifest.storage == StorageMode::ship) {
+            error = "Ship requires the authoring project";
+            return false;
         }
         if (!save_project_manifest(manifest, staging_path / project_manifest_filename, error)) return false;
         if (inspection.icon_exists) {
@@ -1438,10 +1514,18 @@ bool ship_project(
         const auto shaders = inspection.assets_directory / "shaders";
         if (!load_project_shaders(shaders, release_bin / "shaders", stages, error, programs,
                                   !manifest.surface_shader.empty(), &mappers)) return false;
-        if (!copy_game_content(inspection.assets_directory, staging_path / "assets", textures, error, programs, mappers)) return false;
-        if (std::filesystem::exists(shaders / project_shader_manifest)) {
+        std::shared_ptr<AssetVfs> shipped;
+        if (pack_v2) {
+            textures = ship_catalog(source,staging_path);
+            shipped = AssetVfs::open(staging_path,false);
+            shipped->verify();
+            publish_assets(staging_path / "assets", shipped);
+        } else if (!copy_game_content(inspection.assets_directory, staging_path / "assets", textures, error, programs, mappers)) return false;
+        const auto manifest_name = std::filesystem::exists(shaders / project_shader_manifest)
+            ? project_shader_manifest : legacy_shader_manifest;
+        if (std::filesystem::exists(shaders / manifest_name)) {
             const auto target = staging_path / "assets" / "shaders";
-            copy_runtime_file(shaders / project_shader_manifest, target / project_shader_manifest);
+            copy_runtime_file(shaders / manifest_name, target / manifest_name);
             for (const auto& [stage, file] : stages)
                 copy_runtime_file(shaders / file, target / file);
         }
@@ -1467,6 +1551,20 @@ bool ship_project(
             }
             return true;
         };
+        const auto stream=shaders/"stream_mips";
+        if (pack_v2 && std::filesystem::exists(stream/"editor_model_depth.frag.spv")) {
+            // Explicitly compiled for this project. Include only matching runtime
+            // fragment stages, never the build directory or arbitrary includes.
+            std::vector<std::string> variants;
+            for (const auto& file:std::filesystem::directory_iterator(release_bin/"shaders")) {
+                const auto stage=utf8(file.path().filename());
+                if (stage.ends_with(".frag.spv") && (stage.find("editor_model")!=std::string::npos ||
+                    stage=="spom_depth.frag.spv" || stage=="spom_shadow.frag.spv" ||
+                    stage=="spom_visibility.frag.spv" || stage=="spom_point.frag.spv"))
+                    variants.push_back(stage);
+            }
+            if (!copy_shaders("stream_mips",variants)) return false;
+        }
         if (!copy_shaders(manifest.ocean_shader, ocean_shader_files) ||
             !copy_shaders(manifest.surface_shader, surface_shader_files)) return false;
         if(!manifest.surface_shader.empty() &&
@@ -1480,9 +1578,40 @@ bool ship_project(
         }
         SceneDocument startup;
         if (!load_scene_file(staging_path / "assets" / from_utf8(manifest.startup_scene), startup, error)) return false;
+        if (pack_v2) {
+            manifest.storage = StorageMode::ship;
+            if (!save_project_manifest(manifest, staging_path / project_manifest_filename, error)) return false;
+#ifdef _WIN32
+            if (shipped->requires_vfs_module() && !manifest.game_module.empty()) {
+                // This is the private, uncommitted staging directory. Never execute
+                // from the author's tree or publish settings created by the smoke run.
+                const std::array ephemeral{staging_path/"saved",staging_path/".nane/cache",staging_path/".nane/work"};
+                for (const auto& dir:ephemeral) if (std::filesystem::exists(dir))
+                    throw std::runtime_error("Unexpected runtime data in Ship staging");
+                verify_isolated_ship(release_bin,staging_path);
+                for (const auto& dir:ephemeral) std::filesystem::remove_all(dir);
+                shipped->verify();
+            }
+#endif
+            shipped.reset();
+        }
         const auto executable_name = bundled.executable_path.filename();
         invalidate_asset_pak_cache(staging_path / "assets");
-        staging.publish(destination);
+        if (pack_v2) {
+            // The private build manifest is never the launch marker. The only
+            // manifest in the destination root is published after every payload.
+            std::vector<std::filesystem::path> children;
+            for (const auto& file:std::filesystem::directory_iterator(staging_path))
+                if (file.path().filename()!=project_manifest_filename) children.push_back(file.path());
+            for (const auto& path:children) {
+                if (path.filename()==".nane") {
+                    for (const auto& child:std::filesystem::directory_iterator(path))
+                        std::filesystem::rename(child.path(),destination/".nane"/child.path().filename());
+                } else std::filesystem::rename(path,destination/path.filename());
+            }
+            std::filesystem::rename(staging_path/project_manifest_filename,destination/project_manifest_filename);
+            reservation.keep();
+        } else staging.publish(destination);
         invalidate_asset_pak_cache(destination / "assets");
         output.output_directory = destination;
         output.executable_path = destination / executable_name;

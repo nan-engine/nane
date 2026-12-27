@@ -135,19 +135,26 @@ std::string host_version(const fs::path& bin) {
 }
 
 std::string digest(const fs::path& file) {
-    std::ifstream stream(file, std::ios::binary);
-    if (!stream) throw runtime_error("Missing plugin DLL. Build the plugin first.");
+    const auto handle=CreateFileW(file.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,
+                                  OPEN_EXISTING,FILE_FLAG_SEQUENTIAL_SCAN,nullptr);
+    if (handle==INVALID_HANDLE_VALUE) throw runtime_error("Missing or inaccessible plugin DLL: "+file.string());
+    std::unique_ptr<void,FileCloser> stream(handle);
     BCRYPT_HASH_HANDLE raw{};
     if (BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &raw, nullptr, 0, nullptr, 0, 0) < 0)
         throw runtime_error("Cannot initialize SHA-256");
     std::unique_ptr<void, HashCloser> hash(raw);
-    std::array<unsigned char, 8192> buffer{};
-    while (stream.read(reinterpret_cast<char*>(buffer.data()), buffer.size()) || stream.gcount()) {
-        if (BCryptHashData(hash.get(), buffer.data(), static_cast<ULONG>(stream.gcount()), 0) < 0)
+    constexpr DWORD capacity=256U<<10;
+    auto buffer=std::make_unique_for_overwrite<unsigned char[]>(capacity);
+    for (;;) {
+        DWORD count{};
+        if (!ReadFile(stream.get(),buffer.get(),capacity,&count,nullptr))
+            throw runtime_error("Cannot read plugin DLL");
+        if (!count) break;
+        if (BCryptHashData(hash.get(),buffer.get(),count,0)<0)
             throw runtime_error("Cannot hash plugin DLL");
     }
     std::array<unsigned char, 32> output{};
-    if (stream.bad() || BCryptFinishHash(hash.get(), output.data(), static_cast<ULONG>(output.size()), 0) < 0)
+    if (BCryptFinishHash(hash.get(), output.data(), static_cast<ULONG>(output.size()), 0) < 0)
         throw runtime_error("Cannot verify plugin DLL");
     std::string result;
     constexpr std::string_view hex = "0123456789abcdef";

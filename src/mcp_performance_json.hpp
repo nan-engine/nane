@@ -25,6 +25,7 @@ namespace nane {
         {"gpu_display_ms", timings.gpu_display_ms},
         {"gpu_exposure_ms", timings.gpu_exposure_ms},
         {"gpu_subsurface_ms", timings.gpu_subsurface_ms},
+        {"gpu_ssilvb_ms", timings.gpu_ssilvb_ms},
         {"gpu_motion_blur_ms", timings.gpu_motion_blur_ms},
         {"gpu_depth_prepass_ms", timings.gpu_depth_prepass_ms},
         {"gpu_voxel_geometry_ms", timings.gpu_voxel_geometry_ms},

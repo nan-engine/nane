@@ -1,5 +1,7 @@
+#include "content_services.hpp"
 #include "project_plugin_host.hpp"
 #include "project_plugins.hpp"
+#include "audio_engine.hpp"
 #include "runtime_component.hpp"
 #include "runtime_assets.hpp"
 #define NANE_PLUGIN_HOST
@@ -48,6 +50,7 @@ struct ProjectPluginHost::State {
     State& operator=(State&&) = delete;
     NanePluginHost host{};
     NanePluginHostV2 host_v2{};
+    std::unique_ptr<ContentServices> content;
     std::vector<Loaded> loaded;
     std::filesystem::path component_assets;
     ProjectBindings bindings;
@@ -66,11 +69,17 @@ struct ProjectPluginHost::State {
             if (index < plugin.tables.size()) return &plugin.tables[index];
             index -= static_cast<uint32_t>(plugin.tables.size());
         }
-        return nullptr;
+        const auto& content=static_cast<const State*>(context)->content;
+        return content && index<content->tables.size() ? &content->tables[index] : nullptr;
     }
 
     static const void* find(const void* context, const char* name, uint32_t version, uint32_t bytes) noexcept {
         if (!context || !name) return nullptr;
+        if (const auto& content=static_cast<const State*>(context)->content) {
+            for (const auto& service : content->tables)
+                if (service.version==version && service.bytes>=bytes && std::strcmp(name,service.name)==0)
+                    return service.table;
+        }
         for (const auto& plugin : static_cast<const State*>(context)->loaded) {
             for (const auto& service : plugin.tables) {
                 if (service.version == version && service.bytes >= bytes &&
@@ -119,6 +128,10 @@ ProjectPluginHost::ProjectPluginHost() noexcept = default;
 ProjectPluginHost::~ProjectPluginHost() noexcept = default;
 
 void ProjectPluginHost::load(const std::filesystem::path& root, FramePluginServices& services, bool editor) {
+    load(root,services,editor,{});
+}
+void ProjectPluginHost::load(const std::filesystem::path& root,FramePluginServices& services,bool editor,
+                             std::unique_ptr<ContentServices> content) {
     if (state_) throw std::logic_error("Stop project services before loading another project");
     auto bin = game_host_directory();
     if (bin.empty()) bin = executable_directory().value_or(std::filesystem::path{});
@@ -126,9 +139,12 @@ void ProjectPluginHost::load(const std::filesystem::path& root, FramePluginServi
         bin = plugins::checked_child(bin, "engine");
     const auto packages = plugins::resolve(plugins::read_project(root), bin);
     const auto ids = plugins::active(packages);
-    if (ids.empty()) return;
-    plugins::check_engine(packages, ids, NANE_PLUGIN_ENGINE_VERSION);
+    if (!ids.empty()) plugins::check_engine(packages, ids, NANE_PLUGIN_ENGINE_VERSION);
     auto next = std::make_unique<State>();
+    if (content) {
+        content->attach_audio(services.audio);
+        next->content=std::move(content);
+    } else if (!root.empty()) next->content=std::make_unique<ContentServices>(root,services.audio);
     next->host = {1, NANE_PLUGIN_ENGINE_VERSION, editor, plugin_log, &services};
     next->host_v2 = {sizeof(NanePluginHostV2), NANE_PLUGIN_ENGINE_VERSION, editor, plugin_log, {next.get(), State::find, State::at}};
     next->loaded.reserve(ids.size());
@@ -181,7 +197,16 @@ NaneServices ProjectPluginHost::services() const noexcept {
 
 bool ProjectPluginHost::reload_bindings(std::string& error) {
     error.clear();
-    return !state_ || state_->reload(error);
+    if (!state_ || !state_->reload(error)) return !state_;
+    if (state_->content) {
+        auto* audio=static_cast<FramePluginServices*>(state_->host.frame_services)->audio;
+        try {
+            if (audio && audio->initialized() && !audio->reload_bindings(error)) return false;
+            state_->content->refresh();
+            state_->content->attach_audio(audio);
+        } catch (const std::exception& e) {error=e.what();return false;}
+    }
+    return true;
 }
 
 void ProjectPluginHost::update(float seconds, ComponentPhase phase) {

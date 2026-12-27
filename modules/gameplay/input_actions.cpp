@@ -1,4 +1,6 @@
+#include "asset_vfs.hpp"
 #include "input_actions.hpp"
+#include "metadata_io.hpp"
 
 #include <glm/common.hpp>
 #include <nlohmann/json.hpp>
@@ -1310,15 +1312,6 @@ bool save_input_bindings_file(
         error = "Input bindings path is empty.";
         return false;
     }
-    std::error_code fs_err;
-    if (file_path.has_parent_path()) {
-        std::filesystem::create_directories(file_path.parent_path(), fs_err);
-        if (fs_err) {
-            error = "Unable to create directory for input bindings.";
-            return false;
-        }
-    }
-
     Json actions_json = Json::object();
     for (std::size_t i = 0U; i < input_action_count; ++i) {
         const auto act = static_cast<InputAction>(i);
@@ -1355,8 +1348,17 @@ bool save_input_bindings_file(
         for (const auto key : action.extra_keys) entry["extra_keys"].push_back(to_token(key));
     }
     if (const auto* menu = system.controls_menu()) doc["controls_menu"] = *menu;
+    if (const auto saved = metadata_io::save(file_path,doc,1U<<20,error)) return *saved;
     const auto serialized = doc.dump(2) + "\n";
     if (serialized.size() > 1024ULL * 1024ULL) { error = "Input bindings exceed 1 MiB."; return false; }
+    std::error_code fs_err;
+    if (file_path.has_parent_path()) {
+        std::filesystem::create_directories(file_path.parent_path(), fs_err);
+        if (fs_err) {
+            error = "Unable to create directory for input bindings.";
+            return false;
+        }
+    }
     auto temp_path = file_path;
     temp_path += ".tmp-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     {
@@ -1445,24 +1447,28 @@ bool load_input_bindings_file(
     InputActionSystem& system,
     std::string& error) {
     error.clear();
-    std::error_code fs_err;
-    if (!std::filesystem::is_regular_file(file_path, fs_err) || fs_err) {
-        error = "Input bindings file does not exist.";
-        return false;
-    }
-    const std::uintmax_t bytes = std::filesystem::file_size(file_path, fs_err);
-    if (fs_err || bytes == 0U || bytes > 1024ULL * 1024ULL) {
-        error = "Input bindings file is empty or exceeds 1 MiB.";
-        return false;
-    }
-    std::ifstream in(file_path, std::ios::binary);
-    if (!in) {
-        error = "Unable to open input bindings file.";
-        return false;
-    }
+    AssetBytes in;
+    std::shared_ptr<AssetVfs> mount;
+    const ContentEntry* source = nullptr; // observer, owned by mount through validation
+    try {
+        if (auto [view,name]=metadata_io::source(file_path);view) {
+            mount=std::move(view);
+            source=mount->lookup(name);
+            if (!source) throw std::runtime_error("Missing input bindings");
+            in=mount->read_all(*source,1U<<20);
+        } else {
+            std::error_code ec;
+            const auto size=std::filesystem::file_size(file_path,ec);
+            if (ec || !size || size>(1U<<20)) { error="Missing or oversized input bindings"; return false; }
+            in.resize(size);
+            std::ifstream file(file_path,std::ios::binary);
+            if (!file.read(reinterpret_cast<char*>(in.data()),size)) { error="Cannot read input bindings"; return false; }
+        }
+    } catch(const std::exception& ex){ error=ex.what(); return false; }
     bool malformed = false;
     std::vector<std::set<std::string>> keys;
-    const Json doc = Json::parse(in,[&](int depth,Json::parse_event_t event,Json& item) {
+    const Json doc = source && source->kind == "meta" ? Json::from_msgpack(in,true,false) :
+        Json::parse(in,[&](int depth,Json::parse_event_t event,Json& item) {
         if (depth>8) { malformed = true; return false; }
         if (event == Json::parse_event_t::object_start) keys.emplace_back();
         if (event == Json::parse_event_t::object_end && !keys.empty()) keys.pop_back();
@@ -1474,7 +1480,7 @@ bool load_input_bindings_file(
         !doc.contains("schema") || !doc["schema"].is_string() || doc["schema"].get<std::string_view>() != bindings_schema ||
         !doc.contains("version") || doc["version"] != bindings_schema_version ||
         !doc.contains("actions") || !doc["actions"].is_object()) {
-        error = "Invalid input bindings JSON schema or version.";
+        error = "Invalid input bindings schema or version.";
         return false;
     }
 
@@ -1581,6 +1587,7 @@ bool load_input_bindings_file(
         system.set_binding(static_cast<InputAction>(i), staged[i]);
     }
     system.set_gamepad_config(gp);
+    if (source) mount->confirm(*source,0,in.size());
     return true;
 }
 

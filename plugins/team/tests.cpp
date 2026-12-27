@@ -1,4 +1,8 @@
 #include "images.hpp"
+#include "canvas_storage.hpp"
+#include "project_system.hpp"
+#include "scene_io.hpp"
+#include "storage_build.hpp"
 #include "drop.hpp"
 #include "gameplay_session.hpp"
 #include "input_actions.hpp"
@@ -84,6 +88,56 @@ void records(const fs::path& root) {
     rejects([&] { a.save(note); });
 }
 
+void binary_canvases(const fs::path& root) {
+    const auto assets = root / "assets";
+    fs::create_directories(assets / "scenes");
+    ProjectManifest project;
+    project.name = "Canvas tests";
+    project.storage = StorageMode::dev;
+    std::string error, report;
+    require(save_project_manifest(project, root / project_manifest_filename, error), "Save test project");
+    require(save_scene_file(SceneDocument::make_default(), assets / project.startup_scene, error), "Save test scene");
+    std::ofstream(root / "pack_rules.json") << R"({"version":1,"native_access":"vfs","chunks":[]})";
+    Store store(root);
+    store.canvases = canvas_storage();
+    store.refresh();
+    Item original;
+    original.id = uid();
+    original.type = "canvas";
+    original.context = {{"anchor", {1, 2, 3}}, {"canvas_asset", "Original.nanecanvas"}};
+    store.save(original);
+    build_dev_catalog(root);
+    if (!manage_storage(root, "--binary", {}, report)) throw std::runtime_error(report);
+    fs::remove(assets / "Original.nanecanvas");
+    require(store.canvas_asset("Original.nanecanvas").id == original.id, "Read migrated Canvas from catalog");
+    store.erase(original);
+    rejects([&] { (void)store.canvas_asset("Original.nanecanvas"); });
+
+    const std::string name = "prefabs/plans/New Canvas.nanecanvas";
+    Item created;
+    created.id = uid();
+    created.type = "canvas";
+    created.context = {{"anchor", {0, 0, 0}}, {"canvas_asset", name}};
+    store.save(created);
+    require(!fs::exists(assets / name) && store.canvas_asset(name).id == created.id,
+            "Save Canvas into a virtual asset folder");
+    auto duplicate = created;
+    duplicate.id = uid();
+    duplicate.updated.clear();
+    rejects([&] { store.save(duplicate); });
+    store.canvases.erase = [](const fs::path&, std::string& e) { e = "Simulated erase failure"; return false; };
+    rejects([&] { store.erase(created); });
+    store.refresh();
+    require(store.canvas_asset(name).id == created.id && fs::exists(store.dir / (created.id + ".png")),
+            "Restore staged record and sketch when catalog update fails");
+    store.canvases = canvas_storage();
+    store.erase(created);
+    require(!binary_view(assets)->lookup(name), "Remove binary Canvas descriptor");
+    std::ofstream(store.dir / (duplicate.id + ".json")) << "{}";
+    rejects([&] { store.save(duplicate); });
+    require(!binary_view(assets)->lookup(name), "Failed record creation left an orphaned descriptor");
+}
+
 struct Context {
     Context() { ImGui::CreateContext(); }
     ~Context() noexcept { ImGui::DestroyContext(); }
@@ -112,6 +166,7 @@ void ui(const fs::path& root) {
     io.DeltaTime = .1F;
     auto session = api->create(root.c_str());
     require(bool(session), "Open Team");
+    api->bind_storage(*session, canvas_storage());
     Frame f;
     f.clipboard_bitmap = bitmap.get();
     f.snapshot = [](void*, bool) noexcept {
@@ -324,7 +379,7 @@ void ui(const fs::path& root) {
 }
 } // namespace
 int main() try {
-    for (auto test : {records, ui}) {
+    for (auto test : {records, binary_canvases, ui}) {
         fs::path path;
         {
             Fixture fixture;

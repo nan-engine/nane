@@ -1,4 +1,6 @@
+#include "asset_vfs.hpp"
 #include "cooked_model_asset.hpp"
+#include "prepared_collision.hpp"
 #include "project_bindings.hpp"
 #include "cooked_texture_asset.hpp"
 #include <map>
@@ -134,6 +136,11 @@ struct BinarySubmesh {
 validate_asset_root(
     const std::filesystem::path& asset_root,
     std::filesystem::path& canonical_root) {
+    // The published mount has already validated its root and owns the volumes.
+    if (asset_root.is_absolute() && asset_root==asset_root.lexically_normal() && mounted_assets(asset_root)) {
+        canonical_root=asset_root;
+        return std::nullopt;
+    }
     std::error_code error;
     const std::filesystem::file_status root_status =
         std::filesystem::symlink_status(asset_root, error);
@@ -180,6 +187,14 @@ resolve_asset_file(
 
     const std::filesystem::path normalized =
         relative_path.lexically_normal();
+    if (auto view=mounted_assets(canonical_root)) {
+        if (!view->lookup(content_name(normalized))) {
+            return CookedModelLoadError{.code=CookedModelLoadErrorCode::invalid_path,
+                .message="Missing V2 dependency: "+content_name(normalized), .path=normalized};
+        }
+        output={canonical_root/normalized,normalized};
+        return std::nullopt;
+    }
     std::filesystem::path current = canonical_root;
     std::error_code error;
     for (const auto& component : normalized) {
@@ -425,7 +440,8 @@ parse_json(
     const std::filesystem::path& path,
     Json& output) {
     try {
-        output = Json::parse(bytes.begin(), bytes.end());
+        output = !bytes.empty() && (bytes.front() & 0x80U)
+            ? Json::from_msgpack(bytes) : Json::parse(bytes.begin(), bytes.end());
     } catch (const Json::exception&) {
         return CookedModelLoadError{
             .code = CookedModelLoadErrorCode::invalid_json,
@@ -1152,9 +1168,21 @@ parse_mesh(
     std::uint32_t& mesh_version,
     std::vector<CookedModelVertex>& vertices,
     std::vector<std::uint32_t>& indices,
-    std::vector<BinarySubmesh>& submeshes) {
+    std::vector<BinarySubmesh>& submeshes,unsigned& entry_lod) {
     std::vector<std::uint8_t> raw_bytes;
-    if (auto error = read_asset_bytes_pak_or_disk(
+    auto view=entry_lod ? mounted_assets(canonical_root) : nullptr;
+    const auto* source=view ? view->lookup(content_name(mesh_relative)) : nullptr;
+    if (entry_lod && source && source->kind=="mesh" && source->size<=options.maximum_mesh_file_bytes &&
+        source->sections.size()>=3 && source->sections.front().kind=="header" &&
+        source->sections.front().offset==0 && source->sections.front().size<=mesh_header_bytes+
+        std::uint64_t(options.maximum_submeshes)*(mesh_submesh_v1_bytes+model_lod_count*12)) {
+        out_mesh_relative=mesh_relative;
+        out_mesh_diag_path=canonical_root/mesh_relative;
+        raw_bytes.resize(source->sections.front().size);
+        view->read_range(*source,0,raw_bytes);
+    } else {
+        entry_lod=0;
+        if (auto error = read_asset_bytes_pak_or_disk(
             canonical_root,
             mesh_relative,
             options.maximum_mesh_file_bytes,
@@ -1164,13 +1192,14 @@ parse_mesh(
             raw_bytes,
             out_mesh_relative,
             out_mesh_diag_path)) {
-        return error;
+            return error;
+        }
     }
     const std::span<const std::byte> bytes =
         std::as_bytes(std::span<const std::uint8_t>{raw_bytes});
+    const bool v4 = bytes.size() >= mesh_header_bytes && std::memcmp(bytes.data(),"VCRMESH4",8)==0;
     if (bytes.size() < mesh_header_bytes ||
-        !std::equal(
-            mesh_magic.begin(), mesh_magic.end(), bytes.begin())) {
+        (!v4 && !std::equal(mesh_magic.begin(), mesh_magic.end(), bytes.begin()))) {
         return CookedModelLoadError{
             .code = CookedModelLoadErrorCode::invalid_mesh,
             .message = "Cooked mesh magic or header is invalid.",
@@ -1193,15 +1222,17 @@ parse_mesh(
         !cursor.read_u64(index_count) ||
         !cursor.read_u32(submesh_count) ||
         !cursor.read_u32(reserved) ||
-        (version != cooked_mesh_binary_version &&
-         version != cooked_mesh_prebaked_binary_version && version != cooked_mesh_extended_lod_version) ||
-        stride != cooked_mesh_vertex_stride || reserved != 0U) {
+        (v4 ? (version != 4 || reserved < 1 || reserved > 3) :
+            ((version != cooked_mesh_binary_version && version != cooked_mesh_prebaked_binary_version &&
+              version != cooked_mesh_extended_lod_version) || reserved != 0)) ||
+        stride != cooked_mesh_vertex_stride) {
         return CookedModelLoadError{
             .code = CookedModelLoadErrorCode::invalid_mesh,
             .message = "Cooked mesh version, stride, or header is invalid.",
             .path = out_mesh_diag_path,
         };
     }
+    if (v4) version = reserved;
     mesh_version = version;
     if (vertex_count != metadata_vertex_count ||
         index_count != metadata_index_count) {
@@ -1239,7 +1270,7 @@ parse_mesh(
         !checked_add(expected_size, component_size, expected_size) ||
         !checked_multiply(index_count, 4U, component_size) ||
         !checked_add(expected_size, component_size, expected_size) ||
-        expected_size != bytes.size()) {
+        expected_size != (entry_lod ? source->size : bytes.size())) {
         return CookedModelLoadError{
             .code = CookedModelLoadErrorCode::invalid_mesh,
             .message =
@@ -1297,6 +1328,47 @@ parse_mesh(
         submeshes.push_back(submesh);
     }
 
+    if (entry_lod) {
+        if (!v4 || !stored_levels || submeshes.empty() || cursor.offset()!=raw_bytes.size() ||
+            source->sections[1].offset!=raw_bytes.size() || source->sections[1].kind!="vertices" ||
+            source->sections[1].size!=vertex_count*sizeof(CookedModelVertex) || index_count>UINT32_MAX)
+            throw std::runtime_error("Inconsistent geometry page layout");
+        for (const auto& part:submeshes)
+            if (!submesh_prebaked_lods_valid(part.first_index,part.index_count,part.lod_first,part.lod_count,
+                                          part.lod_error,static_cast<std::size_t>(index_count)))
+                throw std::runtime_error("Invalid progressive mesh LOD table");
+        // All parts must retain a real fallback draw. The complete model and the
+        // resident prefix use the same vertex IDs and the same index offsets.
+        entry_lod=std::min(entry_lod,static_cast<unsigned>(stored_levels-1));
+        while (entry_lod && std::ranges::any_of(submeshes,[&](const auto& part) {
+                return !part.lod_count[entry_lod];
+            })) --entry_lod;
+        auto first=static_cast<unsigned>(index_count);
+        for (const auto& part:submeshes)
+            for (std::size_t i=entry_lod;i<stored_levels;++i)
+                if (part.lod_count[i]) first=std::min(first,part.lod_first[i]);
+        indices.resize(index_count);
+        const auto index_base=raw_bytes.size()+source->sections[1].size;
+        view->read_range(*source,index_base+4ULL*first,
+            {reinterpret_cast<std::uint8_t*>(indices.data()+first),(indices.size()-first)*4});
+        unsigned required=0;
+        for (const auto& part:submeshes) {
+            for (std::size_t i=entry_lod;i<stored_levels;++i) {
+                for (const auto vertex:std::span(indices).subspan(part.lod_first[i],part.lod_count[i])) {
+                    if (vertex>=vertex_count) throw std::runtime_error("Invalid progressive mesh vertex");
+                    required=std::max(required,vertex+1);
+                }
+            }
+        }
+        if (!entry_lod) required=static_cast<unsigned>(vertex_count);
+        if (!required) throw std::runtime_error("Empty progressive mesh");
+        vertices.resize(required);
+        view->read_range(*source,raw_bytes.size(),
+            {reinterpret_cast<std::uint8_t*>(vertices.data()),vertices.size()*sizeof(CookedModelVertex)});
+        for (const auto& vertex:vertices)
+            if (!vertex_is_finite(vertex)) throw std::runtime_error("Nonfinite progressive mesh vertex");
+        return std::nullopt;
+    }
     std::size_t read_offset = cursor.offset();
     const std::size_t vertex_byte_count =
         static_cast<std::size_t>(vertex_count) * sizeof(CookedModelVertex);
@@ -1713,6 +1785,19 @@ void synthesize_collision_geometry(CookedModelAsset& asset) {
 
 } // namespace
 
+void rebuild_prepared_collision(CookedModelAsset& model,const nlohmann::json& metadata) {
+    // The exporter may have reordered vertices, packed levels and added authored geometry.
+    std::size_t primary=0;
+    for (const auto& part:model.submeshes) {
+        if (part.first_index!=primary || part.index_count>model.indices.size()-primary)
+            throw std::runtime_error("Invalid collision source");
+        primary+=part.index_count;
+    }
+    model.collision={};
+    if (auto error=parse_collision_metadata(metadata,model.mesh_relative_path,primary,model))
+        throw std::runtime_error(error->message);
+}
+
 CookedModelLoadResult load_cooked_model_asset(
     const std::filesystem::path& asset_root,
     const std::filesystem::path& model_metadata_relative_path,
@@ -1725,7 +1810,7 @@ static CookedModelLoadResult load_bound_model(
     const std::filesystem::path& asset_root,
     const std::filesystem::path& model_metadata_relative_path,
     const CookedModelLoadOptions& options,
-    std::vector<std::uint8_t>& morphs, const Json* candidate) {
+    std::vector<std::uint8_t>& morphs, const Json* candidate,unsigned* bootstrap=nullptr) {
     morphs.clear();
     std::filesystem::path canonical_root;
     if (auto error = validate_asset_root(
@@ -1948,7 +2033,10 @@ static CookedModelLoadResult load_bound_model(
     const auto model_key = path_to_generic_utf8(model_relative);
     const auto bindings_file = ProjectBindings::file(model_key);
     std::error_code binding_ec;
-    if (candidate || (!bindings_file.empty() && std::filesystem::exists(canonical_root / bindings_file, binding_ec))) {
+    const auto binding_view=mounted_assets(canonical_root);
+    if (candidate || (!bindings_file.empty() && (binding_view
+            ? binding_view->lookup(content_name(bindings_file))!=nullptr
+            : std::filesystem::exists(canonical_root / bindings_file, binding_ec)))) {
         ProjectBindings bindings;
         std::string diagnostic;
         if (!candidate && !bindings.load(canonical_root, model_key, diagnostic))
@@ -2050,6 +2138,19 @@ static CookedModelLoadResult load_bound_model(
     std::filesystem::path mesh_diag_path;
     std::uint32_t mesh_version = 0U;
     std::vector<BinarySubmesh> binary_submeshes;
+    unsigned entry_lod{};
+    const unsigned requested=bootstrap ? std::exchange(*bootstrap,0U) : 0U;
+    const auto startup=requested ? mounted_assets(canonical_root) : nullptr;
+    const auto* plan=startup && startup->trace_enabled() ? startup->lookup(content_name(model_relative)) : nullptr;
+    const auto* shape=plan && plan->entry_lod ? startup->lookup(content_name(model_relative)+".nanecollision") : nullptr;
+    if (shape && shape->kind=="collision" && asset.prebaked_lods && !metadata.contains("morphs") &&
+        !metadata.contains("tressfx") && !metadata.contains("collision") &&
+        asset.impostors.empty() && !asset.spherical_impostor &&
+        (!metadata.contains("skeleton") || asset.skinned_lods) &&
+        std::ranges::none_of(asset.materials,[](const auto& m) {
+            return m.tessellation.enabled() || m.factors.model==MaterialModel::gpu_grass ||
+                m.grass_wind.enabled || m.displacement_texture.has_value();
+        })) entry_lod=std::min(requested,plan->entry_lod);
     if (auto error = parse_mesh(
             canonical_root,
             mesh_relative,
@@ -2061,7 +2162,7 @@ static CookedModelLoadResult load_bound_model(
             mesh_version,
             asset.vertices,
             asset.indices,
-            binary_submeshes)) {
+            binary_submeshes,entry_lod)) {
         return CookedModelLoadResult(std::move(*error));
     }
     asset.mesh_relative_path = std::move(resolved_mesh_relative);
@@ -2195,7 +2296,20 @@ static CookedModelLoadResult load_bound_model(
             }
         }
     }
-    if (auto collision_error = parse_collision_metadata(
+    if (entry_lod) {
+        // Physics always uses the original cooked shape, even on frames
+        // displaying the coarsest mesh. Do not rebuild it from a render LOD.
+        asset.collision=decode_collision(startup->read_all(*shape,options.maximum_mesh_file_bytes));
+        for (auto& part:asset.submeshes) {
+            part.first_index=part.lod_first[entry_lod];
+            part.index_count=part.lod_count[entry_lod];
+            for (unsigned level=0;level<entry_lod;++level) {
+                part.lod_first[level]=part.lod_first[entry_lod];
+                part.lod_count[level]=part.lod_count[entry_lod];
+            }
+        }
+        *bootstrap=entry_lod;
+    } else if (auto collision_error = parse_collision_metadata(
             metadata,
             model_diag_path,
             static_cast<std::size_t>(expected_first_index),
@@ -2236,13 +2350,13 @@ static CookedModelLoadResult load_bound_model(
                 skel_file.relative);
         }
         std::string skin_error;
-        if (!load_cooked_skin_file(
+        if (!load_skin_prefix(
                 skel_file.absolute,
                 asset.skeleton,
                 asset.skin_vertices,
                 skin_error,
                 options.maximum_mesh_file_bytes,
-                options.maximum_vertices)) {
+                options.maximum_vertices,entry_lod ? asset.vertices.size() : 0U,metadata_vertex_count)) {
             return fail(
                 CookedModelLoadErrorCode::invalid_mesh,
                 std::move(skin_error),
@@ -2672,6 +2786,12 @@ static CookedModelLoadResult load_bound_model(
         });
     }
     return CookedModelLoadResult(std::move(asset));
+}
+
+CookedModelLoadResult load_startup_geometry(const std::filesystem::path& root,const std::filesystem::path& path,
+    const CookedModelLoadOptions& options,std::vector<std::uint8_t>& morphs,unsigned& level,unsigned finest_request) {
+    level=finest_request;
+    return load_bound_model(root,path,options,morphs,nullptr,&level);
 }
 
 CookedModelLoadResult load_model_with_morphs(

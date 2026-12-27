@@ -1,3 +1,5 @@
+#include "asset_vfs.hpp"
+#include "metadata_io.hpp"
 #include "game_ui_runtime.hpp"
 #include "model_lod_limits.hpp"
 
@@ -339,16 +341,17 @@ void GameUiRuntime::register_dialogue(DialogueGraph graph) {
 bool GameUiRuntime::load_dialogue_file(
     const std::filesystem::path& path,
     std::string* error_message) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        if (error_message != nullptr) {
-            *error_message = "Failed to open dialogue JSON: " + path.string();
-        }
-        return false;
-    }
     Json root;
     try {
-        in >> root;
+        if (auto [view,name]=metadata_io::source(path);view) {
+            const auto* entry=view->lookup(name);
+            if (!entry) throw std::runtime_error("Missing dialogue");
+            auto bytes=view->read_all(*entry,16U<<20);
+            root=entry->kind=="meta" ? Json::from_msgpack(bytes) : Json::parse(bytes);
+        } else {
+            std::ifstream in(path,std::ios::binary);
+            in>>root;
+        }
     } catch (const std::exception& e) {
         if (error_message != nullptr) {
             *error_message = "Failed to parse dialogue JSON '" + path.string() + "': " + e.what();
@@ -431,6 +434,16 @@ std::size_t GameUiRuntime::load_dialogue_directory(
     const std::filesystem::path& dir,
     std::string* error_message) {
     std::error_code ec;
+    if (auto [view,name]=metadata_io::source(dir);view) {
+        std::size_t count=0;
+        for (const auto& [key,e]:view->index().assets) {
+            if (key.ends_with(".json") && key.substr(0,key.rfind('/'))==name) {
+                const auto file=key.substr(name.size()+1);
+                count+=load_dialogue_file(dir/std::filesystem::path(std::u8string(file.begin(),file.end())),error_message);
+            }
+        }
+        return count;
+    }
     if (!std::filesystem::exists(dir, ec) || !std::filesystem::is_directory(dir, ec)) {
         return 0U;
     }

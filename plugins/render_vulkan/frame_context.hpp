@@ -70,6 +70,7 @@ struct FrameContext {
     bool visibility_was_updated = false;
     bool postprocess_was_enabled = false;
     bool subsurface_was_enabled = false;
+    bool ssilvb_recorded = false;
     bool motion_blur_was_enabled = false;
     bool depth_prepass_was_enabled = false;
     bool screenshot_capture = false;

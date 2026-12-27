@@ -1,4 +1,5 @@
 #include "collision.hpp"
+#include <atomic>
 #include "collision_math.hpp"
 #include "terrain_height.hpp"
 
@@ -1635,6 +1636,7 @@ void CollisionWorld::rebuild_from_scene(
                             ColliderStorageKind::triangle_mesh,
                             static_cast<std::uint32_t>(triangle_meshes_.size() - 1U),
                             1U);
+                        std::atomic_ref(cooked->triangle_mesh_active).store(1,std::memory_order_relaxed);
                         record_counts(resolved.is_trigger);
                         continue;
                     }

@@ -69,6 +69,7 @@ public:
         VkObjectType type,
         std::uint64_t handle,
         const char* name) const noexcept;
+    [[nodiscard]] bool mip_feedback() const noexcept { return mip_feedback_; }
     [[nodiscard]] bool indirect_first_instance() const noexcept {
         return indirect_first_instance_;
     }
@@ -99,6 +100,7 @@ public:
     }
 
 private:
+  bool mip_feedback_ = false;
   bool indirect_first_instance_ = false;
   bool mesh_shaders_enabled_ = false;
   bool task_shaders_ = false;

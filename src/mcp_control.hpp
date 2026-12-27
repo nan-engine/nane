@@ -327,7 +327,9 @@ struct McpCommand {
     float snow_mesh_distance_m = default_snow_mesh_distance_m;
     bool enabled = false;
     bool include_model_draws = false;
+    enum class ContentWindow { none,begin,end } content_window{};
     LightingSettings lighting{};
+    bool ssilvb_supplied = false;
     bool background_gi_supplied = false;
     bool background_clouds_supplied = false;
     bool background_snow_supplied = false;

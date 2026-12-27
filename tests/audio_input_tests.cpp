@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <numbers>
 #ifdef _WIN32
@@ -437,6 +438,28 @@ void test_audio_assets_and_sound_cues(const std::filesystem::path& asset_root) {
             cooked.frame_count >= 23'900U &&
             cooked.frame_count <= 24'100U,
         "load_cooked_audio_asset resamples 24 kHz mono WAV cleanly to 48 kHz");
+
+    for (const auto& file : {wav_mono_24k, wav_stereo_48k}) {
+        std::ifstream input(file, std::ios::binary);
+        std::vector<std::uint8_t> bytes(std::istreambuf_iterator<char>(input), {});
+        const auto relative = "audio/" + file.filename().string();
+        expect(nane::load_cooked_audio_asset(asset_root, relative, cooked, error, 48'000U) &&
+            nane::prepare_wav_clip(bytes, info, error) &&
+            info.sample_rate == cooked.sample_rate && info.channels == cooked.channels &&
+            info.total_pcm_frames == cooked.frame_count &&
+            bytes.size() == 32 + cooked.samples.size() * sizeof(float) &&
+            std::memcmp(bytes.data(), "NANEPCM1", 8) == 0 &&
+            std::memcmp(bytes.data() + 32, cooked.samples.data(), cooked.samples.size() * sizeof(float)) == 0,
+            "Prepared PCM exactly matches decoded WAV data and channel layout");
+        const auto prepared = bytes;
+        expect(nane::prepare_wav_clip(bytes, info, error) && bytes == prepared,
+            "Preparing PCM twice preserves every sample");
+        if (!bytes.empty()) {
+            bytes.pop_back();
+            expect(!nane::prepare_wav_clip(bytes, info, error) && !error.empty(),
+                "Reject a truncated prepared clip");
+        }
+    }
 
     // Streaming reader loop wrap & non-loop EOF.
     nane::AudioStreamReader stream;

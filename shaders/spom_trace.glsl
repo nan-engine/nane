@@ -18,6 +18,9 @@ float surfaceDepthFast(vec2 uv, float mip, float side, bool hasBorderFade,
                        vec2 uvMin, vec2 uvMax, vec2 invUvSize, float topAnchor)
 {
     float height = textureLod(heightMap, uv, mip).r;
+#ifdef NANE_PROFILE_MIPS
+    profileHeight(mip);
+#endif
     if (hasBorderFade) {
         vec2 border = min(uv - uvMin, uvMax - uv) * invUvSize;
         height = mix(topAnchor, height, smoothstep(0.0, pushConstants.filtering.z, min(border.x, border.y)));

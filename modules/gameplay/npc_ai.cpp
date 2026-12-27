@@ -1,3 +1,5 @@
+#include "asset_vfs.hpp"
+#include "metadata_io.hpp"
 #include "npc_ai.hpp"
 #include "cinematic_camera.hpp"
 #include "gameplay_framework.hpp"
@@ -787,10 +789,11 @@ BehaviorTreeAsset make_default_tactical_behavior_tree(
     return asset;
 }
 
-bool serialize_behavior_tree_json(
+static bool encode_behavior_tree(
     const BehaviorTreeAsset& asset,
     std::string& out_json,
-    std::string& error) {
+    std::string& error,
+    const std::filesystem::path& binary_target) {
     out_json.clear();
     error.clear();
     if (!asset.valid(&error)) {
@@ -820,6 +823,11 @@ bool serialize_behavior_tree_json(
             {"root_index", asset.root_index},
             {"nodes", std::move(nodes_json)},
         };
+        if (!binary_target.empty()) {
+            const auto saved = metadata_io::save(binary_target,root,maximum_behavior_tree_file_bytes,error);
+            if (!saved) error = "The project store is no longer available.";
+            return saved.value_or(false);
+        }
         out_json = root.dump(2) + "\n";
         if (out_json.size() > maximum_behavior_tree_file_bytes) {
             out_json.clear();
@@ -834,10 +842,27 @@ bool serialize_behavior_tree_json(
     }
 }
 
+bool serialize_behavior_tree_json(
+    const BehaviorTreeAsset& asset,
+    std::string& out_json,
+    std::string& error) {
+    return encode_behavior_tree(asset,out_json,error,{});
+}
+
+static bool parse_behavior_tree_document(
+    const std::string_view json_text,
+    BehaviorTreeAsset& out_asset,
+    std::string& error,bool prepared);
 bool parse_behavior_tree_json(
     const std::string_view json_text,
     BehaviorTreeAsset& out_asset,
     std::string& error) {
+    return parse_behavior_tree_document(json_text,out_asset,error,false);
+}
+static bool parse_behavior_tree_document(
+    const std::string_view json_text,
+    BehaviorTreeAsset& out_asset,
+    std::string& error,bool prepared) {
     out_asset.clear();
     error.clear();
     if (json_text.empty() || json_text.size() > maximum_behavior_tree_file_bytes) {
@@ -845,7 +870,7 @@ bool parse_behavior_tree_json(
         return false;
     }
     try {
-        const Json root = Json::parse(json_text);
+        const Json root = prepared ? Json::from_msgpack(json_text.begin(),json_text.end()) : Json::parse(json_text);
         if (!root.is_object()) {
             error = "Behavior Tree JSON root must be an object.";
             return false;
@@ -1001,6 +1026,15 @@ bool save_behavior_tree_file(
     const std::string_view relative_path,
     std::string& error) {
     error.clear();
+    if (metadata_io::managed(asset_root)) {
+        if (!valid_behavior_tree_relative_path(relative_path)) {
+            error = "Invalid behavior_tree asset path.";
+            return false;
+        }
+        std::string unused;
+        const std::u8string filename(relative_path.begin(),relative_path.end());
+        return encode_behavior_tree(asset,unused,error,asset_root / filename);
+    }
     std::filesystem::path destination;
     if (!resolve_sandboxed_bt_path(
             asset_root, relative_path, true, destination, error)) {
@@ -1035,6 +1069,15 @@ bool load_behavior_tree_file(
     std::string& error) {
     out_asset.clear();
     error.clear();
+    if (auto view=metadata_io::view(asset_root)) {
+        try {
+            const auto* entry=view->lookup(relative_path);
+            if (!entry) { error="Missing V2 behavior_tree"; return false; }
+            const auto bytes=view->read_all(*entry,maximum_behavior_tree_file_bytes);
+            return parse_behavior_tree_document(
+                {reinterpret_cast<const char*>(bytes.data()),bytes.size()},out_asset,error,entry->kind=="meta");
+        } catch (const std::exception& ex) {error=ex.what();return false;}
+    }
     std::filesystem::path source;
     if (!resolve_sandboxed_bt_path(
             asset_root, relative_path, false, source, error)) {

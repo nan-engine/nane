@@ -137,6 +137,7 @@ struct CookedModelCollision {
     std::vector<std::array<float, 3U>> triangle_positions{};
     std::vector<std::uint32_t> triangle_indices{};
     bool authored_in_metadata = false;
+    mutable std::uint8_t triangle_mesh_active{}; // runtime evidence, excluded from the cooked format
     std::vector<ContactProperties> material_contacts{};
     std::vector<std::uint32_t> triangle_materials{};
 };
@@ -377,6 +378,12 @@ struct CookedModelLoadOptions {
     const std::filesystem::path& model_metadata_relative_path,
     const CookedModelLoadOptions& options,
     std::vector<std::uint8_t>& morphs);
+
+// Used only for the first renderer batch. Returns the finest resident LOD,
+// zero if the asset requires all levels. Other consumers retain full fidelity.
+[[nodiscard]] CookedModelLoadResult load_startup_geometry(
+    const std::filesystem::path&,const std::filesystem::path&,const CookedModelLoadOptions&,
+    std::vector<std::uint8_t>& morphs,unsigned& entry_lod,unsigned finest_request=UINT32_MAX);
 
 // Emit the compact v2 record for up to four levels, or v3 for an extended chain.
 [[nodiscard]] bool serialize_prebaked_nanemesh(

@@ -11,6 +11,7 @@
 #include "game_ui_runtime.hpp"
 #include "gameplay.hpp"
 #include "gameplay_framework.hpp"
+#include <map>
 #include "input_actions.hpp"
 #include "localization.hpp"
 #include "navigation.hpp"
@@ -521,6 +522,7 @@ private:
     std::uint64_t cached_structure_revision_ = 0U;
     bool default_camera_look_enabled_ = true;
     bool active_ = false;
+    mutable std::map<std::filesystem::path,SlotRevision> slot_revisions_{};
 };
 
 } // namespace nane

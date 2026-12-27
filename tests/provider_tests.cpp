@@ -1,4 +1,7 @@
 #include "project_plugin_host.hpp"
+#include "scene_io.hpp"
+#include "storage_build.hpp"
+#include "project_system.hpp"
 #include "project_plugins.hpp"
 #include "runtime_assets.hpp"
 #include <set>
@@ -9,6 +12,7 @@
 #include "scene_document.hpp"
 
 #include <chrono>
+#include <fstream>
 #include <iostream>
 #include <stdexcept>
 
@@ -53,6 +57,15 @@ void test_simulation(NaneServices services) {
         groom.reset();
         expect(length(groom.update({100,0,0},{0,0,0,1},0)[0]) < .003f, "Hair resets after a teleport");
     }
+}
+void wave(const fs::path& path,std::uint32_t samples) {
+    std::ofstream file(path,std::ios::binary);
+    file.exceptions(std::ios::badbit|std::ios::failbit);
+    auto word=[&](auto x){file.write(reinterpret_cast<const char*>(&x),sizeof x);};
+    file<<"RIFF"; word(36U+2*samples); file<<"WAVEfmt "; word(16U);
+    word(std::uint16_t{1}); word(std::uint16_t{1}); word(48000U); word(96000U);
+    word(std::uint16_t{2}); word(std::uint16_t{16}); file<<"data"; word(2*samples);
+    for (std::uint32_t i=0;i<samples;++i) word(static_cast<std::int16_t>((i%96<48)?8192:-8192));
 }
 struct Project {
     fs::path root = fs::temp_directory_path() /
@@ -102,7 +115,7 @@ void test_standard(FramePluginServices& frame, const std::set<std::string>& expe
                 require(has(service.c_str()));
             }
         }
-        require(!s.at || !s.at(s.context, static_cast<uint32_t>(expected.size() + expected.count("jolt"))));
+        require(!s.at || !s.at(s.context, static_cast<uint32_t>(expected.size() + expected.count("jolt") + 2)));
     }
     require(!fs::exists(project.root / lock_name));
     const auto select = [&](const Json& prefs) {
@@ -141,7 +154,8 @@ void test_standard(FramePluginServices& frame, const std::set<std::string>& expe
     select({{"*", false}});
     ProjectPluginHost empty;
     empty.load(project.root, frame, false);
-    require(!empty.services().find);
+    require(nane_service<NaneVfsV1>(empty.services(),"nane.vfs"));
+    require(nane_service<NaneStorageV1>(empty.services(),"nane.storage"));
 }
 }
 
@@ -158,6 +172,10 @@ int main(int argc, char** argv) try {
     }
     require(argc >= 3);
     Project fixture;
+    fs::create_directories(fixture.root/"assets");
+    std::ofstream(fixture.root/"assets/probe.bin",std::ios::binary)<<"00DATA00";
+    wave(fixture.root/"assets/short.wav",256);
+    wave(fixture.root/"assets/long.wav",192000);
     {
         auto& registry = session.gameplay_world().behaviors();
         require(registry.register_behavior("host.entry", {}));
@@ -168,8 +186,12 @@ int main(int argc, char** argv) try {
         require(!module.load(argv[2],host,false,error) && error == "fixture configuration rejected");
         require(registry.find("host.entry") && !registry.find("project.entry"));
         host.input_actions = &input;
+        ProjectPluginHost services;
+        services.load(fixture.root,frame,false);
+        host.services=services.services();
         require(module.load(argv[2],host,false,error));
         require(registry.find("project.entry") && !registry.find("host.entry"));
+        require(fs::file_size(fixture.root/"saved/settings/game-probe.bin")==4);
         LoadedGameModule moved(std::move(module));
         moved.unload();
         require(registry.find("host.entry") && !registry.find("project.entry"));
@@ -197,8 +219,9 @@ int main(int argc, char** argv) try {
         value = "A";
         write_json(catalog, config);
         host.load(fixture.root, frame, i == 0);
+        require(fs::file_size(fixture.root/"saved/settings/plugin-probe.bin")==4);
         const auto s = host.services();
-        require(s.at && s.at(s.context, 0) && s.at(s.context, 1) && s.at(s.context, 2) && !s.at(s.context, 3));
+        require(s.at && s.at(s.context, 0) && s.at(s.context, 1) && s.at(s.context, 2) && s.at(s.context, 3) && s.at(s.context, 4) && !s.at(s.context, 5));
         const auto a = scene.create_node("a", SceneNodeKind::folder);
         const auto b = scene.create_node("b", SceneNodeKind::folder);
         const auto prefix = i ? "play/" : "preview/";
@@ -235,6 +258,50 @@ int main(int argc, char** argv) try {
         NaneVector3 p{};
         require(world.advance(1.5F) && world.position(body,p) && p.x == 1 && p.y == 3);
         require(world.add_curtain({}, 2, 2, 1) == world.invalid);
+    }
+    {
+        std::string error;
+        ProjectManifest manifest;
+        manifest.name="Provider V2";
+        manifest.game_module="bin/probe.dll";
+        manifest.executable="probe.exe";
+        fs::create_directories(fixture.root/"bin");
+        fs::copy_file(argv[2],fixture.root/manifest.game_module);
+        fs::create_directories(fixture.root/"assets/scenes");
+        require(save_project_manifest(manifest,fixture.root/project_manifest_filename,error));
+        require(save_scene_file(SceneDocument::make_default(),fixture.root/"assets"/manifest.startup_scene,error));
+        std::ofstream(fixture.root/"pack_rules.json")<<R"({"version":1,"native_access":"vfs","chunks":[
+            {"id":"audio","when":"before_play","order":1,"priority":"required","retain":"session","items":[{"path":"short.wav","section":"clip"}]},
+            {"id":"probe","when":"before_play","order":2,"priority":"required","retain":"active","items":[{"path":"probe.bin"}]}]})";
+        const auto ship_root=fixture.root/"v2";
+        fs::create_directories(ship_root/"assets");
+        ship_catalog(fixture.root,ship_root);
+        auto mount=AssetVfs::open(ship_root,false);
+        require(mount->requires_vfs_module());
+        require(!fs::exists(ship_root/"assets/probe.bin") && !fs::exists(ship_root/"assets/short.wav"));
+        manifest.storage=StorageMode::ship;
+        require(save_project_manifest(manifest,ship_root/project_manifest_filename,error));
+        const auto bin=executable_directory().value();
+        ship(fixture.root,ship_root,bin);
+        fs::create_directories(ship_root/"bin");
+        fs::copy_file(argv[2],ship_root/manifest.game_module);
+        verify_isolated_ship(bin,ship_root);
+        require(fs::file_size(ship_root/"saved/settings/game-probe.bin")==4 &&
+                fs::file_size(ship_root/"saved/settings/plugin-probe.bin")==4);
+        const auto ship_assets=ship_root/"assets";
+        publish_assets(ship_assets,mount);
+        ProjectPluginHost services;
+        services.load(ship_root,frame,false);
+        require(mount->lookup("short.wav")->blocks.front().offset==24);
+        const auto traffic=mount->traffic();
+        require(traffic.served_from_memory>=560);
+        GameModuleHostContext host{.project_root=&ship_root,.asset_root=&ship_assets,.scene=&scene,.session=&session};
+        host.input_actions=&input;
+        host.services=services.services();
+        LoadedGameModule module;
+        require(module.load(ship_root/manifest.game_module,host,false,error));
+        require(mount->traffic().served_from_memory>=traffic.served_from_memory+560);
+        module.unload();
     }
     if (argc >= 5) {
         fixture.add("weather", argv[4]);

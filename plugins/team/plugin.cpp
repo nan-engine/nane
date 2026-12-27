@@ -8,6 +8,7 @@ Session create(const wchar_t*) noexcept;
 void draw(Panel&, Frame&) noexcept;
 bool flush(Panel&) noexcept;
 std::span<const Pin> pins(Panel&) noexcept;
+void bind_storage(Panel&, const CanvasStorage&) noexcept;
 
 int command(const wchar_t* root, int argc, const wchar_t* const* argv) noexcept try {
     Store store(root);
@@ -64,7 +65,7 @@ int command(const wchar_t* root, int argc, const wchar_t* const* argv) noexcept 
 } // namespace nane::team
 extern "C" const NanePluginV2* nane_plugin_v2() {
     using namespace nane::team;
-    static constexpr Service api{IMGUI_VERSION_NUM, create, draw, flush, command, pins};
+    static constexpr Service api{IMGUI_VERSION_NUM, create, draw, flush, command, pins, bind_storage};
     static constexpr NaneService table{"nane.team", 1, sizeof(api), &api};
     static constexpr NanePluginV2 plugin{sizeof(NanePluginV2), "team", PLUGIN_VERSION, 1, &table};
     return &plugin;

@@ -12,6 +12,7 @@ target_sources(nane_engine PRIVATE
     light_emitter.cpp
     performance_metrics.cpp
     prefab_io.cpp
+    prepared_document.cpp
     project_system.cpp
     project_shaders.cpp
     project_bindings.cpp

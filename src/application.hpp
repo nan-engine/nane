@@ -2,6 +2,7 @@
 
 #include "sublevel_streaming.hpp"
 #include "audio_engine.hpp"
+#include <map>
 #include "cli_options.hpp"
 #include "fly_camera.hpp"
 #ifdef NANE_TEAM_UI
@@ -99,6 +100,17 @@ private:
     InputActionSystem input_actions_{};
     AudioEngine audio_engine_{};
     CliOptions options_{};
+    std::filesystem::path storage_root_{};
+    bool freeze_startup_profile_{},profile_window_open_{},profile_window_closed_{};
+    std::vector<double> frame_window_;
+    std::uint64_t window_samples_{};
+    std::unique_ptr<struct PlaybackProbe> playback_probe_;
+    std::map<std::string,std::uint64_t,std::less<>> diagnostic_bytes_;
+    std::uint64_t diagnostic_generation_{};
+    std::string active_scene_key_;
+    std::shared_ptr<class AssetVfs> content_mount_;
+    std::unique_ptr<struct DevUpdates> dev_updates_;
+    bool retire_dev_assets_{};
     std::string project_name_{};
     BenchmarkController benchmark_{};
     BenchmarkFrameSamples benchmark_samples_{};

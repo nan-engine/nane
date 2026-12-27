@@ -799,6 +799,15 @@ int main(int argc, char** argv) {
         expect(!nane::parse_cli_options(3, invalid), "unknown shadow cache policy rejected");
     }
     {
+        const char* enable[]{"nane", "--ssilvb", "on"};
+        const char* disable[]{"nane", "--ssilvb", "off"};
+        const char* invalid_ssil[]{"nane", "--ssilvb", "maybe"};
+        auto ssil = nane::parse_cli_options(3, enable);
+        expect(ssil && !nane::LightingSettings{}.ssilvb && ssil.options.lighting.ssilvb &&
+                   ssil.options.lighting_overrides.ssilvb, "SSILVB is opt-in");
+        ssil = nane::parse_cli_options(3, disable);
+        expect(ssil && !ssil.options.lighting.ssilvb && ssil.options.lighting_overrides.ssilvb &&
+                   !nane::parse_cli_options(3, invalid_ssil), "explicit SSILVB override and invalid value");
         expect(nane::LightingSettings{}.background_gi &&
                    nane::LightingSettings{}.background_clouds &&
                    nane::LightingSettings{}.background_snow,
@@ -2683,7 +2692,7 @@ int main(int argc, char** argv) {
                "explicit default CLI Z still overrides authored pose");
         source_scene.lighting = nane::LightingSettings{
             .background_gi = false, .background_clouds = false, .background_snow = false,
-            .cycle = false, .cascade_cache = true, .hour = 17.2,
+            .cycle = false, .cascade_cache = true, .ssilvb = true, .hour = 17.2,
             .shadow_depth = nane::ShadowDepthFormat::d16, .sky_intensity = 3.0F, .gi_distance = 135.5F};
         nane::BakedProbeVolume probes;
         probes.enabled = false;
@@ -2706,7 +2715,7 @@ int main(int argc, char** argv) {
         probes.samples.pop_back();
         expect(!probes.valid(), "incomplete probe grid rejected");
         expect(loaded_scene.lighting && !loaded_scene.lighting->cycle &&
-                   !loaded_scene.lighting->background_gi &&
+                   loaded_scene.lighting->ssilvb && !loaded_scene.lighting->background_gi &&
                    !loaded_scene.lighting->background_clouds &&
                    !loaded_scene.lighting->background_snow &&
                    loaded_scene.lighting->gi_distance == 135.5F &&
@@ -3681,6 +3690,9 @@ int main(int argc, char** argv) {
     {
         const char* test_argv[]{"nane_core_tests.exe", "--test-flag"};
         nane::install_crash_handlers("nane_core_tests", 2, const_cast<char**>(test_argv));
+        const auto crash_root = std::filesystem::temp_directory_path() /
+            ("nane-crash-" + nane::format_scene_uuid(nane::generate_scene_uuid()));
+        nane::set_crash_root(crash_root);
         nane::set_crash_stage("unit_test_stage");
         nane::record_crash_diagnostic("test diagnostic detail");
         const auto written_path = nane::write_crash_log(
@@ -3704,6 +3716,9 @@ int main(int argc, char** argv) {
                        std::string::npos,
                "crash log contains stage, category, message, diagnostic, and command line");
         std::filesystem::remove(written_path, fs_err);
+        std::filesystem::remove(crash_root / "saved/logs", fs_err);
+        std::filesystem::remove(crash_root / "saved", fs_err);
+        std::filesystem::remove(crash_root, fs_err);
     }
 
     if (failures != 0) {

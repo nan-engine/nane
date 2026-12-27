@@ -1,3 +1,4 @@
+#include "asset_vfs.hpp"
 #include "skeletal_animation.hpp"
 
 #include <glm/gtc/constants.hpp>
@@ -244,6 +245,15 @@ private:
     const std::uint64_t max_bytes,
     std::vector<std::byte>& out_bytes,
     std::string& error) {
+    if (auto [view,name]=content_file(path);view) {
+        try {
+            const auto* e=view->lookup(name);
+            if (!e || e->size>max_bytes) throw std::runtime_error("Missing or oversized animation asset");
+            out_bytes.resize(e->size);
+            view->read_range(*e,0,{reinterpret_cast<std::uint8_t*>(out_bytes.data()),out_bytes.size()});
+            return true;
+        } catch(const std::exception& ex){ error=ex.what(); return false; }
+    }
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(path, ec);
     if (ec || std::filesystem::is_symlink(status) ||
@@ -613,8 +623,26 @@ bool load_cooked_skin_file(
     std::string& error,
     const std::uint64_t maximum_file_bytes,
     const std::uint64_t maximum_vertices) {
+    return load_skin_prefix(path,out_skeleton,out_skin_vertices,error,maximum_file_bytes,maximum_vertices,0,0);
+}
+
+bool load_skin_prefix(const std::filesystem::path& path,CookedSkeletonAsset& out_skeleton,
+    std::vector<CookedSkinVertex>& out_skin_vertices,std::string& error,
+    std::uint64_t maximum_file_bytes,std::uint64_t maximum_vertices,std::size_t required,std::uint64_t original) {
     std::vector<std::byte> raw;
-    if (!read_file_bytes(path, maximum_file_bytes, raw, error)) {
+    if (required) {
+        auto [view,name]=content_file(path);
+        const auto* entry=view ? view->lookup(name) : nullptr;
+        if (!entry || entry->size>maximum_file_bytes || entry->kind!="skin" || entry->sections.size()!=2 ||
+            original>maximum_vertices || required>original || entry->sections[0].size<32 ||
+            entry->sections[1].offset!=entry->sections[0].size ||
+            entry->sections[1].size!=original*sizeof(CookedSkinVertex)) {
+            error="Missing or incompatible skin weight section";
+            return false;
+        }
+        raw.resize(entry->sections[0].size+required*sizeof(CookedSkinVertex));
+        view->read_range(*entry,0,{reinterpret_cast<std::uint8_t*>(raw.data()),raw.size()});
+    } else if (!read_file_bytes(path, maximum_file_bytes, raw, error)) {
         return false;
     }
     BinaryReader reader(raw);
@@ -677,6 +705,10 @@ bool load_cooked_skin_file(
         bone.local_bind_rotation = normalize_quat_safe(bone.local_bind_rotation);
     }
 
+    if (required) {
+        if (header.vertex_count!=original) { error="Skin prefix does not match mesh"; return false; }
+        header.vertex_count=static_cast<std::uint32_t>(required);
+    }
     const std::size_t expected_vertex_bytes =
         static_cast<std::size_t>(header.vertex_count) * sizeof(CookedSkinVertex);
     if (reader.remaining() != expected_vertex_bytes) {

@@ -33,6 +33,7 @@ bool AudioEngine::reload_bindings(std::string& error) {
     error = "Audio is disabled.";
     return false;
 }
+bool AudioEngine::pin_clip(std::string_view,std::string& error) { error="Audio disabled"; return false; }
 AudioVoiceHandle AudioEngine::play_asset(std::string_view, const AudioPlayParams&, std::string& error) {
     error = "Audio playback is disabled in this build.";
     return {};

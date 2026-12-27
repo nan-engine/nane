@@ -589,7 +589,8 @@ void append_performance_tools(Json& tools) {
         "debug.get_state",
         "Get live engine state",
         "Return renderer, window, camera, and control-plane state. Optionally include CPU model draw triangles and LODs per instance, for all models or just skinned actors.",
-        object_schema({{"skinned_lods", {{"type", "boolean"}}}, {"model_draws", {{"type", "boolean"}}}}),
+        object_schema({{"skinned_lods", {{"type", "boolean"}}}, {"model_draws", {{"type", "boolean"}}},
+                       {"content_window", {{"type", "string"}, {"enum", {"begin","end"}}}}}),
         true,
         false,
         true));
@@ -644,6 +645,7 @@ void append_performance_tools(Json& tools) {
             Json{{"hour", Json{{"type", "number"}, {"minimum", 0}, {"exclusiveMaximum", 24}}},
                  {"cycle", Json{{"type", "boolean"}}},
                  {"gi", Json{{"type", "boolean"}}},
+                 {"ssilvb", Json{{"type", "boolean"}}},
                  {"background_gi", Json{{"type", "boolean"}}},
                  {"background_clouds", Json{{"type", "boolean"}}},
                  {"background_snow", Json{{"type", "boolean"}}},
@@ -5552,7 +5554,7 @@ void append_performance_tools(Json& tools) {
     }
     if (name == "debug.get_state") {
         command.type = McpCommandType::debug_get_state;
-        if (!only_keys(arguments, {"skinned_lods", "model_draws"}) ||
+        if (!only_keys(arguments, {"skinned_lods", "model_draws", "content_window"}) ||
             (arguments.contains("skinned_lods") && !arguments["skinned_lods"].is_boolean()) ||
             (arguments.contains("model_draws") && !arguments["model_draws"].is_boolean())) {
             error = "skinned_lods and model_draws must be booleans";
@@ -5560,6 +5562,16 @@ void append_performance_tools(Json& tools) {
         }
         command.enabled = arguments.value("skinned_lods", false);
         command.include_model_draws = arguments.value("model_draws", false);
+        if (arguments.contains("content_window")) {
+            if (arguments["content_window"]=="begin")
+                command.content_window=decltype(command.content_window)::begin;
+            else if (arguments["content_window"]=="end")
+                command.content_window=decltype(command.content_window)::end;
+            else {
+                error="Expected content_window begin or end";
+                return false;
+            }
+        }
         return true;
     }
 
@@ -5833,12 +5845,13 @@ void append_performance_tools(Json& tools) {
         return true;
     }
     if (name == "lighting.set") {
+        const bool has_ssilvb = arguments.contains("ssilvb");
         const bool has_bg_gi = arguments.contains("background_gi");
         const bool has_bg_clouds = arguments.contains("background_clouds");
         const bool has_bg_snow = arguments.contains("background_snow");
         const bool has_strength = arguments.contains("gi_strength");
         const bool has_distance = arguments.contains("gi_distance");
-        if (arguments.size() != 3U + has_bg_gi + has_bg_clouds + has_bg_snow + has_strength + has_distance ||
+        if (arguments.size() != 3U + has_ssilvb + has_bg_gi + has_bg_clouds + has_bg_snow + has_strength + has_distance ||
             !arguments.contains("hour") ||
             !arguments["hour"].is_number() || !arguments.contains("cycle") ||
             !arguments["cycle"].is_boolean() || !arguments.contains("gi") ||
@@ -5855,6 +5868,14 @@ void append_performance_tools(Json& tools) {
         command.lighting.hour = hour;
         command.lighting.cycle = arguments["cycle"].get<bool>();
         command.lighting.voxel_gi = arguments["gi"].get<bool>();
+        if (has_ssilvb) {
+            if (!arguments["ssilvb"].is_boolean()) {
+                error = "ssilvb must be a boolean";
+                return false;
+            }
+            command.ssilvb_supplied = true;
+            command.lighting.ssilvb = arguments["ssilvb"].get<bool>();
+        }
         if (has_bg_gi) {
             if (!arguments["background_gi"].is_boolean()) {
                 error = "background_gi must be a boolean";

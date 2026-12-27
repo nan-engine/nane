@@ -1,3 +1,8 @@
+#include "storage_build.hpp"
+#include <charconv>
+#include "project_system.hpp"
+#include "project_bindings.hpp"
+#include "binary_store.hpp"
 #include "asset_importer.hpp"
 #include "content_manifest.hpp"
 #include "texture_compression.hpp"
@@ -40,6 +45,10 @@ void print_usage(const char* const program_name) {
     std::cout << "Usage: " << program_name
               << " --export-dir <path> --cooked-dir <path> [--dry-run] [--help]\n\n"
               << "       " << program_name << " --encode-texture <asset-root> <texture.nanetexture.json> <new.nanetex> [alpha-cutoff]\n\n"
+              << "       --migrate-storage <project> --dry-run|--apply|--resume|--binary|--verify|--rollback <id>\n"
+              << "       --storage-report <project> [--inventory] | --compact-ddc <dev>\n"
+              << "       --shader-slots <project>\n"
+              << "       --apply-storage-patch <game> <update> <base-id> | --rollback-storage-patch <game> <id>\n"
               << "Options:\n"
               << "  --export-dir <path>   Directory containing source manifests and assets\n"
               << "  --cooked-dir <path>   Destination root for cooked engine content\n"
@@ -239,6 +248,115 @@ int encode_texture(int argc, char* argv[]) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    if (argc == 3 && std::string_view(argv[1]) == "--shader-slots") {
+        try {
+            const auto assets = std::filesystem::absolute(argv[2]) / "assets";
+            auto view = nane::binary_view(assets);
+            if (!view) throw std::runtime_error("Missing binary project store");
+            nane::publish_assets(assets,view);
+            nane::ProjectBindings catalog;
+            std::string error;
+            if (!catalog.load(assets,{},error)) throw std::runtime_error(error);
+            Json slots = Json::object();
+            for (const auto& [name,entry] : catalog.document().at("slots").items())
+                if (entry.at("type") == "shader") slots[name] = entry;
+            std::cout << Json{{"version",1},{"slots",std::move(slots)}}.dump() << '\n';
+            return 0;
+        } catch (const std::exception& ex) {
+            std::cerr << ex.what() << '\n';
+            return 1;
+        }
+    }
+    if (argc>=3 && (std::string_view(argv[1])=="--storage-report" || std::string_view(argv[1])=="--compact-ddc" ||
+        std::string_view(argv[1])=="--apply-storage-patch" || std::string_view(argv[1])=="--rollback-storage-patch")) {
+        try {
+            const auto root=std::filesystem::absolute(argv[2]);
+            const auto command=std::string_view(argv[1]);
+            nlohmann::json report;
+            if (command=="--compact-ddc") {
+                if (argc!=3) throw std::runtime_error("Expected Dev project");
+                report=nane::compact_dev_catalog(root);
+            } else if (command=="--storage-report" && (argc==3 || (argc==4 && std::string_view(argv[3])=="--inventory"))) {
+                const auto inspection=nane::inspect_project_directory(root);
+                if (inspection.state!=nane::ProjectDiskState::ready) throw std::runtime_error(inspection.diagnostic);
+                const bool dev=inspection.manifest.storage==nane::StorageMode::dev;
+                const auto view=nane::AssetVfs::open(root,dev);
+                report=nane::storage_report(view->index());
+                if (argc==4) {
+                    auto& items=report["inventory"]=nlohmann::json::array();
+                    for (const auto& [name,e]:view->index().assets)
+                        items.push_back({{"path",name},{"kind",e.kind},{"size",e.size},{"dependencies",e.dependencies}});
+                }
+            } else {
+                const bool apply=command=="--apply-storage-patch";
+                if (argc!=(apply?5:4) || command=="--storage-report") throw std::runtime_error("Expected game [update] build_id");
+                const auto id=std::string_view(argv[argc-1]);
+                std::uint64_t expected{};
+                const auto [ptr,ec]=std::from_chars(id.data(),id.data()+id.size(),expected);
+                if (ec!=std::errc{} || ptr!=id.data()+id.size()) throw std::runtime_error("Invalid build id");
+                report=apply ? nane::apply_storage_patch(root,std::filesystem::absolute(argv[3]),expected)
+                             : nane::rollback_storage_patch(root,expected);
+            }
+            std::cout<<report.dump()<<'\n';
+            return 0;
+        } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
+    }
+    if (argc==3 && (std::string_view(argv[1])=="--inspect-storage" ||
+                   std::string_view(argv[1])=="--bundle-dev" || std::string_view(argv[1])=="--compile-dev")) {
+        try {
+            const auto action=std::string_view(argv[1]);
+            auto dir=std::filesystem::absolute(argv[2]);
+            auto inspect=nane::inspect_project_directory(dir);
+            if (inspect.state!=nane::ProjectDiskState::ready)
+                throw std::runtime_error(inspect.diagnostic);
+            std::string error;
+            nlohmann::json result;
+            if (action=="--inspect-storage") {
+                result={{"project_directory",inspect.project_directory},{"assets_directory",inspect.assets_directory},
+                    {"executable_path",inspect.executable_path},{"engine_dll_path",inspect.engine_dll_path},
+                    {"game_module_path",inspect.game_module_path},{"cmake_lists_path",inspect.cmake_lists_path},
+                    {"icon_file_path",inspect.icon_file_path},{"scene_relative_paths",inspect.scene_relative_paths},
+                    {"startup_scene_exists",inspect.startup_scene_exists},{"runtime_bundled",inspect.runtime_bundled},
+                    {"engine_dll_exists",inspect.engine_dll_exists},{"has_cpp_code",inspect.has_cpp_code},
+                    {"game_module_built",inspect.game_module_built},{"icon_exists",inspect.icon_exists}};
+            } else if (inspect.manifest.storage!=nane::StorageMode::dev) {
+                throw std::runtime_error("Build Game requires a Dev project");
+            } else if (action=="--bundle-dev") {
+                const auto prepared=nane::build_dev_catalog(inspect.project_directory);
+                nane::BundleProjectRuntimeResult runtime;
+                if (!nane::bundle_project_runtime(dir,runtime,error)) throw std::runtime_error(error);
+                result={{"generation",prepared.generation},{"converted",prepared.converted},
+                    {"project_directory",runtime.project_directory},{"executable_path",runtime.executable_path},
+                    {"engine_dll_path",runtime.engine_dll_path},{"icon_path",runtime.icon_path},
+                    {"copied_shaders",runtime.copied_shaders},{"copied_engine_dll",runtime.copied_engine_dll},
+                    {"copied_fsr3_dll",runtime.copied_fsr3_dll},{"icon_embedded",runtime.icon_embedded}};
+            } else {
+                nane::CompileProjectModuleResult module;
+                if (!nane::compile_project_game_module(dir,module,error)) throw std::runtime_error(error);
+                result={{"project_directory",module.project_directory},{"build_directory",module.build_directory},
+                        {"module_path",module.module_path},{"built",module.built}};
+            }
+            std::cout<<'\n'<<result.dump()<<'\n';
+            return 0;
+        } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
+    }
+    if (argc>1 && std::string_view(argv[1])=="--migrate-storage") {
+        if ((argc!=4 && argc!=5) || (std::string_view(argv[3])=="--rollback")!=(argc==5)) return 2;
+        std::string report;
+        const bool ok=nane::manage_storage(argv[2],argv[3],argc==5 ? argv[4]:"",report);
+        (ok ? std::cout : std::cerr) << report << '\n';
+        return ok ? 0 : 1;
+    }
+    if (argc == 3 && std::string_view(argv[1]) == "--prepare-storage") {
+        try {
+            auto result = nane::build_dev_catalog(std::filesystem::absolute(argv[2]));
+            std::cout << nlohmann::json{{"generation",result.generation},{"converted",result.converted},
+                {"input_hash_bytes",result.hashed_bytes},{"reused_inputs",result.reused_inputs},
+                {"directory_opens",result.directory_opens},{"individual_probes",result.individual_probes},
+                {"registry_bytes",result.registry_bytes},{"written",result.written},{"changed",result.changed}}.dump() << '\n';
+            return 0;
+        } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
+    }
     if (argc > 1 && std::string_view(argv[1]) == "--encode-texture") return encode_texture(argc, argv);
     CommandLineOptions options{};
     if (!parse_arguments(argc, argv, options)) {

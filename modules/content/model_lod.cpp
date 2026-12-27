@@ -871,7 +871,7 @@ float append_cluster_crown(CookedModelAsset& model, const CookedModelMaterial& m
     return .25F * radius * std::sqrt(max_radius_squared);
 }
 
-void optimize_model_geometry(CookedModelAsset &model) {
+static void optimize_geometry(CookedModelAsset &model,std::vector<unsigned>* sources) {
     // TressFX addresses ordered pairs and their followers by vertex span.
     if (model.tressfx.present()) return;
     if (model.vertices.empty() || model.indices.empty()) return;
@@ -943,6 +943,12 @@ void optimize_model_geometry(CookedModelAsset &model) {
     }
     // A shared buffer ordered by LOD0 scatters distant LOD fetches throughout
     // the entire source mesh. Start with the coarsest LOD and append the additional detail.
+    std::vector<unsigned> original;
+    if (sources) {
+        original.resize(shared_count);
+        for (unsigned i=0;i<remap.size();++i)
+            if (remap[i]<shared_count) original[remap[i]]=i;
+    }
     remap.assign(shared_count, UINT32_MAX);
     std::uint32_t next = 0;
     const auto visit = [&](std::uint32_t index) {
@@ -970,6 +976,18 @@ void optimize_model_geometry(CookedModelAsset &model) {
     }
     meshopt_remapIndexBuffer(model.indices.data(), model.indices.data(), model.indices.size(), remap.data());
     model.vertices = std::move(ordered_vertices);
+    if (sources) {
+        sources->resize(shared_count);
+        for (std::size_t i=0;i<shared_count;++i) sources->at(remap[i])=original[i];
+    }
+}
+
+void optimize_model_geometry(CookedModelAsset &model) {
+    optimize_geometry(model,nullptr);
+}
+void optimize_model_geometry(CookedModelAsset &model,std::vector<unsigned>& source_vertices) {
+    source_vertices.clear();
+    optimize_geometry(model,&source_vertices);
 }
 
 void prepare_authored_model_lods(CookedModelAsset &model,

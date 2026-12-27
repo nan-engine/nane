@@ -1,3 +1,6 @@
+#include "asset_vfs.hpp"
+#include "local_storage.hpp"
+#include "startup_trace.hpp"
 #include "application.hpp"
 #include "weather_control.hpp"
 #include "frame_plugins.hpp"
@@ -18,12 +21,20 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace nane {
 namespace {
@@ -41,6 +52,91 @@ void SdlWindowDeleter::operator()(SDL_Window* const window) const noexcept {
         SDL_DestroyWindow(window);
     }
 }
+
+// Explicit MCP diagnostics only. The hardware callback delivers one summary per voice.
+// Traffic is sampled independently of the audio decoder and includes unrelated content.
+struct PlaybackProbe {
+    std::string path,error;
+    AudioVoiceHandle voice;
+    AssetTraffic before{},after{};
+    AssetVfs::BlockUse initial{},final{};
+    std::uint64_t generation{};
+    VoicePlaybackSample reference{};
+    std::chrono::steady_clock::time_point deadline;
+    std::uint32_t plays{}, failures{}, target{}, stream_ms{};
+    bool started{},stopping{};
+    explicit PlaybackProbe(const char* name) : path(name) {
+        const auto option=[](const char* key,unsigned fallback,unsigned maximum) {
+            const auto* text=SDL_getenv(key);
+            if (!text) return fallback;
+            char* end{};
+            const auto value=std::strtoul(text,&end,10);
+            if (!*text || *end || value>maximum) throw std::runtime_error("Invalid audio probe option");
+            return static_cast<unsigned>(value);
+        };
+        stream_ms=option("NANE_PROFILE_STREAM_MS",0,3600000);
+        target=stream_ms?1:option("NANE_PROFILE_PLAYS",1,10000);
+        if (!target) throw std::runtime_error("Audio probe needs at least one playback");
+    }
+    void update(AudioEngine& audio,const AssetVfs& mount) {
+        if (!started || !error.empty() || plays==target) return;
+        if (voice) {
+            VoicePlaybackSample sample;
+            if (!audio.take_probe(sample)) {
+                if (stream_ms && !stopping && std::chrono::steady_clock::now()>=deadline) {
+                    stopping=true;
+                    audio.stop_voice(voice,0.F);
+                }
+                return;
+            }
+            voice={};
+            if (!plays) reference=sample;
+            if (!sample.frames || sample.invalid || sample.starved || !(sample.peak>0.F) ||
+                sample.streaming!=(stream_ms!=0) || sample.pcm_hash!=reference.pcm_hash ||
+                sample.frames!=reference.frames) ++failures;
+            if (++plays==target) {
+                const auto* entry=mount.lookup(path);
+                if (!entry || generation!=mount.index().generation) { error="Playback mount changed"; return; }
+                after=mount.traffic();
+                if (sample.source.stride && sample.source.offset<=entry->size &&
+                    sample.frames<=(entry->size-sample.source.offset)/sample.source.stride)
+                    mount.confirm(*entry,sample.source.offset,sample.frames*sample.source.stride);
+                final=mount.block_use(*entry);
+                return;
+            }
+        } else {
+            if (!audio.hardware_output_active()) { error="Hardware output inactive"; return; }
+            if (!stream_ms && !audio.pin_clip(path,error)) return;
+            const auto* entry=mount.lookup(path);
+            if (!entry || entry->kind!="clip") { error="Expected a V2 clip payload"; return; }
+            generation=mount.index().generation;
+            initial=mount.block_use(*entry);
+            before=mount.traffic();
+        }
+        voice=audio.play_probe(path,stream_ms!=0,error);
+        if (!voice && error.empty()) error="No audio voice";
+        deadline=std::chrono::steady_clock::now()+std::chrono::milliseconds(stream_ms);
+    }
+    Json report(const AssetVfs& mount) {
+        started=true;
+        Json data={{"plays",plays},{"target",target},{"failures",failures},{"error",error},
+                   {"stopped",stopping},{"frames",reference.frames},{"pcm_hash",reference.pcm_hash},
+                   {"peak",reference.peak},{"starved",reference.starved},
+                   {"min_buffered",reference.min_buffered},{"max_buffered",reference.max_buffered}};
+        if (plays==target) {
+            data["clip_initial_bytes"]=initial.bytes;
+            data["clip_block_reads"]=final.reads-initial.reads;
+            data["clip_bytes"]=final.bytes-initial.bytes;
+            data["clip_confirmed"]=final.confirmed-initial.confirmed;
+            if (const auto* entry=mount.lookup(path); entry && mount.index().generation==generation)
+                data["clip_bytes_after_stop"]=mount.block_use(*entry).bytes-final.bytes;
+            data["reads"]=after.reads-before.reads;
+            data["bytes"]=after.bytes-before.bytes;
+            data["opens"]=after.opens-before.opens;
+        }
+        return data;
+    }
+};
 
 Application::Application() = default;
 
@@ -120,8 +216,17 @@ void Application::initialize(const CliOptions& options) {
     float project_cluster_error = 1.F;
     auto initial_aa = options.anti_aliasing;
     std::filesystem::path resolved_project_icon{};
+    const auto* launch_trace=SDL_getenv("NANE_PROFILE_FIRST_FRAME");
+    freeze_startup_profile_=launch_trace && std::string_view(launch_trace)=="1";
+    std::unique_ptr<ContentServices> startup_content;
+    const auto resolved_root=find_runtime_asset_root(options.project_path,&content_mount_);
+    if (const auto* preview=SDL_getenv("NANE_PREVIEW_SHIP_BUILD");preview && *preview) {
+        if (options.project_path.empty() || !resolved_root || resolved_root->development || !content_mount_ ||
+            content_mount_->index().development || std::to_string(content_mount_->index().build)!=preview)
+            fatal("Ship preview snapshot mismatch. Reopen the exported build.");
+    }
     if (!options.project_path.empty()) {
-        const auto explicit_root = find_runtime_asset_root(options.project_path);
+        const auto& explicit_root=resolved_root;
         if (!explicit_root) {
             fatal("Unable to open project directory: " + options.project_path);
         }
@@ -130,8 +235,20 @@ void Application::initialize(const CliOptions& options) {
         resolved_project_icon = explicit_root->project_icon_path;
     }
     if (!options.lighting_room && options.scene_count == 0 && options.render_fixture == RenderFixture::none) {
-        const auto asset_root = find_runtime_asset_root(options.project_path);
+        const auto& asset_root=resolved_root;
         if (!asset_root) fatal("Unable to locate the runtime assets directory.");
+        if (asset_root->project_owned) {
+            storage_root_ = asset_root->project_root;
+            set_crash_root(storage_root_);
+        }
+        if (content_mount_) publish_assets(asset_root->path,content_mount_);
+        else content_mount_ = mount_runtime_assets(*asset_root);
+        if (content_mount_) {
+            content_mount_->begin_startup_io(false);
+            startup_content=std::make_unique<ContentServices>(storage_root_,nullptr);
+        }
+        if (!options.benchmark) dev_updates_=observe_dev_assets(*asset_root);
+        active_scene_key_=asset_root->startup_scene_relative_path;
         scene_asset_root = asset_root->path;
         ocean_shader_directory = asset_root->ocean_shader_directory();
         surface_shader_directory = asset_root->surface_shader_directory();
@@ -224,11 +341,12 @@ void Application::initialize(const CliOptions& options) {
 
     if (!options.benchmark || options.benchmark_gameplay) {
         input_actions_.set_hardware_polling_enabled(!options.benchmark);
-        if (const auto root = find_runtime_asset_root(options.project_path)) {
+        if (const auto& root=resolved_root) {
             const std::filesystem::path bindings_path =
                 root->path / "config" / "input_bindings.json";
             std::error_code fs_err;
-            if (std::filesystem::is_regular_file(bindings_path, fs_err) && !fs_err) {
+            if (content_mount_ ? content_mount_->lookup("config/input_bindings.json") != nullptr :
+            std::filesystem::is_regular_file(bindings_path, fs_err) && !fs_err) {
                 std::string bind_err;
                 if (!load_input_bindings_file(bindings_path, input_actions_, bind_err)) {
                     std::cerr << "Warning: failed to load input bindings: "
@@ -247,8 +365,10 @@ void Application::initialize(const CliOptions& options) {
     plugins_ = std::make_unique<FramePlugins>(FramePluginServices{
         scene_, gameplay_, input_actions_, &renderer_, &audio_engine_});
 #ifdef _WIN32
-    const auto plugin_root = find_runtime_asset_root(options_.project_path);
-    plugins_->load_project(plugin_root ? plugin_root->project_root : std::filesystem::path{}, false);
+    const auto& plugin_root=resolved_root;
+    auto* startup_owner=startup_content.get(); // observer, ownership moves to the project host below
+    if (startup_owner) startup_owner->begin_startup_sharing();
+    plugins_->load_project(plugin_root ? plugin_root->project_root : std::filesystem::path{}, false,std::move(startup_content));
 #ifdef NANE_TEAM_UI
     if (enable_team && plugin_root && plugin_root->project_owned) {
         team_.path = plugin_root->path / plugin_root->startup_scene_relative_path;
@@ -256,9 +376,13 @@ void Application::initialize(const CliOptions& options) {
     }
 #endif
 #endif
+    sublevels_.bind_services(plugins_->services());
     renderer_.bind_project_services(plugins_->services());
     renderer_.reset_weather(scene_.weather);
     load_canonical_scene();
+#ifdef _WIN32
+    if (startup_owner) startup_owner->finish_startup_sharing();
+#endif
     renderer_.set_vegetation_aa(scene_.vegetation_aa);
     if (!gameplay_.active()) {
         camera_ = scene_startup_camera(scene_,
@@ -381,7 +505,7 @@ void Application::load_canonical_scene() {
             secondary_animation_origin_ = {
                 bar.model_row_0, bar.model_row_1, bar.model_row_2};
         }
-        if (!renderer_.update_editor_scene(view, asset_root->path, error)) {
+        if (!renderer_.update_play_scene(scene_,view, asset_root->path, error)) {
             fatal(error);
         }
         return;
@@ -446,7 +570,7 @@ void Application::load_canonical_scene() {
                                    .sky_visible = true,
                                    .sun_visible = true,
                                    .cube_ids = ids};
-        if (!renderer_.update_editor_scene(view, asset_root->path, error)) {
+        if (!renderer_.update_play_scene(scene_,view, asset_root->path, error)) {
             fatal(error);
         }
         animated_node_ = {0, 1};
@@ -466,14 +590,15 @@ void Application::load_canonical_scene() {
         scene_.build_render_view(scene_instances_, scene_models_, scene_lights_, plugins_->services());
     // Cooked collision geometry must exist before the gameplay session samples
     // the spawn surface (especially imported heightfields without a ground plane).
-    if (!renderer_.update_editor_scene(view, asset_root->path, error)) {
+    if (!renderer_.update_play_scene(scene_,view, asset_root->path, error)) {
         fatal(error);
     }
     initialize_gameplay(view);
+    if (gameplay_.active()) trace_startup("world simulation ready");
     if (gameplay_.active()) {
         view = scene_.build_render_view(
             scene_instances_, scene_models_, scene_lights_, plugins_->services());
-        if (!renderer_.update_editor_scene(view, asset_root->path, error)) {
+        if (!renderer_.update_play_scene(scene_,view, asset_root->path, error)) {
             fatal(error);
         }
     }
@@ -670,7 +795,7 @@ void Application::bind_game_ui_callbacks() noexcept {
                     std::string err;
                     const SceneRenderView view = self->scene_.build_render_view(
                         self->scene_instances_, self->scene_models_, self->scene_lights_, self->plugins_->services());
-                    static_cast<void>(self->renderer_.update_editor_scene(view, root->path, err));
+                    static_cast<void>(self->renderer_.update_play_scene(self->scene_,view, root->path, err));
                 }
             } catch (...) {
             }
@@ -752,6 +877,10 @@ void Application::restart_gameplay_session() {
     loaded_module_project_root_.clear();
     loaded_module_asset_root_.clear();
 
+    if (retire_dev_assets_) {
+        renderer_.reset_editor_asset_cache();
+        retire_dev_assets_=false;
+    }
     scene_ = initial_gameplay_scene_snapshot_;
     renderer_.clear_snow_tracks();
     renderer_.reset_weather(scene_.weather);
@@ -759,10 +888,13 @@ void Application::restart_gameplay_session() {
     SceneRenderView view = scene_.build_render_view(
         scene_instances_, scene_models_, scene_lights_, plugins_->services());
     const auto root = find_runtime_asset_root(options_.project_path);
-    if (root) sublevels_.configure(root->path, scene_.sublevels);
+    if (root) {
+        sublevels_.configure(root->path,scene_.sublevels);
+        sublevels_.bind_services(plugins_->services());
+    }
     project_keyboard_shortcuts_ = root && root->project_keyboard_shortcuts;
     std::string error;
-    if (root && !renderer_.update_editor_scene(view, root->path, error)) {
+    if (root && !renderer_.update_play_scene(scene_,view, root->path, error)) {
         fatal(error);
     }
 
@@ -808,7 +940,7 @@ void Application::restart_gameplay_session() {
     }
     view = scene_.build_render_view(
         scene_instances_, scene_models_, scene_lights_, plugins_->services());
-    if (root && !renderer_.update_editor_scene(view, root->path, error)) {
+    if (root && !renderer_.update_play_scene(scene_,view, root->path, error)) {
         fatal(error);
     }
 }
@@ -902,10 +1034,37 @@ void Application::set_lighting_room_roof(bool enabled) {
     std::string error;
     const auto view = scene_.build_render_view(
         scene_instances_, scene_models_, scene_lights_, plugins_->services());
-    if (!renderer_.update_editor_scene(view, root->path, error))
+    if (!renderer_.update_play_scene(scene_,view, root->path, error))
         fatal(error);
 }
 void Application::service_assets() {
+    if (dev_updates_ && !renderer_.assets_pending()) {
+        std::string error;
+        if (auto next=dev_updates_->take(error);next && next->index().generation!=content_mount_->index().generation) {
+            const auto assets=storage_root_/"assets";
+            const auto root=find_runtime_asset_root(options_.project_path);
+            publish_assets(assets,next);
+            SceneDocument prepared;
+            if (root && load_startup_scene(assets/root->startup_scene_relative_path,prepared,error) &&
+                plugins_->reload_bindings(error)) {
+                const auto& old=content_mount_->index().assets;
+                for (const auto& [name,e]:next->index().assets) {
+                    const auto it=old.find(name);
+                    if ((e.kind=="texture" || e.kind=="meta" || e.kind=="mesh") &&
+                        (it==old.end() || it->second.hash!=e.hash)) retire_dev_assets_=true;
+                }
+                const auto& path=root->startup_scene_relative_path;
+                const bool scene_changed=!old.contains(path) || next->index().assets.at(path).hash!=old.at(path).hash;
+                content_mount_=std::move(next);
+                if (scene_changed || retire_dev_assets_) {
+                    initial_gameplay_scene_snapshot_=std::move(prepared);
+                    restart_gameplay_session();
+                }
+                std::cerr<<"Dev active generation "<<content_mount_->index().generation<<'\n';
+            } else publish_assets(assets,content_mount_);
+        }
+        if (!error.empty()) std::cerr<<"Dev update: "<<error<<'\n';
+    }
     if (renderer_.poll_assets() && sublevels_.enabled()) {
         // Collision bounds and meshes can become available after the hierarchy is attached.
         scene_.mark_content_changed();
@@ -940,7 +1099,7 @@ void Application::service_assets() {
                                    .sky_visible = true,
                                    .sun_visible = true,
                                    .cube_ids = stress_cube_ids_};
-        if (!renderer_.update_editor_scene(view, root->path, error)) {
+        if (!renderer_.update_play_scene(scene_,view, root->path, error)) {
             fatal(error);
         }
     } else {
@@ -953,7 +1112,7 @@ void Application::service_assets() {
         node.transform = transform;
         const auto view = scene_.build_render_view(
             scene_instances_, scene_models_, scene_lights_, plugins_->services());
-        if (!renderer_.update_editor_scene(view, root->path, error)) {
+        if (!renderer_.update_play_scene(scene_,view, root->path, error)) {
             fatal(error);
         }
     }
@@ -967,8 +1126,20 @@ void Application::main_loop(FramePlugins& plugins) {
     FrameTimings pending_timings{};
     Clock::time_point pending_begin{};
     bool pending_frame = false;
+    bool awaiting_control = !options_.benchmark;
+    bool startup_io_pending = bool(content_mount_);
+    const auto* windows=SDL_getenv("NANE_PROFILE_IO_WINDOWS");
+    if (options_.mcp_stdio && windows && std::string_view(windows)=="1")
+        frame_window_.resize(65536);
+    if (!frame_window_.empty() && content_mount_) {
+        if (const auto* name=SDL_getenv("NANE_PROFILE_AUDIO"); name && *name)
+            playback_probe_=std::make_unique<PlaybackProbe>(name);
+    }
+    const auto* compare=SDL_getenv("NANE_HASH_FIRST_FRAME");
+    bool compare_frame=compare && std::string_view(compare)=="1" && renderer_.request_screenshot();
     while (running_) {
         const auto frame_begin = Clock::now();
+        if (playback_probe_ && content_mount_) playback_probe_->update(audio_engine_,*content_mount_);
         if (pending_frame) {
             // Start-to-start includes metrics/title work and scheduler gaps.
             // Flush before the benchmark tick resets or completes the run.
@@ -976,6 +1147,7 @@ void Application::main_loop(FramePlugins& plugins) {
                 std::chrono::duration<double, std::milli>(
                     frame_begin - pending_begin).count();
             renderer_.record_metrics(pending_timings);
+            if (!frame_window_.empty()) frame_window_[window_samples_++%frame_window_.size()]=pending_timings.cpu_frame_ms;
             if (options_.benchmark && benchmark_.is_measuring()) {
                 benchmark_samples_.record(pending_timings.cpu_frame_ms);
             }
@@ -1020,7 +1192,7 @@ void Application::main_loop(FramePlugins& plugins) {
             if (changed || renderer_.editor_scene_needs_sync()) {
                 const auto view = scene_.build_render_view(scene_instances_, scene_models_, scene_lights_, plugins_->services());
                 std::string asset_error;
-                if (!renderer_.update_editor_scene(view, sublevels_.asset_root(), asset_error) && !asset_error.empty())
+                if (!renderer_.update_play_scene(scene_,view, sublevels_.asset_root(), asset_error) && !asset_error.empty())
                     std::cerr << "Scene asset: " << asset_error << '\n';
             }
             if (!error.empty()) std::cerr << "Sublevel: " << error << '\n';
@@ -1087,10 +1259,45 @@ void Application::main_loop(FramePlugins& plugins) {
             material_error = !valid_materials;
             const bool rendered = renderer_.draw_frame(timings, view, overlay, loaded_game_module_.spot_shadow_selector());
             plugins.after_render({.editor_preview = false, .submitted = rendered});
+            if (compare_frame) {
+                if (auto image=renderer_.take_completed_screenshot()) {
+                    if (*image) {
+                        std::cerr<<"First frame RGBA "<<image->width<<'x'<<image->height<<" hash "<<asset_hash(image->rgba)<<'\n';
+                        const auto* dump=SDL_getenv("NANE_DUMP_FIRST_FRAME");
+                        if (dump && std::string_view(dump)=="1" && !storage_root_.empty()) {
+                            std::string error;
+                            const auto path=local_path(storage_root_,".nane/work/first_frame.rgba",true,error);
+                            if (path.empty() || !atomic_local_write(path,std::as_bytes(std::span(image->rgba)),false,error))
+                                std::cerr<<"First frame write failed: "<<error<<'\n';
+                            else std::cerr<<"Saved first frame RGBA\n";
+                        }
+                    }
+                    else std::cerr<<"First frame capture: "<<image->error<<'\n';
+                    compare_frame=false;
+                }
+            }
             if (options_.mcp_stdio) {
                 complete_mcp_screenshot();
             }
             if (rendered) {
+                if (startup_io_pending && !renderer_.editor_scene_needs_sync()) {
+                    content_mount_->finish_startup_io();
+                    startup_io_pending=false;
+                }
+                if (awaiting_control && gameplay_.active() && !overlay_active &&
+                    !gameplay_.game_ui().blocks_gameplay_simulation() && !renderer_.editor_scene_needs_sync()) {
+                    trace_startup("first gameplay frame after input update");
+                    if (content_mount_) {
+                        if (const auto* scene=content_mount_->lookup(active_scene_key_))
+                            content_mount_->confirm(*scene,0,scene->size);
+                        if (freeze_startup_profile_) {
+                            audio_engine_.confirm_playback();
+                            content_mount_->freeze_startup();
+                            renderer_.freeze_content_profile();
+                        }
+                    }
+                    awaiting_control = false;
+                }
                 pending_timings = timings;
                 pending_begin = frame_begin;
                 pending_frame = true;
@@ -1232,18 +1439,6 @@ void Application::process_event(const SDL_Event& event) {
     if (!options_.benchmark && key != InputKey::none) {
         input_actions_.set_key_down(key, true);
     }
-    if (gameplay_.active() && !project_keyboard_shortcuts_ &&
-        (event.key.key == SDLK_F9 || event.key.key == SDLK_F10)) {
-        if (const auto root = find_runtime_asset_root(options_.project_path)) {
-            const auto path = root->path / "saves/quicksave.nanesave.json";
-            std::string error;
-            std::filesystem::create_directories(path.parent_path());
-            const bool ok = event.key.key == SDLK_F9
-                ? gameplay_.save_game_state(path, error)
-                : gameplay_.load_game_state(path, scene_, gameplay_renderer_bridge_, camera_, error);
-            std::cout << (ok ? "Game state updated: " + path.string() : error) << '\n';
-        }
-    }
     if (key != InputKey::none) {
         handle_key_action(key, true);
     }
@@ -1253,6 +1448,20 @@ void Application::handle_key_action(
     const McpInputKey key,
     const bool allow_quit) {
     if (gameplay_.active() && project_keyboard_shortcuts_) return;
+    if (gameplay_.active() && !project_keyboard_shortcuts_ &&
+        (key == InputKey::f9 || key == InputKey::f10)) {
+        if (const auto root = find_runtime_asset_root(options_.project_path)) {
+            std::string error;
+            const auto path = key == InputKey::f9
+                ? save_path(root->project_root, "quicksave.nanesave.json", error)
+                : readable_save(root->project_root, "saves/quicksave.nanesave.json", error);
+            if (path.empty()) { std::cerr << error << '\n'; return; }
+            const bool ok = key == InputKey::f9
+                ? gameplay_.save_game_state(path, error)
+                : gameplay_.load_game_state(path, scene_, gameplay_renderer_bridge_, camera_, error);
+            std::cout << (ok ? "Game state updated: " + path.string() : error) << '\n';
+        }
+    }
     switch (key) {
     case McpInputKey::escape:
         if (gameplay_.active() && gameplay_.game_ui().handles_escape_key()) {
@@ -1655,7 +1864,37 @@ void Application::execute_mcp_command(const McpCommand& command) {
         const glm::vec3 forward = camera_.forward();
         const AntiAliasingSettings anti_aliasing =
             renderer_.anti_aliasing();
+        using Window=decltype(command.content_window);
+        if (content_mount_ && !freeze_startup_profile_) {
+            if (command.content_window==Window::begin) {
+                audio_engine_.confirm_playback();
+                content_mount_->begin_profile_window();
+                renderer_.begin_content_profile();
+                profile_window_open_=true;
+                profile_window_closed_=false;
+            } else if (command.content_window==Window::end && profile_window_open_) {
+                audio_engine_.confirm_playback();
+                content_mount_->freeze_startup();
+                renderer_.freeze_content_profile();
+                profile_window_open_=false;
+                profile_window_closed_=true;
+            } else if (command.include_model_draws && !profile_window_closed_) audio_engine_.confirm_playback();
+        }
+        const auto usage=command.include_model_draws && content_mount_ && !profile_window_open_
+            ? renderer_.confirm_content(*content_mount_) : Renderer::ContentCoverage{};
+        const auto traffic=content_mount_ ? content_mount_->traffic() : AssetTraffic{};
+        const auto* requests=plugins_ ? nane_service<NaneVfsV1>(plugins_->services(),"nane.vfs") : nullptr;
+        const auto queue=requests ? requests->statistics(requests->context) : NaneQueueStats{};
         Json state{
+                {"storage",{{"mounted",static_cast<bool>(content_mount_)},{"opens",traffic.opens},
+                    {"reads",traffic.reads},{"bytes",traffic.bytes},{"index_bytes",traffic.index_bytes},
+                    {"queue",{{"reserved_bytes",queue.reserved_bytes},{"peak_bytes",queue.peak_bytes},
+                        {"budget_bytes",queue.budget_bytes},{"tickets",queue.tickets},{"peak_tickets",queue.peak_tickets},
+                        {"completed",queue.completed},{"late",queue.late},{"cancelled",queue.cancelled},
+                        {"rejected",queue.rejected},{"p95_us",queue.p95_us},{"p99_us",queue.p99_us}}},
+                    {"repeated",traffic.repeated},{"confirmed",traffic.confirmed},{"cancelled",traffic.cancelled},
+                    {"served_from_memory",traffic.served_from_memory},{"unconfirmed",traffic.bytes-traffic.confirmed},
+                    {"failed",traffic.failed},{"generation",content_mount_ ? content_mount_->index().generation : 0ULL}}},
                 {"running", running_},
                 {"mcp_running", mcp_server_.running()},
                 {"audio_hardware_output", audio_engine_.hardware_output_active()},
@@ -1748,6 +1987,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
                            {"sky_intensity", renderer_.lighting_settings().sky_intensity},
                            {"cycle", renderer_.lighting_settings().cycle},
                            {"voxel_gi", renderer_.lighting_settings().voxel_gi},
+                           {"ssilvb", renderer_.lighting_settings().ssilvb},
                            {"background_gi_requested", renderer_.lighting_settings().background_gi},
                            {"background_gi_supported", renderer_.background_gi_supported()},
                            {"background_gi_actual", renderer_.background_gi_enabled()},
@@ -1929,7 +2169,114 @@ void Application::execute_mcp_command(const McpCommand& command) {
             return draws;
         };
         if (command.enabled) state["render"]["cpu_skinned_lod_draws"] = draw_info(true);
-        if (command.include_model_draws) state["render"]["cpu_model_draws"] = draw_info(false);
+        if (!frame_window_.empty()) {
+            // Consume the last bounded interval only on explicit MCP polling. Sampling is allocation-free.
+            if (playback_probe_ && content_mount_) state["storage"]["playback"]=playback_probe_->report(*content_mount_);
+            auto& window=state["storage"]["window"];
+            const auto count=std::min<std::uint64_t>(window_samples_,frame_window_.size());
+            window["samples"]=count;
+            window["overwritten"]=window_samples_-count;
+            if (count) {
+                std::sort(frame_window_.begin(),frame_window_.begin()+static_cast<std::ptrdiff_t>(count));
+                window["p95_ms"]=frame_window_[(count*95+99)/100-1];
+                window["p99_ms"]=frame_window_[(count*99+99)/100-1];
+                window["max_ms"]=frame_window_[count-1];
+            }
+            window_samples_=0;
+#ifdef _WIN32
+            IO_COUNTERS io{};
+            PROCESS_MEMORY_COUNTERS memory{};
+            if (GetProcessIoCounters(GetCurrentProcess(),&io)) {
+                window["process_reads"]=io.ReadOperationCount;
+                window["process_read_bytes"]=io.ReadTransferCount;
+                window["process_write_bytes"]=io.WriteTransferCount;
+            }
+            if (GetProcessMemoryInfo(GetCurrentProcess(),&memory,sizeof(memory))) {
+                window["working_set"]=memory.WorkingSetSize;
+                window["peak_working_set"]=memory.PeakWorkingSetSize;
+                window["peak_commit"]=memory.PeakPagefileUsage;
+            }
+#endif
+        }
+        if (command.include_model_draws) {
+            state["render"]["cpu_model_draws"]=draw_info(false);
+            if (content_mount_) {
+                std::map<std::string,std::uint64_t> totals;
+                std::vector<std::pair<std::uint64_t,std::string>> largest;
+                for (const auto& [name,n]:content_mount_->unconfirmed()) {
+                    totals[content_mount_->index().assets.at(name).kind]+=n;
+                    largest.emplace_back(n,name);
+                }
+                std::ranges::sort(largest,std::greater{});
+                if (largest.size()>12) largest.resize(12);
+                state["storage"]["content_identity"]=std::to_string(content_mount_->content_identity());
+                state["storage"]["texture_levels"]=usage.texture_levels;
+                state["storage"]["model_levels"]=usage.model_levels;
+                state["storage"]["completed_lod_draws"]=usage.lod_draws;
+                state["storage"]["new_index_payload"]=usage.indices;
+                state["storage"]["new_vertex_payload"]=usage.vertices;
+                state["storage"]["new_sampled_mip_bytes"]=usage.sampled_mips;
+                if (freeze_startup_profile_ || profile_window_closed_) {
+                    const auto launch=content_mount_->startup_traffic();
+                    state["storage"][profile_window_closed_ ? "route_window" : "launch"]={{"through_frame",usage.cutoff},{"completed_frame",usage.completed},
+                        {"bytes",launch.bytes},{"reads",launch.reads},{"index_bytes",launch.index_bytes},
+                        {"repeated",launch.repeated},{"confirmed",launch.confirmed},
+                        {"unconfirmed",launch.bytes>=launch.confirmed?launch.bytes-launch.confirmed:0}};
+                    auto& window=state["storage"][profile_window_closed_ ? "route_window" : "launch"];
+                    const auto coverage=content_mount_->profile_chunks();
+                    const auto& snapshot=content_mount_->index();
+                    window["build"]=std::to_string(snapshot.build);
+                    window["profile"]=snapshot.profile;
+                    window["content"]=std::to_string(content_mount_->content_identity());
+                    window["rules"]=std::to_string(asset_hash(snapshot.rules));
+                    window["overhead"]=coverage.overhead;
+                    auto counters=[](const AssetVfs::ChunkUse& use) {
+                        nlohmann::json result={{"bytes",use.bytes},{"confirmed",use.confirmed},
+                            {"repeated",use.repeated},{"completed",use.completed}};
+                        if (use.bytes) result["ratio"]=static_cast<double>(use.confirmed)/use.bytes;
+                        return result;
+                    };
+                    window["unassigned"]=counters(coverage.unassigned);
+                    auto& details=window["chunks"]=nlohmann::json::object();
+                    for (const auto& item:coverage.chunks) details[item.id]=counters(item);
+                }
+                state["storage"]["unconfirmed_payload_by_kind"]=totals;
+                state["storage"]["largest_unconfirmed_payloads"]=largest;
+                largest.clear();
+                for (const auto& [name,n]:content_mount_->unconfirmed(true)) largest.emplace_back(n,name);
+                std::ranges::sort(largest,std::greater{});
+                if (freeze_startup_profile_) {
+                    auto& shared=state["storage"]["shared"]=nlohmann::json::array();
+                    for (const auto& [bytes,key]:largest) {
+                        const auto* e=content_mount_->lookup(key);
+                        if (e && (e->kind=="mesh" || e->kind=="meta")) shared.push_back(key);
+                        if (shared.size()==4096) break;
+                    }
+                }
+                if (largest.size()>12) largest.resize(12);
+                state["storage"]["largest_repeated_payloads"]=largest;
+                if (!frame_window_.empty()) {
+                    const auto& snapshot=content_mount_->index();
+                    if (diagnostic_generation_!=snapshot.generation) {
+                        diagnostic_bytes_.clear();
+                        diagnostic_generation_=snapshot.generation;
+                    }
+                    // Physical aliases can share a name-independent trace. Do not sum
+                    // this list for totals. The independent VFS counter is authoritative.
+                    largest.clear();
+                    for (const auto& [name,entry]:snapshot.assets) {
+                        const auto n=content_mount_->block_use(entry).bytes;
+                        if (!n) continue;
+                        auto& previous=diagnostic_bytes_[name];
+                        if (n>previous) largest.emplace_back(n-previous,name);
+                        previous=n;
+                    }
+                    std::ranges::sort(largest,std::greater{});
+                    if (largest.size()>24) largest.resize(24);
+                    state["storage"]["read_payloads_since_poll"]=largest;
+                }
+            }
+        }
         succeed("live engine state", std::move(state));
         return;
     }
@@ -2277,6 +2624,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
         settings.hour = command.lighting.hour;
         settings.cycle = command.lighting.cycle;
         settings.voxel_gi = command.lighting.voxel_gi;
+        if (command.ssilvb_supplied) settings.ssilvb = command.lighting.ssilvb;
         if (command.background_gi_supplied) settings.background_gi = command.lighting.background_gi;
         if (command.background_clouds_supplied) settings.background_clouds = command.lighting.background_clouds;
         if (command.background_snow_supplied) settings.background_snow = command.lighting.background_snow;
@@ -2725,12 +3073,14 @@ void Application::finish_benchmark() {
     result.build_type = NANE_BUILD_TYPE;
     result.triangles = renderer_.triangle_count();
     std::string error;
-    if (!write_benchmark_json("benchmark.json", result, &error)) {
+    const auto report = storage_root_.empty() ? std::filesystem::path("benchmark.json")
+        : local_path(storage_root_, "saved/logs/benchmark.json", true, error);
+    if (report.empty() || !write_benchmark_json(report, result, &error)) {
         std::cerr << "Unable to write benchmark.json: " << error << '\n';
         exit_code_ = 1;
         return;
     }
-    std::cout << "\nBenchmark result written to benchmark.json\n"
+    std::cout << "\nBenchmark result written to " << report << "\n"
               << benchmark_result_to_json(result) << std::flush;
 }
 
@@ -2751,6 +3101,8 @@ void Application::shutdown() noexcept {
     team_.shutdown(renderer_);
 #endif
     renderer_.bind_project_services({});
+    sublevels_.stop();
+    dev_updates_.reset();
     plugins_.reset();
     input_actions_.stop_rumble();
     input_actions_.set_hardware_polling_enabled(false);

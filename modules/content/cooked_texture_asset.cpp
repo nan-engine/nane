@@ -1,6 +1,7 @@
 #include "cooked_texture_asset.hpp"
 #include "native_asset_path.hpp"
 #include "asset_pak.hpp"
+#include "asset_vfs.hpp"
 #include "texture_compression.hpp"
 
 #include <ImfRgbaFile.h>
@@ -113,6 +114,10 @@ using StbiPixels16 = std::unique_ptr<stbi_us, StbiDeleter>;
 validate_asset_root(
     const std::filesystem::path& asset_root,
     std::filesystem::path& canonical_root) {
+    if (asset_root.is_absolute() && asset_root==asset_root.lexically_normal() && mounted_assets(asset_root)) {
+        canonical_root=asset_root;
+        return std::nullopt;
+    }
     std::error_code error;
     const std::filesystem::file_status root_status =
         std::filesystem::symlink_status(asset_root, error);
@@ -365,7 +370,8 @@ parse_metadata_bytes(
     const std::filesystem::path& diagnostic_path,
     Json& output) {
     try {
-        output = Json::parse(bytes.begin(), bytes.end());
+        output = !bytes.empty() && (bytes.front() & 0x80U)
+            ? Json::from_msgpack(bytes) : Json::parse(bytes.begin(), bytes.end());
     } catch (const Json::exception&) {
         return CookedTextureLoadError{
             .code = CookedTextureLoadErrorCode::invalid_json,
@@ -818,7 +824,7 @@ parse_color_space(const std::string_view value) {
 [[nodiscard]] CookedTextureLoadResult load_cooked_texture_asset_impl(
     const std::filesystem::path& asset_root,
     const std::filesystem::path& texture_metadata_relative_path,
-    const CookedTextureLoadOptions& options) {
+    const CookedTextureLoadOptions& options,std::optional<TextureAlphaDistribution>& prepared_alpha, TextureMipSource* deferred) {
     if (options.maximum_dimension == 0U ||
         options.maximum_pixels == 0U ||
         options.maximum_decoded_bytes == 0U ||
@@ -893,7 +899,7 @@ parse_color_space(const std::string_view value) {
 
     std::string decode;
     std::string storage;
-    const bool deferred =
+    const bool decode_deferred =
         json_string(metadata, "decode", 32U, decode) &&
         decode == "deferred";
     const bool has_storage = json_string(metadata, "storage", 32U, storage);
@@ -903,7 +909,7 @@ parse_color_space(const std::string_view value) {
     const bool ktx2 = has_storage && storage == "ktx2";
     const bool cooked_storage = raw_rgba8 || compressed_bc7 || compressed_bc4 || ktx2;
 
-    if (deferred == cooked_storage || (has_storage && !cooked_storage)) {
+    if (decode_deferred == cooked_storage || (has_storage && !cooked_storage)) {
         return fail(
             CookedTextureLoadErrorCode::unsupported_schema,
             "Texture metadata must select deferred decode, raw RGBA8, BC7/BC4 or KTX2 storage.",
@@ -990,6 +996,47 @@ parse_color_space(const std::string_view value) {
             std::move(asset), source_file, options);
     }
 
+    if ((compressed_bc7 || compressed_bc4) && extension==".nanetex") {
+        const auto mount=mounted_assets(canonical_root);
+        const auto* source=mount ? mount->lookup(content_name(source_relative)) : nullptr;
+        if (source && source->kind=="texture" && !source->sections.empty() &&
+            source->sections.front().kind=="header" && source->sections.front().size==72) {
+            CookedTextureAsset asset{.metadata_relative_path=metadata_relative,.source_relative_path=source_relative,
+                .name=std::move(name),.semantic=*semantic,.color_space=*parsed_color_space,.clamp_to_edge=clamp_to_edge};
+            auto format=compressed_bc7?CookedTexturePixelFormat::bc7_unorm:CookedTexturePixelFormat::bc4_unorm;
+            std::string failure;
+            std::array<std::uint8_t,72> header{};
+            try {
+                mount->read_range(*source,0,header);
+                auto limits=options;
+                limits.maximum_decoded_bytes=source->size;
+                if (!decode_nanetex_header(header,source->size,format,limits,asset,failure,prepared_alpha) || !prepared_alpha)
+                    return fail(CookedTextureLoadErrorCode::decode_failed,"Invalid V2 texture: "+failure,source_relative);
+                const auto* entry=mount->lookup(content_name(metadata_relative));
+                auto first=deferred && entry && (!entry->traced_mip || mount->trace_enabled()) ? entry->first_mip:0;
+                if (first>=asset.mip_levels || first>=32)
+                    return fail(CookedTextureLoadErrorCode::limit_exceeded,"Unavailable texture mip",source_relative);
+                // Unsupported sizes keep the full chain. Ordinary API callers always get complete pixels.
+                if (first && asset.mip_byte_offsets.at(first)>TextureMipSource::limit) first=0;
+                const auto offset=asset.mip_byte_offsets.at(first);
+                if (first) *deferred={mount,source,entry,asset.width,asset.height,offset};
+                const auto bytes=source->size-header.size()-offset;
+                if (bytes>options.maximum_source_file_bytes || bytes>options.maximum_decoded_bytes ||
+                    bytes>options.maximum_working_bytes)
+                    return fail(CookedTextureLoadErrorCode::limit_exceeded,"Texture section exceeds limits",source_relative);
+                asset.first_mip=static_cast<std::uint8_t>(first);
+                asset.width=std::max(1U,asset.width>>first);
+                asset.height=std::max(1U,asset.height>>first);
+                asset.row_stride_bytes=((asset.width+3)/4)*texture_block_byte_size(format);
+                asset.mip_levels-=first;
+                asset.mip_byte_offsets.erase(asset.mip_byte_offsets.begin(),asset.mip_byte_offsets.begin()+first);
+                for (auto& pos:asset.mip_byte_offsets) pos-=offset;
+                asset.pixels.resize(bytes);
+                mount->read_range(*source,header.size()+offset,asset.pixels);
+                return CookedTextureLoadResult(std::move(asset));
+            } catch (const std::exception& e) {return fail(CookedTextureLoadErrorCode::io_error,e.what(),source_relative);}
+        }
+    }
     std::vector<std::uint8_t> source_bytes;
     std::filesystem::path resolved_source_relative;
     std::filesystem::path source_diag_path;
@@ -1034,7 +1081,7 @@ parse_color_space(const std::string_view value) {
                 expected_format,
                 options,
                 asset,
-                nanetex_error)) {
+                nanetex_error,prepared_alpha)) {
             return fail(
                 CookedTextureLoadErrorCode::decode_failed,
                 std::move(nanetex_error),
@@ -1087,9 +1134,18 @@ CookedTextureLoadResult load_cooked_texture_asset(
     const std::filesystem::path& asset_root,
     const std::filesystem::path& texture_metadata_relative_path,
     const CookedTextureLoadOptions& options) {
+    std::optional<TextureAlphaDistribution> alpha;
+    return load_cooked_texture_asset(asset_root,texture_metadata_relative_path,options,alpha);
+}
+
+CookedTextureLoadResult load_cooked_texture_asset(const std::filesystem::path& asset_root,
+    const std::filesystem::path& texture_metadata_relative_path,const CookedTextureLoadOptions& options,
+    std::optional<TextureAlphaDistribution>& prepared_alpha, TextureMipSource* deferred) {
+    prepared_alpha.reset();
+    if (deferred) *deferred={};
     try {
         return load_cooked_texture_asset_impl(
-            asset_root, texture_metadata_relative_path, options);
+            asset_root, texture_metadata_relative_path, options,prepared_alpha,deferred);
     } catch (const std::bad_alloc&) {
         return fail(
             CookedTextureLoadErrorCode::limit_exceeded,

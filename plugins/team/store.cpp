@@ -113,6 +113,16 @@ fs::path canvas_path(const fs::path& dir, std::string_view name) {
 Json descriptor(std::string_view id) {
     return Json{{"format", 1}, {"type", "canvas"}, {"id", id}};
 }
+bool binary_canvas(const Store& store) {
+    const auto& api = store.canvases;
+    if (!api.binary || !api.binary(store.dir.parent_path())) return false;
+    require(api.read && api.save && api.erase, "Missing binary Canvas storage service.");
+    return true;
+}
+void erase_canvas(const CanvasStorage& api, const fs::path& path) {
+    std::string error;
+    if (!api.erase(path, error)) throw std::runtime_error(error);
+}
 void validate(const std::vector<Column>& columns) {
     require(!columns.empty() && columns.size() <= 64, "Use between 1 and 64 columns");
     std::set<std::string> ids;
@@ -252,15 +262,25 @@ void Store::save(Item& item) {
         std::format("{:%FT%TZ}", std::chrono::floor<std::chrono::milliseconds>(std::chrono::system_clock::now()));
     const auto old_bytes = original ? std::min<std::uintmax_t>(total_bytes, fs::file_size(path)) : 0;
     fs::path handle;
+    bool binary = false;
     if (!original && next.type == "canvas" && next.context.contains("canvas_asset")) {
-        handle = canvas_path(dir, next.context.at("canvas_asset").get_ref<const std::string&>());
-        require(!fs::exists(handle), "This Canvas name is already in use. Choose another name.");
-        write(handle, descriptor(next.id), false);
+        const auto& name = next.context.at("canvas_asset").get_ref<const std::string&>();
+        handle = canvas_path(dir, name);
+        binary = binary_canvas(*this);
+        require(!fs::exists(handle) && (!binary || !canvases.read(dir.parent_path() / "assets", name, max_json)),
+                "This Canvas name is already in use. Choose another name.");
+        if (binary) {
+            std::string error;
+            if (!canvases.save(handle, descriptor(next.id), error)) throw std::runtime_error(error);
+        } else {
+            write(handle, descriptor(next.id), false);
+        }
     }
     try {
         total_bytes = write(path, Json(next), original != nullptr, total_bytes - old_bytes);
     } catch (...) {
-        if (!handle.empty()) DeleteFileW(handle.c_str());
+        if (binary) erase_canvas(canvases, handle);
+        else if (!handle.empty()) DeleteFileW(handle.c_str());
         throw;
     }
     item.updated = next.updated;
@@ -275,7 +295,15 @@ void Store::save(Item& item) {
     }
 }
 Item Store::canvas_asset(std::string_view name) const {
-    const auto data = read(canvas_path(dir, name));
+    const auto path = canvas_path(dir, name);
+    Json data;
+    if (binary_canvas(*this)) {
+        auto doc = canvases.read(dir.parent_path() / "assets", name, max_json);
+        require(doc.has_value(), "Canvas is missing from the project catalog.");
+        data = std::move(*doc);
+    } else {
+        data = read(path);
+    }
     const auto& id = data.at("id").get_ref<const std::string&>();
     const auto* item = find(id);
     if (!item || item->type != "canvas" || data != descriptor(id) ||
@@ -294,10 +322,17 @@ void Store::erase(const Item& item) {
     Store current(dir.parent_path());
     current.refresh();
     std::set<fs::path> files{record};
+    fs::path binary_handle;
     if (item.type == "canvas") {
         if (item.context.contains("canvas_asset")) {
-            const auto path = canvas_path(dir, item.context.at("canvas_asset").get_ref<const std::string&>());
-            if (fs::exists(path)) {
+            const auto& name = item.context.at("canvas_asset").get_ref<const std::string&>();
+            const auto path = canvas_path(dir, name);
+            if (binary_canvas(*this)) {
+                if (const auto doc = canvases.read(dir.parent_path() / "assets", name, max_json)) {
+                    require(*doc == descriptor(item.id), "Canvas changed. Refresh before deleting.");
+                    binary_handle = path;
+                }
+            } else if (fs::exists(path)) {
                 require(read(path) == descriptor(item.id), "Canvas file changed. Refresh before deleting.");
                 files.insert(path);
             }
@@ -326,17 +361,21 @@ void Store::erase(const Item& item) {
         staged.emplace_back(file, file.parent_path() / (uid() + ".tmp"));
     }
     std::size_t count{};
-    for (const auto& [source, temp] : staged) {
-        if (!MoveFileW(source.c_str(), temp.c_str())) {
-            bool restored = true;
-            while (count) {
-                const auto& [old, moved] = staged[--count];
-                if (!MoveFileW(moved.c_str(), old.c_str())) restored = false;
-            }
-            require(restored, "Unable to restore a locked file. Check the project for .tmp files.");
-            throw std::runtime_error("Cannot delete a locked file. Close it and retry.");
+    try {
+        for (const auto& [source, temp] : staged) {
+            require(MoveFileW(source.c_str(), temp.c_str()) != 0, "Cannot delete a locked file. Close it and retry.");
+            ++count;
         }
-        ++count;
+        // Keep all staged files recoverable until the descriptor is gone.
+        if (!binary_handle.empty()) erase_canvas(canvases, binary_handle);
+    } catch (...) {
+        bool restored = true;
+        while (count) {
+            const auto& [old, moved] = staged[--count];
+            if (!MoveFileW(moved.c_str(), old.c_str())) restored = false;
+        }
+        require(restored, "Unable to restore a locked file. Check the project for .tmp files.");
+        throw;
     }
     bool clean = true;
     for (const auto& pair : staged)

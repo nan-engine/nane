@@ -293,16 +293,18 @@ bool generate_open_level(const fs::path& root, const OpenLevelSettings& s, fs::p
         const auto field = make_field(s);
         const auto folder = publication.staging_root() / package;
         fs::create_directories(folder);
-        std::vector<std::uint8_t> gray;
-        gray.reserve(2 * field.samples.size());
-        for (auto value : field.samples) {
-            gray.push_back(static_cast<std::uint8_t>(value >> 8));
-            gray.push_back(static_cast<std::uint8_t>(value));
+        if (!publication.binary()) {
+            std::vector<std::uint8_t> gray;
+            gray.reserve(2 * field.samples.size());
+            for (auto value : field.samples) {
+                gray.push_back(static_cast<std::uint8_t>(value >> 8));
+                gray.push_back(static_cast<std::uint8_t>(value));
+            }
+            const auto png = encode_png_gray16(gray, field.width, field.height);
+            if (!png)
+                throw std::runtime_error(png.error);
+            write_bytes(folder / "heightmap.png", png.bytes);
         }
-        const auto png = encode_png_gray16(gray, field.width, field.height);
-        if (!png)
-            throw std::runtime_error(png.error);
-        write_bytes(folder / "heightmap.png", png.bytes);
         write_texture(folder, "overview", s.overview, field, true, s.generator);
         write_texture(folder, "detail", s.detail, field, false, s.generator);
         write_json(

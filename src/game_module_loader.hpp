@@ -31,7 +31,7 @@ public:
         std::string& error);
 
     [[nodiscard]] bool load_editor_preview(const std::filesystem::path& dll_path, bool lights, bool snow,
-                                           std::string& error, bool materials = false);
+                                           std::string& error, bool materials = false, const std::filesystem::path& root = {});
     [[nodiscard]] const GameSnowPreview* snow_preview() const noexcept { return snow_; }
     [[nodiscard]] std::span<const SnowControl> snow_controls() const noexcept;
     [[nodiscard]] GameModuleInstanceId snow_instance() const noexcept { return snow_id_; }
@@ -77,7 +77,7 @@ public:
     }
 
 private:
-    [[nodiscard]] bool open(const std::filesystem::path& dll_path, bool shadow_copy_dll, std::string& error);
+    [[nodiscard]] bool open(const std::filesystem::path& dll_path, bool shadow_copy_dll, std::string& error, const std::filesystem::path& root);
     const GameLightingPreview* preview_ = nullptr; // observer, valid until DLL unload
     const GameLightingPreviewV2* dynamic_preview_ = nullptr; // borrowed until DLL unload
     GameModuleInstanceId lighting_id_ = 0;

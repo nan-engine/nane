@@ -26,6 +26,7 @@ bool RuntimeTransforms::set(SceneNodeId id, TransformRows transform) noexcept {
     slot.active = true;
     if (slot.generation != id.generation) {
         slot.generation = id.generation;
+        slot.runtime_driven = false;
         slot.previous = transform;
     } else if (slot.current == transform) {
         return true;

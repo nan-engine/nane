@@ -1849,7 +1849,12 @@ bool GameplaySession::save_game_state(
         extensions_.on_save_project_state(
             extensions_.user_data, *this, snap.custom_project_json);
     }
-    return save_game_state_file(path, snap, error);
+    const auto file=std::filesystem::absolute(path);
+    if (slot_revisions_.size()>=4096 && !slot_revisions_.contains(file)) {
+        error="Too many concurrent save slots";
+        return false;
+    }
+    return save_game_state_file(path,snap,error,&slot_revisions_[file]);
 }
 
 bool GameplaySession::load_game_state(
@@ -1883,13 +1888,27 @@ bool GameplaySession::load_checked_game_state(
         return false;
     }
     GameStateSnapshot snap{};
-    if (!load_game_state_file(path, snap, error)) {
+    SlotRevision next;
+    if (!load_game_state_file(path, snap, error,16ULL<<20,&next)) {
         return false;
     }
     if (validate != nullptr && !validate(snap.custom_project_json, error)) {
         if (error.empty()) error = "The game module rejected this save.";
         return false;
     }
+    for (auto parent=next.path.parent_path();!parent.empty() && parent!=parent.root_path();parent=parent.parent_path()) {
+        if (parent.filename()=="saves" && parent.parent_path().filename()=="assets") {
+            next.path=parent.parent_path().parent_path()/"saved/profiles/default/saves"/next.path.lexically_relative(parent);
+            next.missing=true;
+            break;
+        }
+    }
+    if (slot_revisions_.size()>=4096 && !slot_revisions_.contains(next.path)) {
+        error="Too many concurrent save slots";
+        return false;
+    }
+    const auto file=next.path;
+    slot_revisions_.insert_or_assign(file,std::move(next));
     character_.reset(snap.player_position, snap.player_facing_yaw);
     animated_player_.teleport(snap.player_position, snap.player_facing_yaw);
     camera_.set_angles(snap.camera_yaw, snap.camera_pitch);

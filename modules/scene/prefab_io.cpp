@@ -1,3 +1,5 @@
+#include "prepared_document.hpp"
+#include "binary_store.hpp"
 #include "water_json.hpp"
 #include "light_emitter.hpp"
 #include "vfx_json.hpp"
@@ -714,9 +716,8 @@ bool save_prefab_file(
         return false;
     }
 
-    std::filesystem::path destination;
-    if (!resolve_sandboxed_prefab_path(
-            asset_root, prefab_relative_path, true, destination, error)) {
+    if (!valid_prefab_asset_path(prefab_relative_path)) {
+        error = "Invalid prefab asset path.";
         return false;
     }
 
@@ -745,9 +746,23 @@ bool save_prefab_file(
     }
 
     try {
+        const auto mount = mounted_assets(asset_root);
+        if (mount && !mount->index().development) {
+            error = "Cannot edit a read-only content package.";
+            return false;
+        }
+        const bool binary = mount ? mount->index().binary : binary_store(asset_root.parent_path());
+        std::filesystem::path destination;
+        if (binary) {
+            destination = asset_root / std::filesystem::path(
+                std::u8string(prefab_relative_path.begin(), prefab_relative_path.end()));
+        } else if (!resolve_sandboxed_prefab_path(
+                       asset_root, prefab_relative_path, true, destination, error)) {
+            return false;
+        }
         std::error_code fs_err;
         const std::filesystem::path parent_dir = destination.parent_path();
-        if (!parent_dir.empty()) {
+        if (!binary && !parent_dir.empty()) {
             std::filesystem::create_directories(parent_dir, fs_err);
             if (fs_err) {
                 error = "Unable to create the prefab directory.";
@@ -756,6 +771,7 @@ bool save_prefab_file(
         }
 
         Json nodes_json = Json::array();
+        nodes_json.get_ref<Json::array_t&>().reserve(end - begin);
         std::uint32_t local_lights = 0U, point_cubes = 0U;
         for (std::size_t idx = begin; idx < end; ++idx) {
             const SceneNodeRecord& record = records[idx];
@@ -997,11 +1013,12 @@ bool save_prefab_file(
             nodes_json.push_back(std::move(encoded));
         }
 
-        const Json root_doc{
+        Json root_doc{
             {"format", "nane_prefab"},
             {"version", prefab_file_version},
-            {"nodes", std::move(nodes_json)},
         };
+        root_doc["nodes"] = std::move(nodes_json);
+        if (binary) return store_document(destination, std::move(root_doc), error);
         const std::string dumped = root_doc.dump(2) + "\n";
         if (dumped.empty() || dumped.size() > maximum_prefab_file_bytes) {
             error = "Serialized prefab exceeds the 32 MiB safety limit.";
@@ -1026,8 +1043,8 @@ bool save_prefab_file(
             }
         }
         return replace_prefab_file(temporary, destination, error);
-    } catch (const std::exception&) {
-        error = "Unable to encode the prefab as valid UTF-8 JSON.";
+    } catch (const std::exception& failure) {
+        error = std::string("Unable to encode the prefab: ") + failure.what();
         return false;
     }
 }
@@ -1060,52 +1077,62 @@ bool instantiate_prefab_file(
         return false;
     }
 
-    std::filesystem::path source_file;
-    if (!resolve_sandboxed_prefab_path(
-            asset_root, prefab_relative_path, false, source_file, error)) {
-        return false;
-    }
-
-    std::error_code fs_err;
-    const std::uintmax_t file_size =
-        std::filesystem::file_size(source_file, fs_err);
-    if (fs_err || file_size == 0U || file_size > maximum_prefab_file_bytes) {
-        error = "Prefab file is unavailable, empty, or exceeds 32 MiB.";
-        return false;
-    }
-
-    std::ifstream input(source_file, std::ios::binary);
-    if (!input) {
-        error = "Unable to open the prefab file.";
-        return false;
-    }
-
     std::vector<ParsedPrefabNode> parsed_nodes;
     std::uint32_t prefab_local_lights = 0U, prefab_point_cubes = 0U;
     try {
-        const Json root = Json::parse(input, nullptr, false);
+        Json root;
+        std::optional<PreparedRows> rows;
+        if (!valid_prefab_asset_path(prefab_relative_path)) {
+            error = "Invalid prefab asset path.";
+            return false;
+        }
+        auto view = mounted_assets(asset_root);
+        if (view) {
+            if (auto pending = view->pending_edit.load()) view = std::move(pending);
+        } else view = binary_view(asset_root);
+        if (view) {
+            auto* entry = view->lookup(prefab_relative_path);
+            if (!entry || entry->kind != "prefab" || entry->size > maximum_prefab_file_bytes) {
+                error = "Invalid V2 prefab";
+                return false;
+            }
+            if (entry->sections.size()>1 && entry->sections[1].kind=="hierarchy")
+                rows.emplace(*view,*entry,root);
+            else root=restore_document(*view,*entry);
+        } else {
+            std::filesystem::path source_file;
+            if (!resolve_sandboxed_prefab_path(asset_root, prefab_relative_path, false, source_file, error)) return false;
+            if (std::filesystem::file_size(source_file) > maximum_prefab_file_bytes) {
+                error = "Prefab file exceeds 32 MiB.";
+                return false;
+            }
+            std::ifstream input(source_file, std::ios::binary);
+            root = Json::parse(input, nullptr, false);
+        }
         if (root.is_discarded() ||
             !root.is_object() ||
             root.value("format", std::string{}) != "nane_prefab" ||
             !root.contains("version") ||
             !root["version"].is_number_unsigned() ||
             root["version"].get<std::uint64_t>() != prefab_file_version ||
-            !root.contains("nodes") ||
+            (!rows && (!root.contains("nodes") ||
             !root["nodes"].is_array() ||
-            root["nodes"].empty()) {
+            root["nodes"].empty())) || (rows && !rows->count)) {
             error = "Prefab file header, version, or nodes array is invalid.";
             return false;
         }
-        const Json& nodes = root["nodes"];
-        if (nodes.size() > max_scene_nodes ||
-            nodes.size() > max_scene_nodes - scene.size()) {
+        const auto count=rows ? rows->count : root.at("nodes").size();
+        PreparedRows::Node row;
+        if (count > max_scene_nodes ||
+            count > max_scene_nodes - scene.size()) {
             error = "Scene has insufficient capacity to instantiate prefab.";
             return false;
         }
-        parsed_nodes.reserve(nodes.size());
-        for (std::size_t index = 0U; index < nodes.size(); ++index) {
-            const Json& encoded = nodes[index];
-            if (!encoded.is_object() ||
+        parsed_nodes.reserve(count);
+        for (std::size_t index = 0U; index < count; ++index) {
+            if (rows) rows->next(row);
+            const Json& encoded=rows ? row.properties : root.at("nodes").at(index);
+            if (!rows && (!encoded.is_object() ||
                 !encoded.contains("uuid") ||
                 !encoded["uuid"].is_string() ||
                 !encoded.contains("name") ||
@@ -1119,8 +1146,12 @@ bool instantiate_prefab_file(
                 !encoded["expanded"].is_boolean() ||
                 !encoded.contains("transform") ||
                 !encoded["transform"].is_object() ||
-                !encoded.contains("color")) {
+                !encoded.contains("color"))) {
                 error = "Prefab node schema is invalid.";
+                return false;
+            }
+            if (rows && (!encoded.contains("uuid") || !encoded["uuid"].is_string())) {
+                error="Missing prefab node UUID";
                 return false;
             }
             const auto source_uuid = parse_scene_uuid(
@@ -1136,21 +1167,27 @@ bool instantiate_prefab_file(
                 }
             }
             const std::string& name =
-                encoded["name"].get_ref<const std::string&>();
+                rows ? row.name : encoded["name"].get_ref<const std::string&>();
             if (name.size() > max_scene_node_name_bytes ||
                 !component_detail::valid_utf8_text(name)) {
                 error = "Prefab node name is invalid.";
                 return false;
             }
             const auto kind =
-                parse_kind(encoded["kind"].get_ref<const std::string&>());
+                parse_kind(rows ? row.kind : encoded["kind"].get_ref<const std::string&>());
             if (!kind) {
                 error = "Prefab node kind is unknown.";
                 return false;
             }
 
             std::uint32_t parent_index = invalid_scene_node_index;
-            if (index == 0U) {
+            if (rows) {
+                if ((index==0)!=(row.parent==UINT32_MAX)) {
+                    error="Invalid prefab root";
+                    return false;
+                }
+                parent_index=row.parent;
+            } else if (index == 0U) {
                 if (!encoded["parent"].is_null()) {
                     error = "Prefab root node parent must be null.";
                     return false;
@@ -1207,10 +1244,10 @@ bool instantiate_prefab_file(
                 return false;
             }
 
-            const Json& transform = encoded["transform"];
-            if (!transform.contains("translation") ||
+            const Json& transform=rows ? encoded : encoded["transform"];
+            if (!rows && (!transform.contains("translation") ||
                 !transform.contains("rotation_degrees") ||
-                !transform.contains("scale")) {
+                !transform.contains("scale"))) {
                 error = "Prefab transform schema is invalid.";
                 return false;
             }
@@ -1218,10 +1255,19 @@ bool instantiate_prefab_file(
             std::array<float, 3> rotation{};
             std::array<float, 3> scale{};
             std::array<float, 4> color{};
-            if (!read_float_array(transform["translation"], translation) ||
+            if (rows) {
+                auto copy=[](const auto& values,auto& dst) {
+                    std::ranges::transform(values,dst.begin(),[](double x){return static_cast<float>(x);});
+                };
+                copy(row.translation,translation);
+                copy(row.rotation,rotation);
+                copy(row.scale,scale);
+                copy(row.color,color);
+            }
+            if ((!rows && (!read_float_array(transform["translation"], translation) ||
                 !read_float_array(transform["rotation_degrees"], rotation) ||
                 !read_float_array(transform["scale"], scale) ||
-                !read_float_array(encoded["color"], color) ||
+                !read_float_array(encoded["color"], color))) ||
                 scale[0] < 0.0001F ||
                 scale[1] < 0.0001F ||
                 scale[2] < 0.0001F ||
@@ -1571,8 +1617,8 @@ bool instantiate_prefab_file(
                     .ocean = ocean,
                     .vfx = vfx,
                     .kind = *kind,
-                    .visible = encoded["visible"].get<bool>(),
-                    .expanded = encoded["expanded"].get<bool>(),
+                    .visible = rows ? row.visible : encoded["visible"].get<bool>(),
+                    .expanded = rows ? row.expanded : encoded["expanded"].get<bool>(),
                     .project_components = std::move(project_components),
                 },
                 .collider = collider,

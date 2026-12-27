@@ -1,5 +1,6 @@
 #pragma once
 #include "frame_plugin.hpp"
+#include "content_services.hpp"
 #include "audio_engine.hpp"
 #include "nane_services.h"
 #ifdef _WIN32
@@ -14,8 +15,8 @@ public:
     FramePlugins& operator=(const FramePlugins&) = delete;
 
 #ifdef _WIN32
-    void load_project(const std::filesystem::path& root, bool editor) {
-        project_.load(root, services_, editor);
+    void load_project(const std::filesystem::path& root,bool editor,std::unique_ptr<ContentServices> content={}) {
+        project_.load(root,services_,editor,std::move(content));
     }
 
     [[nodiscard]] bool reload_bindings(std::string& error) {

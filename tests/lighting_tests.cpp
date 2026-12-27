@@ -639,6 +639,51 @@ int main(int argc, char** argv) {
         expect(tracker.world_bounds()[i].center == tracker.surfaces()[i].world_bounds().center,
                "candidate bounds follow moved submeshes");
     }
+    {
+        VoxelSceneTracker moving;
+        moving.reserve();
+        DirtyVoxelBricks grid;
+        grid.reset({}, 1.F);
+        auto small = box;
+        small.local_bounds.extent = {1.1F, .7F, 2.7F};
+        auto snapshot = [&] {
+            moving.begin_snapshot();
+            moving.append(small);
+            moving.finish_snapshot(std::span{&grid, 1});
+        };
+        snapshot();
+        static_cast<void>(grid.take());
+        auto shift = [&](float x) {
+            small.transform.x.w = x;
+            moving.set_transform(small.id, small.transform, std::span{&grid, 1}, small.runtime_driven);
+        };
+        shift(20);
+        shift(20);
+        expect(grid.count() == 2 && moving.surfaces()[0].contributes(1),
+               "initial placement and duplicate pose preserve thin static geometry");
+        static_cast<void>(grid.take());
+        small.runtime_driven = true;
+        shift(20);
+        shift(36);
+        const auto cleared = grid.take();
+        expect(cleared[2] && !cleared[4] && !moving.surfaces()[0].contributes(1) &&
+               moving.surfaces()[0].contributes(.5F), "retire only the old footprint of an unresolved mover");
+        snapshot();
+        shift(52);
+        expect(grid.count() == 0 && moving.world_bounds()[0].center.x == 52,
+               "unrelated snapshot preserves motion classification and updates receiver bounds");
+        auto wall = moving.surfaces()[0];
+        wall.local_bounds.extent = {5, 3, .05F};
+        expect(wall.contributes(1), "a moving broad sheet remains a GI occluder");
+        auto rotated = moving.surfaces()[0];
+        rotated.transform.x = {.70710678F, .70710678F, 0, 0};
+        rotated.transform.y = {-.70710678F, .70710678F, 0, 0};
+        expect(!rotated.contributes(1), "rotation cannot resurrect a thin mobile caster");
+        ++small.id.generation;
+        small.runtime_driven = false;
+        snapshot();
+        expect(moving.surfaces()[0].contributes(1), "replacement does not inherit mobile state");
+    }
     const auto view = glm::lookAt(glm::vec3(13, 7, 21), glm::vec3(3, 2, -5), glm::vec3(0, 1, 0));
     const auto inverse = glm::inverse(view);
     constexpr float depths[]{0.1F, 12, 32, 80, 192};

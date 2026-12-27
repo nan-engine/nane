@@ -374,6 +374,22 @@ std::array<std::uint32_t, gi_brick_count> DirtyVoxelBricks::take() noexcept {
     count_ = 0;
     return result;
 }
+bool VoxelSurface::contributes(float cell) const noexcept {
+    if (!runtime_driven) return true;
+    // A moving shell narrower than the probe spacing can shade its own
+    // interior with its previous pose. Keep broad sheets (walls/platforms)
+    // spanning two probe intervals in both tangent directions. Measure along
+    // local axes so yaw alone cannot switch a caster on and off.
+    const auto &m = transform;
+    const glm::vec3 x{m.x}, y{m.y}, z{m.z};
+    const auto squared = local_bounds.extent * local_bounds.extent * (x*x + y*y + z*z);
+    const float half_spacing = cell * (0.5F * gi_resolution / gi_probe_resolution);
+    const float limit = half_spacing * half_spacing;
+    if (glm::all(glm::greaterThanEqual(squared, glm::vec3(limit)))) return true;
+    const auto wide = glm::greaterThanEqual(squared, glm::vec3(4.F * limit));
+    return (wide.x && wide.y) || (wide.z && (wide.x || wide.y));
+}
+
 void VoxelSceneTracker::reserve() {
     current_.reserve(max_scene_nodes + 2ULL);
     next_.reserve(max_scene_nodes + 2ULL);
@@ -389,6 +405,7 @@ auto surface_key(const VoxelSurface &s) noexcept {
 }
 bool same_surface(const VoxelSurface &a, const VoxelSurface &b) noexcept {
     return surface_key(a) == surface_key(b) && a.coarse_count == b.coarse_count &&
+           a.runtime_driven == b.runtime_driven &&
            a.transform == b.transform && a.color == b.color &&
            a.local_bounds.center == b.local_bounds.center &&
            a.local_bounds.extent == b.local_bounds.extent;
@@ -442,19 +459,23 @@ float VoxelSceneTracker::coverage_radius(glm::vec3 focus) const noexcept {
     return std::max({radius.x, radius.y, radius.z});
 }
 void VoxelSceneTracker::set_transform(SceneNodeId id, TransformRows transform,
-                                      std::span<DirtyVoxelBricks> grids) noexcept {
+                                      std::span<DirtyVoxelBricks> grids, bool runtime_driven) noexcept {
     auto it = std::lower_bound(
         current_.begin(), current_.end(), id.index,
         [](const auto &surface, unsigned index) { return surface.id.index < index; });
     for (; it != current_.end() && it->id.index == id.index; ++it)
-        if (it->id == id && it->transform != transform) {
+        if (it->id == id && (it->transform != transform || it->runtime_driven != runtime_driven)) {
             auto &bounds = world_bounds_[static_cast<std::size_t>(it - current_.begin())];
-            for (auto &grid : grids) if (grid.resolves(bounds)) grid.mark(bounds);
+            // Retire the last written footprint exactly once on promotion.
+            for (auto &grid : grids)
+                if (grid.resolves(bounds) && it->contributes(grid.cell())) grid.mark(bounds);
+            it->runtime_driven = runtime_driven;
             it->transform = transform;
             bounds = it->world_bounds();
             coverage_min_ = glm::min(coverage_min_, bounds.center - bounds.extent);
             coverage_max_ = glm::max(coverage_max_, bounds.center + bounds.extent);
-            for (auto &grid : grids) if (grid.resolves(bounds)) grid.mark(bounds);
+            for (auto &grid : grids)
+                if (grid.resolves(bounds) && it->contributes(grid.cell())) grid.mark(bounds);
         }
 }
 std::array<glm::mat4, 4> shadow_cascades(const glm::mat4 &view, float aspect, glm::vec3 direction,

@@ -1,5 +1,8 @@
 #include "studio_asset_publication.hpp"
+#include "binary_store.hpp"
+#include "local_storage.hpp"
 #include "native_asset_path.hpp"
+#include "scene_uuid.hpp"
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -7,7 +10,6 @@
 #include <windows.h>
 #else
 #include <cerrno>
-#include <cstdio>
 #include <fcntl.h>
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -18,6 +20,7 @@
 #endif
 #endif
 
+#include <cstdio>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <vector>
@@ -111,6 +114,33 @@ void discard_workspace(const fs::path& workspace, std::error_code& ec) {
     if (!ec) fs::remove(workspace, ec);
 }
 
+// A cook may create its own cache beside the staged assets. Only descend into
+// real directories in the private, exclusively created import workspace.
+void discard_import(const fs::path& path, std::error_code& ec) {
+#if defined(_WIN32)
+    const auto flags = GetFileAttributesW(path.c_str());
+    if (flags == INVALID_FILE_ATTRIBUTES) {
+        const auto code = GetLastError();
+        if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND)
+            ec = {static_cast<int>(code), std::system_category()};
+        return;
+    }
+    const bool directory = (flags & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == FILE_ATTRIBUTE_DIRECTORY;
+#else
+    const bool directory = fs::is_directory(fs::symlink_status(path, ec));
+    if (ec) return;
+#endif
+    if (directory) {
+        fs::directory_iterator child(path, ec);
+        while (!ec && child != fs::directory_iterator{}) {
+            discard_import(child->path(), ec);
+            if (!ec) child.increment(ec);
+        }
+        if (ec) return;
+    }
+    fs::remove(path, ec);
+}
+
 } // namespace
 
 #if !defined(_WIN32)
@@ -154,6 +184,28 @@ StudioAssetPublication::StudioAssetPublication() noexcept = default;
 StudioAssetPublication::~StudioAssetPublication() noexcept {
     try {
         std::error_code ec;
+        if (binary_ && discard_workspace_) {
+            std::string error;
+            const auto project = root_.parent_path();
+            if (!check_location(project, ".nane/work", error) ||
+                workspace_.parent_path() != project / ".nane/work" ||
+                !display_path(workspace_.filename()).starts_with("import-")) {
+                std::fprintf(stderr, "Refusing unsafe import cleanup at %s: %s\n",
+                             display_path(workspace_).c_str(), error.c_str());
+                return;
+            }
+            for (unsigned attempt = 0; attempt != 4; ++attempt) {
+                ec.clear();
+                discard_import(workspace_, ec);
+                if (!ec) return;
+#if defined(_WIN32)
+                Sleep(10U << attempt);
+#endif
+            }
+            std::fprintf(stderr, "Cannot clean import workspace %s: %s\n",
+                         display_path(workspace_).c_str(), ec.message().c_str());
+            return;
+        }
         if (discard_workspace_) discard_workspace(workspace_, ec);
         if (lock_) {
             lock_.reset();
@@ -173,8 +225,40 @@ StudioAssetPublication::~StudioAssetPublication() noexcept {
 
 bool StudioAssetPublication::begin(const fs::path& asset_root, const fs::path& package, std::string& error) {
     error.clear();
+    if (!workspace_.empty() || lock_) {
+        error = "An export workspace is already active.";
+        return false;
+    }
     std::error_code ec;
     root_ = fs::absolute(asset_root, ec);
+    if (ec) return file_error("Cannot resolve asset root", asset_root, ec, error);
+    root_ = root_.lexically_normal();
+    if (root_.filename().empty() && root_.has_relative_path()) root_ = root_.parent_path();
+    if (root_.filename() == "assets" && binary_store(root_.parent_path())) {
+        binary_ = true;
+        if (!check_location(root_.parent_path(), root_.filename(), error) ||
+            !check_location(root_, package, error)) return false;
+        // Leave room for generated model and source names in Windows importers
+        // that still use MAX_PATH. Only exclusive creation grants ownership.
+        for (unsigned attempt = 0; attempt != 16; ++attempt) {
+            workspace_ = local_path(root_.parent_path(), ".nane/work/import-" +
+                                    format_scene_uuid(generate_scene_uuid()).substr(0, 8), true, error);
+            if (workspace_.empty()) return false;
+            if (fs::create_directory(workspace_, ec)) {
+                discard_workspace_ = true;
+                break;
+            }
+            if (ec) return file_error("Cannot create import workspace", workspace_, ec, error);
+        }
+        if (!discard_workspace_) {
+            error = "Cannot reserve a unique import workspace.";
+            return false;
+        }
+        staging_ = workspace_ / "assets";
+        if (fs::create_directory(staging_, ec)) return true;
+        error = "Cannot create import asset tree: " + display_path(staging_);
+        return false;
+    }
     if (!ec) root_ = weakly_canonical_asset_path(extended_windows_path(root_.lexically_normal()), ec);
     if (ec) return file_error("Cannot resolve asset root", asset_root, ec, error);
     if (root_.filename().empty() && root_.has_relative_path()) root_ = root_.parent_path();
@@ -276,6 +360,21 @@ bool StudioAssetPublication::rollback(std::span<const fs::path> entries, std::st
 bool StudioAssetPublication::commit(std::span<const fs::path> entries, std::string& error) {
     error.clear();
     std::error_code ec;
+    if (binary_) {
+        if (entries.empty() || !discard_workspace_) {
+            error = "Missing binary import workspace or entries.";
+            return false;
+        }
+        for (const auto& rel : entries) {
+            if (!check_location(staging_, rel, error)) return false;
+            const auto source = fs::symlink_status(staging_ / rel, ec);
+            if (ec || (!fs::is_regular_file(source) && !fs::is_directory(source))) {
+                error = "Missing staged studio output: " + display_path(rel);
+                return false;
+            }
+        }
+        return import_binary_assets(root_.parent_path(), staging_, error);
+    }
     for (auto rel : entries) {
         rel.make_preferred();
         if (!check_location(root_, rel, error)) return false;

@@ -17,6 +17,7 @@ class UploadBatch final {
     UploadBatch() = default;
     UploadBatch(const UploadBatch &) = delete;
     UploadBatch &operator=(const UploadBatch &) = delete;
+    void reserve(VulkanContext &context, std::size_t capacity);
     void begin(VulkanContext &context, std::size_t capacity);
     [[nodiscard]] VkDeviceSize stage(std::span<const std::byte> bytes);
     void submit();

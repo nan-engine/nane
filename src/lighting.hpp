@@ -216,6 +216,8 @@ struct VoxelSurface {
     Bounds local_bounds{};
     glm::vec4 color{1};
     std::uint32_t coarse_count = 0; // Optional reduced triangles immediately following the full range.
+    bool runtime_driven = false;
+    [[nodiscard]] bool contributes(float cell) const noexcept;
     [[nodiscard]] Bounds world_bounds() const noexcept {
         return transform_bounds(local_bounds, transform.x, transform.y, transform.z);
     }
@@ -226,7 +228,8 @@ class VoxelSceneTracker {
     void begin_snapshot() noexcept { next_.clear(); }
     void append(VoxelSurface surface);
     void finish_snapshot(std::span<DirtyVoxelBricks> grids);
-    void set_transform(SceneNodeId id, TransformRows transform, std::span<DirtyVoxelBricks> grids) noexcept;
+    void set_transform(SceneNodeId id, TransformRows transform, std::span<DirtyVoxelBricks> grids,
+                       bool runtime_driven = false) noexcept;
     [[nodiscard]] float coverage_radius(glm::vec3 focus) const noexcept;
     [[nodiscard]] std::span<const VoxelSurface> surfaces() const noexcept { return current_; }
     [[nodiscard]] std::span<const Bounds> world_bounds() const noexcept { return world_bounds_; }

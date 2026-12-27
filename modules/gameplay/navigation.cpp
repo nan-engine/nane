@@ -1,3 +1,5 @@
+#include "asset_vfs.hpp"
+#include "metadata_io.hpp"
 #include "navigation.hpp"
 #include "collision_math.hpp"
 #include "terrain_height.hpp"
@@ -1412,10 +1414,11 @@ std::string make_default_navmesh_relative_path(
     return "navigation/" + slug + ".nanenav.json";
 }
 
-bool serialize_navmesh_json(
+static bool encode_navmesh(
     const NavMeshData& navmesh,
     std::string& out_json,
-    std::string& error) {
+    std::string& error,
+    const std::filesystem::path& binary_target) {
     out_json.clear();
     error.clear();
     if (!navmesh.valid()) {
@@ -1486,6 +1489,11 @@ bool serialize_navmesh_json(
             {"portals", std::move(portals_json)},
             {"off_mesh_links", std::move(om_json)},
         };
+        if (!binary_target.empty()) {
+            const auto saved = metadata_io::save(binary_target,root,maximum_navmesh_file_bytes,error);
+            if (!saved) error = "The project store is no longer available.";
+            return saved.value_or(false);
+        }
         out_json = root.dump() + "\n";
         if (out_json.size() > maximum_navmesh_file_bytes) {
             out_json.clear();
@@ -1500,10 +1508,27 @@ bool serialize_navmesh_json(
     }
 }
 
+bool serialize_navmesh_json(
+    const NavMeshData& navmesh,
+    std::string& out_json,
+    std::string& error) {
+    return encode_navmesh(navmesh,out_json,error,{});
+}
+
+static bool parse_navmesh_document(
+    const std::string_view json_text,
+    NavMeshData& out_navmesh,
+    std::string& error,bool prepared);
 bool parse_navmesh_json(
     const std::string_view json_text,
     NavMeshData& out_navmesh,
     std::string& error) {
+    return parse_navmesh_document(json_text,out_navmesh,error,false);
+}
+static bool parse_navmesh_document(
+    const std::string_view json_text,
+    NavMeshData& out_navmesh,
+    std::string& error,bool prepared) {
     out_navmesh.clear();
     error.clear();
     if (json_text.empty() || json_text.size() > maximum_navmesh_file_bytes) {
@@ -1511,7 +1536,7 @@ bool parse_navmesh_json(
         return false;
     }
     try {
-        const Json root = Json::parse(json_text, nullptr, false);
+        const Json root = prepared ? Json::from_msgpack(json_text.begin(),json_text.end()) : Json::parse(json_text, nullptr, false);
         if (root.is_discarded() || !root.is_object() ||
             root.value("format", std::string{}) != "nane_navmesh" ||
             !root.contains("version") || !root["version"].is_number_unsigned() ||
@@ -1746,6 +1771,15 @@ bool save_navmesh_file(
     const std::string_view relative_path,
     std::string& error) {
     error.clear();
+    if (metadata_io::managed(asset_root)) {
+        if (!valid_relative_navmesh_subpath(relative_path)) {
+            error = "Invalid navmesh asset path.";
+            return false;
+        }
+        std::string unused;
+        const std::u8string filename(relative_path.begin(),relative_path.end());
+        return encode_navmesh(navmesh,unused,error,asset_root / filename);
+    }
     std::filesystem::path destination;
     if (!resolve_sandboxed_navmesh_path(
             asset_root, relative_path, true, destination, error)) {
@@ -1780,6 +1814,15 @@ bool load_navmesh_file(
     std::string& error) {
     out_navmesh.clear();
     error.clear();
+    if (auto view=metadata_io::view(asset_root)) {
+        try {
+            const auto* entry=view->lookup(relative_path);
+            if (!entry) { error="Missing V2 navmesh"; return false; }
+            const auto bytes=view->read_all(*entry,maximum_navmesh_file_bytes);
+            return parse_navmesh_document(
+                {reinterpret_cast<const char*>(bytes.data()),bytes.size()},out_navmesh,error,entry->kind=="meta");
+        } catch (const std::exception& ex) {error=ex.what();return false;}
+    }
     std::filesystem::path source;
     if (!resolve_sandboxed_navmesh_path(
             asset_root, relative_path, false, source, error)) {

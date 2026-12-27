@@ -562,6 +562,9 @@ int main() {
     nane::TransformRows a, b;
     b.x.w = 2;
     expect(transforms.set(id, a), "bind runtime node");
+    expect(!transforms.runtime_driven(id) && transforms.mark_runtime_driven(id) &&
+           !transforms.mark_runtime_driven(id) && transforms.runtime_driven(id),
+           "first gameplay binding is distinct from first movement");
     transforms.commit();
     expect(transforms.set(id, b), "move runtime node");
     expect(transforms.previous(id) == a && transforms.current(id) == b,
@@ -585,7 +588,8 @@ int main() {
            "history snap removes stale motion after a temporal reset");
     expect(transforms.set({42, 2}, a) && !transforms.contains(id),
            "reused slot invalidates stale handle");
-    expect(transforms.previous({42, 2}) == a, "new object has no inherited motion");
+    expect(transforms.previous({42, 2}) == a && !transforms.runtime_driven({42, 2}) &&
+           !transforms.mark_runtime_driven(id), "new object has no inherited motion or owner");
     expect(!transforms.set({nane::max_scene_nodes, 1}, a), "out of range handle rejected");
     transforms.begin_snapshot();
     expect(!transforms.contains({42, 2}), "removed node is not active");

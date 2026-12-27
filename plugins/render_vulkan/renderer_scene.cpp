@@ -366,7 +366,11 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
     }
     const auto revision = runtime_transforms_.revision();
     const bool result = runtime_transforms_.set(id, transform);
-    if (revision != runtime_transforms_.revision()) {
+    const bool first_binding = result && runtime_transforms_.mark_runtime_driven(id);
+    const bool moved = revision != runtime_transforms_.revision();
+    if (gi_provisioned_ && (first_binding || moved))
+        voxel_scene_.set_transform(id, transform, voxel_dirty_, true);
+    if (moved) {
         if (!sky_occluders_by_node_.empty()) refit_sky_occluder(id);
         // A snapshot registers every instance, including buildings. Promote
         // a whole instanced draw on its first actual motion until the next
@@ -388,8 +392,6 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
             }
         }
         shadow_dirty_ = true;
-        if (gi_provisioned_)
-            voxel_scene_.set_transform(id, transform, voxel_dirty_);
     }
     return result;
 }

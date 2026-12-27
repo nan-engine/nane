@@ -1,6 +1,7 @@
 #pragma once
 
 #include "asset_browser.hpp"
+#include "local_storage.hpp"
 #include "audio_engine.hpp"
 #include "cooked_model_asset.hpp"
 #include "cooked_texture_asset.hpp"
@@ -123,6 +124,8 @@ class EditorUi final {
 public:
     EditorUi();
     NaneServices project_services{};
+    bool dev_storage=false;
+    void storage_generation_changed() noexcept;
     bool model_bindings_changed = false;
     bool project_bindings_changed = false;
     [[nodiscard]] BindingEditor* binding_editor() noexcept { return binding_editor_.get(); }
@@ -637,6 +640,15 @@ private:
         viewport_extent_changed_at_{};
 
     AssetBrowser asset_browser_{};
+    bool storage_open_{};
+    std::string storage_message_,storage_summary_;
+    std::vector<char> storage_rules_;
+    SlotRevision storage_revision_;
+    void build_storage_panel();
+    void load_storage_rules();
+    void preview_ship();
+    std::array<char,4096> preview_root_{};
+    std::unique_ptr<SDL_Process,decltype(&SDL_DestroyProcess)> preview_process_{nullptr,SDL_DestroyProcess};
     RenderPreview thumbnail_atlas_{};
     std::uint64_t thumbnail_revision_ = 0;
     std::uint64_t thumbnail_mask_ = 0;

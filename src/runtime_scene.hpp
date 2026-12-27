@@ -41,6 +41,16 @@ class RuntimeTransforms final {
     [[nodiscard]] bool moving() const noexcept {
         return dirty_count_ != 0;
     }
+    // A gameplay binding can submit the authored pose before the first
+    // displacement. Keep that ownership independent of motion-vector history.
+    [[nodiscard]] bool runtime_driven(SceneNodeId id) const noexcept {
+        return contains(id) && slots_[id.index].runtime_driven;
+    }
+    [[nodiscard]] bool mark_runtime_driven(SceneNodeId id) noexcept {
+        if (!contains(id) || slots_[id.index].runtime_driven) return false;
+        slots_[id.index].runtime_driven = true;
+        return true;
+    }
     [[nodiscard]] bool contains(SceneNodeId id) const noexcept {
         return id && id.index < slots_.size() && slots_[id.index].active &&
                slots_[id.index].generation == id.generation;
@@ -52,6 +62,7 @@ class RuntimeTransforms final {
         std::uint32_t generation = 0;
         bool dirty = false;
         bool active = false;
+        bool runtime_driven = false;
     };
     std::vector<Slot> slots_{};
     std::vector<std::uint32_t> dirty_{};
