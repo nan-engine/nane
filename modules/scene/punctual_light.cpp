@@ -18,6 +18,7 @@ glm::vec2 clustered_light_depth_range(
     float nearest = camera_far;
     float farthest = camera_near;
     for (const auto& light : lights) {
+        if (light.color_intensity.w <= 0.0F || light.position_range.w <= 0.0F) continue;
         const glm::vec3 position{light.position_range};
         const float depth = glm::dot(forward, position) - view[3][2];
         // CPU and GPU can round the view transform differently at large world coordinates.

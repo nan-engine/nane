@@ -29,8 +29,16 @@ vec3 pointReceiverOffset = vec3(0.0);
 #endif
 
 // Only an active shadowed spot carries a packed projection in W < -1.
-// Both paths produce reverse-Z at the size of the currently bound image.
-layout(set = LIGHTING_SET, binding = 9) uniform sampler2DArray spotDepth;
+// Adaptive 2D atlas: tiles are allocated per projected screen size.
+// Binding 9 is raw nearest depth for close 9-tap tent filtering.
+// Binding 10 holds per-slot UV rect and pixel edge (w == 0 inactive).
+// Binding 11 is hardware comparison PCF for medium/distant tiles.
+layout(set = LIGHTING_SET, binding = 9) uniform sampler2D spotDepth;
+layout(set = LIGHTING_SET, binding = 10, std140) uniform SpotAtlasTable
+{
+    vec4 tiles[128];
+} spotAtlas;
+layout(set = LIGHTING_SET, binding = 11) uniform sampler2DShadow spotDepthCmp;
 // Keep the nine values in registers. Dynamic indexing of a matrix by
 // nested tap loops forces scratch traffic on some fragment compilers.
 void spotRow(vec3 depths, vec3 dx, float dy, vec3 wx, float depth, float texel,
@@ -42,40 +50,56 @@ void spotRow(vec3 depths, vec3 dx, float dy, vec3 wx, float depth, float texel,
     sum += samples.x; sum += samples.y; sum += samples.z;
     weights += w.x; weights += w.y; weights += w.z;
 }
-float spotVisibility(vec3 toLight, vec3 axis, float slope, int layer) {
-    int edge = textureSize(spotDepth, 0).x;
-    vec3 local = spotCoordinates(-toLight,axis);
+float spotVisibility(vec3 toLight, vec3 axis, float slope, int slot) {
+    if (slot < 0 || slot >= 128) return 1.0;
+    vec4 tile = spotAtlas.tiles[slot];
+    float edge = tile.w;
+    if (edge <= 0.0) return 1.0;
+    vec3 local = spotCoordinates(-toLight, axis);
     float depth = local.z;
     if (depth <= spotNear) return 1.0;
-    vec2 pos = (0.5 + 0.5 * local.xy / (depth*slope)) * float(edge) - 0.5;
-    ivec2 centre = clamp(ivec2(round(pos)),ivec2(1),ivec2(edge-2));
+    vec2 tileUv = 0.5 + 0.5 * local.xy / (depth * slope);
+    if (any(lessThan(tileUv, vec2(0.0))) || any(greaterThan(tileUv, vec2(1.0)))) return 1.0;
     // A tent filter avoids pixel-sized steps. Increase the bias for outer
     // taps, where oblique receivers sit farther from the centre ray.
-    float texel = (2.0/float(edge)) * slope * depth;
+    float texel = (2.0 / edge) * slope * depth;
+    if (edge <= 256.5) {
+        float pad = 1.0 / edge;
+        vec2 clampedUv = clamp(tileUv, vec2(pad), vec2(1.0 - pad));
+        vec2 atlasUv = tile.xy + clampedUv * tile.z;
+        float bias = 0.014 + texel * 0.65;
+        float zRef = spotNear / max(depth - bias, spotNear);
+        return textureLod(spotDepthCmp, vec3(atlasUv, zRef), 0.0);
+    }
+    int atlasEdge = textureSize(spotDepth, 0).x;
+    float invAtlas = 1.0 / float(atlasEdge);
+    vec2 originPx = tile.xy * float(atlasEdge);
+    vec2 pos = tileUv * edge - 0.5;
+    ivec2 centre = clamp(ivec2(round(pos)), ivec2(1), ivec2(int(edge) - 2));
     // Four gathers preserve the nine individual receiver biases and
     // smooth depth transitions that hardware binary PCF would quantize.
-    vec2 uv = vec2(centre) / float(edge);
-    vec4 a = textureGather(spotDepth, vec3(uv, layer));
-    vec4 b = textureGatherOffset(spotDepth, vec3(uv, layer), ivec2(1,0));
-    vec4 c = textureGatherOffset(spotDepth, vec3(uv, layer), ivec2(0,1));
-    vec4 d = textureGatherOffset(spotDepth, vec3(uv, layer), ivec2(1,1));
+    vec2 uv = (originPx + vec2(centre)) * invAtlas;
+    vec4 a = textureGather(spotDepth, uv);
+    vec4 b = textureGatherOffset(spotDepth, uv, ivec2(1, 0));
+    vec4 c = textureGatherOffset(spotDepth, uv, ivec2(0, 1));
+    vec4 d = textureGatherOffset(spotDepth, uv, ivec2(1, 1));
     // Every contributing bias is at least 0.012 + 0.45 texels. If
     // the closest of all nine depths is behind that plane the weights
     // cancel exactly. Stay inside nonzero tent support, with slack for
     // roundoff on both the radial comparison and the filter boundary.
-    vec4 nearest = max(max(a,b),max(c,d));
-    float zMax = max(max(nearest.x,nearest.y),max(nearest.z,nearest.w));
-    if (zMax*(depth - 0.011 - texel*0.45) < spotNear &&
-        all(lessThan(abs(vec2(centre)-pos),vec2(2.0)))) return 1.0;
-    vec3 offsets = vec3(-1.0,0.0,1.0);
-    vec3 dx = abs(float(centre.x)+offsets-pos.x);
-    vec3 dy = abs(float(centre.y)+offsets-pos.y);
-    vec3 wx = max(vec3(1.5)-dx,vec3(0.0));
+    vec4 nearest = max(max(a, b), max(c, d));
+    float zMax = max(max(nearest.x, nearest.y), max(nearest.z, nearest.w));
+    if (zMax * (depth - 0.011 - texel * 0.45) < spotNear &&
+        all(lessThan(abs(vec2(centre) - pos), vec2(2.0)))) return 1.0;
+    vec3 offsets = vec3(-1.0, 0.0, 1.0);
+    vec3 dx = abs(float(centre.x) + offsets - pos.x);
+    vec3 dy = abs(float(centre.y) + offsets - pos.y);
+    vec3 wx = max(vec3(1.5) - dx, vec3(0.0));
     float sum = 0.0, weights = 0.0;
-    spotRow(vec3(a.w,a.z,b.z), dx,dy.x,wx,depth,texel,sum,weights);
-    spotRow(vec3(a.x,a.y,b.y), dx,dy.y,wx,depth,texel,sum,weights);
-    spotRow(vec3(c.x,c.y,d.y), dx,dy.z,wx,depth,texel,sum,weights);
-    return sum/max(weights,0.0001);
+    spotRow(vec3(a.w, a.z, b.z), dx, dy.x, wx, depth, texel, sum, weights);
+    spotRow(vec3(a.x, a.y, b.y), dx, dy.y, wx, depth, texel, sum, weights);
+    spotRow(vec3(c.x, c.y, d.y), dx, dy.z, wx, depth, texel, sum, weights);
+    return sum / max(weights, 0.0001);
 }
 
 float pointAttenuation(GpuPunctualLight light, vec3 toLight) {
@@ -180,12 +204,24 @@ vec3 evaluatePunctualLight(
     return result.diffuse + result.specular;
 }
 
-uint punctualDepthSlice(float depth)
+#include "cluster_list.glsl"
+
+uint punctualDepthSlice(float depth) { return clusterDepthSlice(depth); }
+
+bool punctualClusterRange(vec3 worldPosition, out uint first, out uint listCount)
 {
-    const float nearPlane = lighting.clusterProjection.z;
-    const float slice = log2(max(depth, nearPlane)) * lighting.clusterLog.x + lighting.clusterLog.y;
-    return min(uint(max(floor(slice), 0.0)),
-               lighting.clusterDimensions.z - 1u);
+    if (lighting.localLightCounts.y == 2u)
+    {
+        const uvec4 grid = lighting.clusterDimensions;
+        const vec2 uv = gl_FragCoord.xy * lighting.clusterViewport.zw;
+        const uvec2 tile = min(uvec2(uv * vec2(grid.xy)), grid.xy - 1u);
+        const uint z = punctualDepthSlice(cameraDepth(worldPosition));
+        const uint id = tile.x + grid.x * (tile.y + grid.y * z);
+        return clusterRange(grid, id, clusterData[2u * id], clusterData[2u * id + 1u], first, listCount);
+    }
+    first = 0u;
+    listCount = 0u;
+    return false;
 }
 
 struct PunctualSurfacePrecomputed
@@ -295,39 +331,23 @@ vec3 evaluatePunctualLighting(
     float dielectricF0)
 {
     vec3 result = vec3(0.0);
-    const uint lightCount = min(lighting.localLightCounts.x, 4096u);
+    const uint lightCount = lighting.localLightCounts.x;
     if (lightCount == 0u) return result;
     const PunctualSurfacePrecomputed surface = makePunctualSurface(
         baseColor, materialParameters, normal, viewDirection, dielectricF0);
-    if (lighting.localLightCounts.y == 2u)
+    uint first, listCount;
+    if (punctualClusterRange(worldPosition, first, listCount))
     {
-        const uvec2 dimensions = lighting.clusterDimensions.xy;
-        const vec2 uv = gl_FragCoord.xy * lighting.clusterViewport.zw;
-        const uvec2 tile = min(uvec2(uv * vec2(dimensions)), dimensions - 1u);
-        const float depth = cameraDepth(worldPosition);
-        const uint slice = punctualDepthSlice(depth);
-        const uint cluster = tile.x + dimensions.x * (tile.y + dimensions.y * slice);
-        const uint header = cluster * 2u;
-        const uint count = clusterData[header];
-        if (clusterData[header + 1u] == 0u)
+        for (uint entry = 0u;
+             entry < listCount;
+             ++entry)
         {
-            const uint clusterCount = dimensions.x * dimensions.y
-                * lighting.clusterDimensions.z;
-            const uint first = clusterCount * 2u
-                + cluster * lighting.clusterDimensions.w;
-            for (uint entry = 0u;
-                 entry < min(count, lighting.clusterDimensions.w);
-                 ++entry)
-            {
-                const PbrLightingComponents light = evaluatePunctualLightFast(
-                    clusterData[first + entry], surface, normal, viewDirection,
-                    worldPosition);
-                result += light.diffuse + light.specular;
-            }
-            return max(result, vec3(0.0));
+            const PbrLightingComponents light = evaluatePunctualLightFast(
+                clusterData[first + entry], surface, normal, viewDirection,
+                worldPosition);
+            result += light.diffuse + light.specular;
         }
-        // Overflow is lossless: this cluster falls back to the bounded
-        // full-light reference for the current frame.
+        return max(result, vec3(0.0));
     }
     for (uint index = 0u; index < lightCount; ++index)
     {
@@ -516,34 +536,6 @@ PbrLightingComponents evaluatePunctualLightUnified(
     return direct;
 }
 
-bool punctualClusterRange(vec3 worldPosition, out uint first, out uint listCount)
-{
-    if (lighting.localLightCounts.y == 2u)
-    {
-        const uvec2 dimensions = lighting.clusterDimensions.xy;
-        const vec2 uv = gl_FragCoord.xy * lighting.clusterViewport.zw;
-        const uvec2 tile = min(uvec2(uv * vec2(dimensions)), dimensions - 1u);
-        const float depth = cameraDepth(worldPosition);
-        const uint slice = punctualDepthSlice(depth);
-        const uint cluster = tile.x + dimensions.x * (tile.y + dimensions.y * slice);
-        const uint header = cluster * 2u;
-        const uint count = clusterData[header];
-        if (clusterData[header + 1u] == 0u)
-        {
-            const uint clusterCount = dimensions.x * dimensions.y
-                * lighting.clusterDimensions.z;
-            first = clusterCount * 2u
-                + cluster * lighting.clusterDimensions.w;
-            listCount = min(count, lighting.clusterDimensions.w);
-            return true;
-        }
-    }
-    // An overflowing cluster falls back to all lights for the current frame.
-    first = 0u;
-    listCount = 0u;
-    return false;
-}
-
 PbrLightingComponents evaluatePunctualLightingSubsurfaceComponents(
     vec3 baseColor,
     vec3 materialParameters,
@@ -558,41 +550,26 @@ PbrLightingComponents evaluatePunctualLightingSubsurfaceComponents(
     PbrLightingComponents result;
     result.diffuse = vec3(0.0);
     result.specular = vec3(0.0);
-    const uint lightCount = min(lighting.localLightCounts.x, 4096u);
+    const uint lightCount = lighting.localLightCounts.x;
     if (lightCount == 0u) return result;
     const PunctualSurfacePrecomputed surface = makePunctualSurface(
         baseColor, materialParameters, normal, viewDirection, dielectricF0);
     const PunctualSubsurfacePrecomputed sss = makePunctualSubsurface(
         surface, baseColor, materialParameters, materialModel,
         subsurfaceProfile, subsurfaceStrength);
-    if (lighting.localLightCounts.y == 2u)
+    uint first, listCount;
+    if (punctualClusterRange(worldPosition, first, listCount))
     {
-        const uvec2 dimensions = lighting.clusterDimensions.xy;
-        const vec2 uv = gl_FragCoord.xy * lighting.clusterViewport.zw;
-        const uvec2 tile = min(uvec2(uv * vec2(dimensions)), dimensions - 1u);
-        const float depth = cameraDepth(worldPosition);
-        const uint slice = punctualDepthSlice(depth);
-        const uint cluster = tile.x + dimensions.x * (tile.y + dimensions.y * slice);
-        const uint header = cluster * 2u;
-        const uint count = clusterData[header];
-        if (clusterData[header + 1u] == 0u)
-        {
-            const uint clusterCount = dimensions.x * dimensions.y
-                * lighting.clusterDimensions.z;
-            const uint first = clusterCount * 2u
-                + cluster * lighting.clusterDimensions.w;
-            const uint listCount = min(count, lighting.clusterDimensions.w);
-            for (uint entry = 0u; entry < listCount; ++entry) {
-                const PbrLightingComponents light = evaluatePunctualLightUnified(
-                    clusterData[first + entry], surface, sss, normal,
-                    viewDirection, worldPosition);
-                result.diffuse += light.diffuse;
-                result.specular += light.specular;
-            }
-            result.diffuse = max(result.diffuse, vec3(0.0));
-            result.specular = max(result.specular, vec3(0.0));
-            return result;
+        for (uint entry = 0u; entry < listCount; ++entry) {
+            const PbrLightingComponents light = evaluatePunctualLightUnified(
+                clusterData[first + entry], surface, sss, normal,
+                viewDirection, worldPosition);
+            result.diffuse += light.diffuse;
+            result.specular += light.specular;
         }
+        result.diffuse = max(result.diffuse, vec3(0.0));
+        result.specular = max(result.specular, vec3(0.0));
+        return result;
     }
     for (uint index = 0u; index < lightCount; ++index) {
         const PbrLightingComponents light = evaluatePunctualLightUnified(
@@ -620,7 +597,7 @@ PbrLightingComponents evaluatePunctualSkin(SkinSurface skin, vec3 normal, vec3 m
                                           vec3 viewDirection, vec3 worldPosition)
 {
     PbrLightingComponents result = PbrLightingComponents(vec3(0.0), vec3(0.0));
-    const uint lightCount = min(lighting.localLightCounts.x, 4096u);
+    const uint lightCount = lighting.localLightCounts.x;
     if (lightCount == 0u) return result;
     uint first, listCount;
     if (punctualClusterRange(worldPosition, first, listCount)) {

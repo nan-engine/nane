@@ -1,0 +1,76 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define LIGHTING_SET 0
+#include "lighting_common.glsl"
+#include "cluster_list.glsl"
+#include "froxel_list.glsl"
+
+layout(local_size_x = 64) in;
+struct Emitter { vec4 sphere; vec4 direction; vec4 energy; vec4 parameters; };
+layout(set=0, binding=7, std430) readonly buffer Emitters { Emitter lights[]; };
+layout(set=0, binding=8, std430) buffer Clusters { uint cells[]; };
+
+// One group per column. A sphere can intersect many consecutive froxels,
+// but the ray integral must be evaluated exactly once, even at a boundary.
+shared uint seen[2048];
+shared uint pending[volumeListCapacity];
+shared uint bucket[32];
+shared uint used;
+
+void main() {
+    uvec4 grid = lighting.clusterDimensions;
+    uint lane = gl_LocalInvocationIndex;
+    uvec2 tile = gl_WorkGroupID.xy;
+    uint xy = tile.x + tile.y * grid.x;
+    uint base = volumeListBase(grid, xy, uint(cells.length()));
+    uint words = (eligible.end - eligible.first + 31u) / 32u;
+    for (uint k = lane; k < words; k += 64u) seen[k] = 0u;
+    if (lane < grid.z) bucket[lane] = 0u;
+    if (lane == 0u) used = 0u;
+    barrier();
+
+    uint z = lane >> 1u;
+    uint id = xy + grid.x * grid.y * z;
+    uint first, count;
+    if (!clusterRange(grid, id, cells[2u*id], cells[2u*id+1u], first, count)) {
+        // As in the surface path, never use an incomplete list.
+        atomicMax(used, volumeListCapacity + 1u);
+    } else {
+        for (uint i = lane & 1u; i < count; i += 2u) {
+            uint index = cells[first+i];
+            if (index < eligible.first || index >= eligible.end) continue;
+            uint rel = index - eligible.first;
+            uint bit = 1u << (rel & 31u);
+            if ((atomicOr(seen[rel >> 5u], bit) & bit) != 0u) continue;
+            uint slot = atomicAdd(used, 1u);
+            if (slot >= volumeListCapacity) break;
+            vec4 sphere = lights[index].sphere;
+            float nearest = -(lighting.cameraView * vec4(sphere.xyz, 1.)).z - sphere.w;
+            // Bias towards the eye. A conservative prefix can only add a
+            // sphere test. The actual chord ends at the sampled scene depth.
+            uint start = clusterDepthSlice(nearest * (1. - 1.e-5));
+            pending[slot] = (start << 16u) | index;
+            atomicAdd(bucket[start], 1u);
+        }
+    }
+    barrier();
+    if (used > volumeListCapacity) {
+        if (lane < grid.z) cells[base + lane] = 0xffffffffu;
+        return;
+    }
+    if (lane == 0u) {
+        uint offset = 0u;
+        for (uint slice = 0u; slice < grid.z; ++slice) {
+            uint n = bucket[slice];
+            bucket[slice] = offset;
+            offset += n;
+            cells[base + slice] = offset;
+        }
+    }
+    barrier();
+    for (uint k = lane; k < used; k += 64u) {
+        uint entry = pending[k];
+        uint rank = atomicAdd(bucket[entry >> 16u], 1u);
+        cells[base + grid.z + rank] = entry & 0xffffu;
+    }
+}

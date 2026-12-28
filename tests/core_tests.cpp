@@ -544,14 +544,14 @@ int main(int argc, char** argv) {
                    configured.options.camera_z_explicit && configured.options.lighting.dynamic &&
                    configured.options.animate_scene,
                 "render fixture permits camera lighting and caster animation options");
-        const char* swarm[]{"nane", "--render-fixture=light-swarm", "--local-light-count=4096",
+        const char* swarm[]{"nane", "--render-fixture=light-swarm", "--local-light-count=65535",
                             "--light-swarm-layout=overlap"};
         const auto swarm_options = nane::parse_cli_options(4, swarm);
         expect(swarm_options && swarm_options.options.render_fixture == Fixture::light_swarm &&
                    swarm_options.options.local_light_count == nane::maximum_local_lights &&
                    swarm_options.options.light_swarm_layout == nane::LightSwarmLayout::overlap,
                "light swarm accepts bounded count and layout controls");
-        for (const char* bad_count : {"4097", "-1", "1.5"}) {
+        for (const char* bad_count : {"65536", "-1", "1.5"}) {
             const char* args[]{"nane", "--render-fixture=light-swarm", "--local-light-count", bad_count};
             expect(!nane::parse_cli_options(4, args), "light swarm rejects invalid counts");
         }

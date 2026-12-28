@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -14,7 +15,9 @@
 
 namespace nane {
 
-inline constexpr std::uint32_t maximum_local_lights = 4'096U;
+// One workgroup per source fits the Vulkan 1.3 portable X dispatch limit.
+// Volumetric lists pack the source ID and its first depth slice together.
+inline constexpr std::uint32_t maximum_local_lights = 65'535U;
 inline constexpr float punctual_light_minimum_distance = 0.1F;
 
 enum class PunctualLightType : std::uint8_t { point, spot };
@@ -42,12 +45,15 @@ enum class LocalLightBackend : std::uint8_t { off, forward, clustered, automatic
 
 inline constexpr std::uint32_t local_light_cluster_x = 32U;
 inline constexpr std::uint32_t local_light_cluster_y = 18U;
-// Long views down streets can place many small lights in a distant
-// logarithmic slice. An overflowing list costs a full scan per fragment.
 inline constexpr std::uint32_t local_light_cluster_z = 32U;
-inline constexpr std::uint32_t local_light_cluster_capacity = 160U;
+// A dense view repacks the entire grid into the same storage. This
+// stride is only the single-pass fast path, never a visible light cutoff.
+inline constexpr std::uint32_t local_light_inline_count = 192U;
 inline constexpr std::uint32_t local_light_cluster_count =
     local_light_cluster_x * local_light_cluster_y * local_light_cluster_z;
+
+static_assert(maximum_local_lights <= 65535U);
+static_assert(1ULL * local_light_cluster_count * maximum_local_lights <= UINT32_MAX);
 
 struct LocalLightStatistics {
     std::uint32_t assignments = 0U;
@@ -164,12 +170,15 @@ using SelectSpotShadowsFn = std::size_t (*)(std::uint64_t instance, bool preview
 // Optional view of authored spots, independent of shadow selection. The
 // project opts individual lights in using indices from the borrowed span.
 // Distances are camera-to-emitter metres. Zero disables that component.
+// Preserve the v1 callback ABI. Large authored lists are passed in consecutive
+// windows, each with zero-based indices relative to the borrowed window.
 struct alignas(16) SpotVisibility {
+    static constexpr std::size_t window_size = 4096;
     float detail_m{}, cone_m{}, halo_m{}, halo_gain{};
-    std::array<std::uint32_t, (maximum_local_lights + 31U) / 32U> mask{};
+    std::array<std::uint32_t, window_size / 32U> mask{};
 
     void enable(std::size_t index) noexcept {
-        if (index < maximum_local_lights) mask[index / 32U] |= 1U << (index % 32U);
+        if (index < window_size) mask[index / 32U] |= 1U << (index % 32U);
     }
 };
 using SpotVisibilityFn = void (*)(std::uint64_t instance, bool preview,
@@ -181,6 +190,31 @@ struct SpotLightHooks {
     SpotVisibilityFn visibility{};
 };
 using SpotShadowSelector = SpotLightHooks;
+
+// The SSBO tail holds the complete mask. Only the first window is mirrored
+// in the original frame UBO so offsets of unrelated uniforms remain stable.
+inline constexpr std::size_t spot_visibility_offset_bytes = sizeof(GpuPunctualLight) * maximum_local_lights;
+struct SpotVisibilityBatch {
+    std::array<std::uint32_t, (maximum_local_lights + 31U) / 32U> words{};
+    SpotVisibility first{};
+    void collect(SpotLightHooks hooks, std::span<const GpuPunctualLight> authored) noexcept {
+        constexpr auto page = SpotVisibility::window_size;
+        static_assert(page % 32U == 0U);
+        // An empty frame or a shorter list must not keep old mask pages.
+        *this = {};
+        if (!hooks.visibility || authored.size() > maximum_local_lights) return;
+        for (std::size_t start = 0; start < authored.size(); start += page) {
+            SpotVisibility out{};
+            const auto rest = authored.subspan(start);
+            hooks.visibility(hooks.instance, hooks.preview,
+                             rest.size() > page ? rest.first(page) : rest, out);
+            if (!start) first = out;
+            const auto page_words = std::span{words}.subspan(start / 32U, out.mask.size());
+            std::ranges::copy(out.mask, page_words.begin());
+        }
+    }
+};
+static_assert(SpotVisibilityBatch{}.words.size() % (SpotVisibility::window_size / 32U) == 0);
 
 [[nodiscard]] glm::vec2 clustered_light_depth_range(
     std::span<const GpuPunctualLight> lights, const glm::mat4& view) noexcept;

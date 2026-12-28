@@ -17,12 +17,8 @@ layout(set = 0, binding = 7, std430) readonly buffer LocalLightBuffer
     GpuPunctualLight localLights[];
 };
 
-layout(set = 0, binding = 8, std430) buffer LocalLightClusterBuffer
-{
-    uint clusterData[];
-};
-
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#include "cluster_build.glsl"
+#include "cluster_list.glsl"
 
 shared uint lightActive;
 shared vec3 viewPositionShared;
@@ -38,18 +34,9 @@ shared uint maximumSliceShared;
 shared uint maximumListLengthShared;
 shared uint appendedCountShared;
 
-uint depthSlice(float depth)
-{
-    const float nearPlane = lighting.clusterProjection.z;
-    const float slice = log2(max(depth, nearPlane)) * lighting.clusterLog.x + lighting.clusterLog.y;
-    return min(uint(max(floor(slice), 0.0)),
-               lighting.clusterDimensions.z - 1u);
-}
-
 float sliceDepth(uint slice)
 {
-    const float nearPlane = lighting.clusterProjection.z;
-    return nearPlane * exp2(lighting.clusterLog.z * float(slice));
+    return max(lighting.clusterLog.w, lighting.clusterProjection.z) * exp2(lighting.clusterLog.z * float(slice));
 }
 
 bool sphereIntersectsAabb(vec3 center, float radius, vec3 aabbMin, vec3 aabbMax)
@@ -81,27 +68,25 @@ bool spotConeIntersectsSphere(
 
 uint appendLight(uint cluster, uint lightIndex)
 {
-    const uint capacity = lighting.clusterDimensions.w;
-    const uint clusterCount = lighting.clusterDimensions.x
-        * lighting.clusterDimensions.y * lighting.clusterDimensions.z;
-    const uint indexBase = clusterCount * 2u;
-    const uint statisticsBase = indexBase + clusterCount * capacity;
+    const uint stride = lighting.clusterDimensions.w;
     const uint header = cluster * 2u;
-    const uint previous = atomicAdd(clusterData[header], 1u);
-    if (previous < capacity)
-    {
-        clusterData[indexBase + cluster * capacity + previous] = lightIndex;
+    if (build.fill != 0u) {
+        const uint offset = clusterData[header + 1u];
+        if (offset > 1u) {
+            uint rank = atomicAdd(clusterData[header], 1u);
+            clusterData[offset + rank] = lightIndex;
+        }
+        return 0u;
     }
-    else if (previous == capacity)
-    {
-        atomicExchange(clusterData[header + 1u], 1u);
-        atomicAdd(clusterData[statisticsBase + 1u], 1u);
-    }
-    return previous + 1u;
+    const uint rank = atomicAdd(clusterData[header], 1u);
+    if (rank < stride)
+        clusterData[2u * cellCount() + cluster * stride + rank] = lightIndex;
+    return rank + 1u;
 }
 
 void main()
 {
+    if (build.fill != 0u && clusterData[outputCounter()] == 0u) return;
     const uint lightIndex = gl_WorkGroupID.x;
     const uint localIndex = gl_LocalInvocationID.x;
     if (localIndex == 0u)
@@ -155,8 +140,14 @@ void main()
                     outerSinShared = 1.0;
                 }
 
-                const float nearPlane = lighting.clusterProjection.z;
-                const float farPlane = lighting.clusterProjection.w;
+                // Points that scatter into the air can intersect a ray in
+                // front of the near plane or beyond the last opaque surface.
+                // Keep these in the first/last froxel, including sky rays.
+                const bool volume = lightIndex >= lighting.localLightCounts.x - lighting.localLightCounts.z &&
+                                    light.spotScaleOffset.y > 0. && light.spotScaleOffset.w <= 0.;
+                const float nearPlane = volume ? 0. : lighting.clusterProjection.z;
+                const float farPlane = volume ? max(lighting.clusterProjection.w, -viewPosition.z + radius)
+                                              : lighting.clusterProjection.w;
                 const float sphereNear = max(-viewPosition.z - radius, nearPlane);
                 const float sphereFar = min(-viewPosition.z + radius, farPlane);
                 const float boundNear = max(-boundCenter.z - boundRadius, sphereNear);
@@ -206,9 +197,9 @@ void main()
                     }
                     if (visible2d)
                     {
-                        minimumSliceShared = depthSlice(
+                        minimumSliceShared = clusterDepthSlice(
                             max(boundNear * (1.0 - 1.0e-5), nearPlane));
-                        maximumSliceShared = depthSlice(
+                        maximumSliceShared = clusterDepthSlice(
                             min(boundFar * (1.0 + 1.0e-5), farPlane));
                         lightActive = 1u;
                     }
@@ -287,15 +278,13 @@ void main()
         localMaximum = max(localMaximum, appendLight(cluster, lightIndex));
         ++localAppended;
     }
+    if (build.fill != 0u) return;
     if (localMaximum > 0u) atomicMax(maximumListLengthShared, localMaximum);
     if (localAppended > 0u) atomicAdd(appendedCountShared, localAppended);
     barrier();
     if (localIndex == 0u && appendedCountShared > 0u)
     {
-        const uint capacity = lighting.clusterDimensions.w;
-        const uint clusterCount = dimensions.x * dimensions.y * lighting.clusterDimensions.z;
-        const uint statisticsBase = clusterCount * (2u + capacity);
-        atomicAdd(clusterData[statisticsBase], appendedCountShared);
-        atomicMax(clusterData[statisticsBase + 2u], maximumListLengthShared);
+        atomicAdd(clusterData[statisticsBase()], appendedCountShared);
+        atomicMax(clusterData[statisticsBase() + 2u], maximumListLengthShared);
     }
 }

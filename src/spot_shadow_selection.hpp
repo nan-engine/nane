@@ -5,13 +5,16 @@
 #include <algorithm>
 #include <array>
 #include <bitset>
+#include <cassert>
 #include <cmath>
 #include <span>
 
 namespace nane {
 
+inline constexpr unsigned max_spot_atlas_slots = 128U;
+
 // Per-draw recording budgets for the combined scene geometry, independent of
-// the number of requested views. Projection storage follows the light list.
+// the number of requested views. Keep only the selected projections.
 struct SpotShadowSet {
     static constexpr unsigned max_parts = 4096, max_triangles = 4 * 1024 * 1024;
     struct Light {
@@ -33,7 +36,7 @@ struct SpotShadowSet {
                    slope == other.slope && axis == other.axis;
         }
     };
-    std::array<Light, maximum_local_lights> lights{};
+    std::array<Light, max_spot_atlas_slots> lights{};
     unsigned count = 0;
 
     bool same_layers(const SpotShadowSet& other) const noexcept {
@@ -54,7 +57,7 @@ struct SpotShadowSet {
 // projection. The project owns inclusion, priority and the requested count.
 struct SpotShadowRequests {
     std::array<SpotShadowCandidate, maximum_local_lights> candidates{};
-    std::array<SpotShadowSet::Light, maximum_local_lights> projections{};
+    std::array<std::uint32_t, maximum_local_lights> sources{};
     std::array<std::uint32_t, maximum_local_lights> indices{};
     SpotShadowSet selected{};
 
@@ -85,13 +88,13 @@ struct SpotShadowRequests {
                 l.color_intensity.w <= 0 || (!night && params.z > .5F)) continue;
             const float cosine = -params.y / params.x;
             if (!(cosine >= .35F && cosine <= .9999F)) continue;
-            projections[count] = {i, l.position_range, std::sqrt(1.F-cosine*cosine) / cosine};
+            sources[count] = i;
             candidates[count++] = {glm::vec3(l.position_range), l.position_range.w,
                                    l.color_intensity.w, params.w == -2.F, params.z > .5F, l.profile_id()};
         }
         if (!count) return;
         const SpotShadowView view{eye, forward, night, std::span(candidates).first(count)};
-        auto output = std::span(indices).first(std::min(count, available_layers));
+        const auto output = std::span(indices).first(std::min({count, available_layers, max_spot_atlas_slots}));
         std::fill(output.begin(), output.end(), ~0U);
         std::size_t requested = 0;
         if (selector.select) requested = selector.select(selector.instance, selector.preview, view, output);
@@ -106,9 +109,13 @@ struct SpotShadowRequests {
         for (const auto index : output.first(requested)) {
             if (index >= count || seen[index]) continue;
             seen[index] = true;
-            selected.lights[selected.count++] = projections[index];
-            auto& lamp = selected.lights[selected.count-1];
-            lamp.orient(glm::vec3(lights[lamp.index].direction_type));
+            const auto id = sources[index];
+            const auto& source = lights[id];
+            const float cosine = -source.spot_scale_offset.y / source.spot_scale_offset.x;
+            assert(id < lights.size() && selected.count < selected.lights.size());
+            auto& lamp = selected.lights[selected.count++];
+            lamp = {id, source.position_range, std::sqrt(1.F - cosine * cosine) / cosine};
+            lamp.orient(glm::vec3(source.direction_type));
         }
     }
 };

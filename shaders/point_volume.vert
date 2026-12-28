@@ -15,7 +15,10 @@ layout(set=0,binding=13,std140) uniform VolumeCamera {
     uvec4 enabled[32];
 } frame;
 struct Emitter { vec4 sphere; vec4 direction; vec4 energy; vec4 parameters; };
-layout(set=0,binding=6,std430) readonly buffer Emitters { Emitter lights[]; };
+layout(set=0,binding=6,std430) readonly buffer Emitters {
+    Emitter lights[65535]; // maximum_local_lights, followed by the complete visibility mask
+    uint enabled[];
+};
 layout(location=0) flat out uint lightIndex;
 // Detail weight, projected beam weight, halo gain and emitter footprint.
 layout(location=1) flat out vec4 profile;
@@ -35,7 +38,7 @@ void main() {
     bool authored = lightIndex < lighting.localLightCounts.x - lighting.localLightCounts.z;
     bool hasMedium = authored && fract(light.parameters.z) > 0.;
     bool custom = authored && light.direction.w>.5 &&
-        (frame.enabled[lightIndex >> 7u][(lightIndex >> 5u)&3u] & (1u << (lightIndex&31u))) != 0u;
+        (enabled[lightIndex >> 5u] & (1u << (lightIndex&31u))) != 0u;
     vec4 clip = frame.vp * vec4(c, 1.0);
     if (custom) {
         float dist = distance(c,frame.eye.xyz);

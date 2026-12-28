@@ -2,6 +2,7 @@
 #include "job_system.hpp"
 #include "water_acoustics.hpp"
 #include "vulkan_renderer.hpp"
+#include "spot_shadow.hpp"
 #include "asset_vfs.hpp"
 #include "local_storage.hpp"
 #include "weather_footprint.hpp"
@@ -231,6 +232,24 @@ static_assert(spot_visibility_offset == 15376 && offsetof(SpotVisibility, mask) 
 static_assert(sizeof(SpotVisibility) == 16 + 32 * 16); // std140 vec4 + uvec4[32] in point_volume.vert
 // Append the raster-to-display scale without moving the water, wind or spot payloads.
 constexpr auto material_scale_offset = spot_visibility_offset + sizeof(SpotVisibility);
+
+// A precompiled project vertex shader may still subscript the v1 uniform
+// array. Only constrain such a shader, and only for the authored prefix.
+// OpMemberDecorate Offset survives debug-name stripping.
+bool uses_legacy_spot_mask(std::span<const std::uint32_t> code) noexcept {
+    constexpr std::uint32_t member_decorate = 72, offset = 35;
+    bool legacy = false;
+    for (std::size_t i = 5; i < code.size();) {
+        const auto length = code[i] >> 16U;
+        if (!length || length > code.size() - i) break;
+        if (length == 5 && (code[i] & 0xffffU) == member_decorate && code[i + 3] == offset) {
+            if (code[i + 4] == spot_visibility_offset_bytes) return false;
+            if (code[i + 4] == spot_visibility_offset + offsetof(SpotVisibility, mask)) legacy = true;
+        }
+        i += length;
+    }
+    return legacy;
+}
 static_assert(material_scale_offset == 15904); // std140 in surface_lighting_common.glsl
 constexpr auto motion_offset = material_scale_offset + sizeof(glm::vec4);
 static_assert(motion_offset == 15920);
@@ -477,6 +496,10 @@ enum TimestampQuery : std::uint32_t {
     timestamp_tressfx_end,
     timestamp_ssilvb_begin,
     timestamp_ssilvb_end,
+    timestamp_point_shadow_begin,
+    timestamp_point_shadow_end,
+    timestamp_point_volume_begin,
+    timestamp_point_volume_end,
     timestamp_query_count,
 };
 
@@ -1074,6 +1097,10 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     stabilize_shadow_cascades_ = enabled("NANE_STABLE_CASCADES");
     enable_skin_ranges_ = enabled("NANE_SKIN_RANGES");
     enable_spom_visibility_ = enabled("NANE_SPOM_VISIBILITY");
+    const char* half_vol = SDL_getenv("NANE_HALF_RES_VOLUMES");
+    half_res_volumes_enabled_ = !(half_vol && std::string_view(half_vol) == "0");
+    const auto* froxel_mode = SDL_getenv("NANE_FROXEL_VOLUMES");
+    froxel_volumes_enabled_ = half_res_volumes_enabled_ && froxel_mode && std::string_view(froxel_mode) == "1";
     enable_tressfx_ = enabled("NANE_TRESSFX");
     enable_tressfx_detail_ = enable_tressfx_ && enabled("NANE_TRESSFX_DETAIL");
     hair_render_settings_ = {enable_tressfx_detail_ ? HairMode::full :
@@ -1090,6 +1117,20 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
                               !surface_shader_directory.empty(), &tone_mappers_)) fatal(shader_error);
     for (const auto& [stage, file] : project_shaders_)
         std::clog << "Project shader " << stage << " -> " << file << '\n';
+    legacy_spot_mask_ = false;
+    inline_precipitation_lists_ = false;
+    if (const auto stage = project_shaders_.find("point_volume.vert.spv"); stage != project_shaders_.end()) {
+        legacy_spot_mask_ = uses_legacy_spot_mask(read_shader_words(shader_root_ / stage->second));
+        if (legacy_spot_mask_)
+            std::clog << "Legacy spot mask. Rebuild point_volume.vert for large authored light lists.\n";
+    }
+    if (froxel_volumes_enabled_ && (project_shaders_.contains("point_volume.frag.spv") ||
+            project_shaders_.contains("point_volume_half.frag.spv") ||
+            project_shaders_.contains("point_volume.vert.spv")) &&
+            !project_shaders_.contains("froxel_volume.frag.spv")) {
+        std::clog << "Custom volume shader has no froxel variant, keeping individual draws\n";
+        froxel_volumes_enabled_ = false;
+    }
     surface_shader_directory_ = surface_shader_directory;
     if (!surface_shader_directory_.empty())
         std::clog << "Project surface shaders: " << surface_shader_directory_ << '\n';
@@ -1151,8 +1192,8 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     }
     editor_scene_instances_.reserve(
         scene_draw_capacity_);
-    local_lights_.reserve(maximum_local_lights);
-    local_lights_upload_.reserve(maximum_local_lights);
+    local_light_storage_.resize(maximum_local_lights);
+    local_lights_upload_.resize(maximum_local_lights);
     editor_model_assets_.reserve(64U);
     editor_model_asset_lookup_.reserve(64U);
     editor_texture_assets_.reserve(128U);
@@ -4591,8 +4632,12 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         return false;
     }
     if (view.local_lights_overflow ||
-        view.local_lights.size() > maximum_local_lights) {
-        error = "Scene exceeds the bounded 4096 local-light capacity.";
+        view.local_lights.size() > local_light_storage_.size()) {
+        error = "Scene exceeds the bounded 65535 local-light capacity.";
+        return false;
+    }
+    if (legacy_spot_mask_ && view.local_lights.size() > SpotVisibility::window_size) {
+        error = "Rebuild the project point_volume.vert shader with the extended spot visibility mask.";
         return false;
     }
     if (std::ranges::any_of(view.local_lights, [](const auto& l) {
@@ -4659,11 +4704,11 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     ++pick_generation_;
     scene_metadata_.clear();
     (void)set_entity_materials({});
-    local_lights_.clear();
+    authored_light_count_ = 0;
     gi_local_dirty_ = true;
     runtime_light_count_ = 0;
     runtime_shadow_count_ = 0;
-    compact_point_count_ = compact_volume_count_ = 0;
+    compact_point_count_ = compact_volume_count_ = compact_scattering_count_ = 0;
     runtime_spots_ = authored_density_ = runtime_density_ = false;
     runtime_emission_ = 0.F;
     (void)set_surface_data({});
@@ -4675,12 +4720,16 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         has_shadow_spots_ |= light.gpu.direction_type.w > .5F;
         const float flags = light.gpu.spot_scale_offset.z;
         authored_density_ |= flags != std::floor(flags);
-        if (light.id) local_light_bindings_.push_back({light.id, local_lights_.size(), light.offset,
+        const auto slot = authored_light_count_++;
+        if (light.id) local_light_bindings_.push_back({light.id, slot, light.offset,
                                                        light.gpu.color_intensity.w, light.initial_gain});
-        auto& gpu = local_lights_.emplace_back(light.gpu);
+        auto& gpu = local_light_storage_[slot];
+        gpu = light.gpu;
         gpu.color_intensity.w *= light.initial_gain;
         if (gpu.spot_scale_offset.w > 0.F) {
-            point_cube_slots_[authored_cube_count_] = static_cast<std::uint32_t>(local_lights_.size()-1);
+            const auto owners = std::span{point_cube_slots_};
+            assert(authored_cube_count_ < owners.size() && slot < local_light_storage_.size());
+            owners[authored_cube_count_] = slot;
             gpu.spot_scale_offset.w = float(++authored_cube_count_);
         }
     }
@@ -5143,6 +5192,7 @@ void VulkanRenderer::rebuild_editor_model_draw_orders() {
     }
     point_partition_valid_ = false;
     ++caster_revision_;
+    if (spot_shadow_) spot_shadow_->reserve_scene(editor_model_draws_.size(), editor_scene_instances_.size());
     moving_point_draws_.reserve(editor_model_draws_.size());
     point_casters_.reserve(editor_scene_instances_.size());
     point_candidates_.reserve(editor_scene_instances_.size());
@@ -7677,7 +7727,10 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
 #if NANE_EDITOR_ENABLED
     const auto count = lighting_uniforms_.local_light_counts.x ? authored_cube_count_ + runtime_shadow_count_ : 0U;
     const auto point = [&](std::uint32_t cube) -> const GpuPunctualLight& {
-        return local_lights_[point_cube_slots_[cube]];
+        const auto owners = std::span{point_cube_slots_};
+        const auto lights = active_lights();
+        assert(cube < count && cube < owners.size() && owners[cube] < lights.size());
+        return lights[owners[cube]];
     };
     if (count && point_shadow_pipeline_ && editor_scene_instances_.size() == scene_metadata_.size()) {
         const ViewFrustum camera(frame.rendered_view_projection);
@@ -9231,7 +9284,8 @@ void VulkanRenderer::record_depth_effect(
                 ssilvb_layout_.get(), 0, 2, sets.data(), 0, nullptr);
         } else {
             const bool medium = pipeline == snow_pipeline_ || pipeline == indirect_snow_pipeline_ ||
-                pipeline == point_volume_pipeline_ || pipeline == fog_pipeline_ ||
+                pipeline == point_volume_pipeline_ || pipeline == point_volume_half_pipeline_ ||
+                pipeline == point_volume_resolve_pipeline_ || pipeline == fog_pipeline_ ||
                 pipeline == fog_trace_pipeline_ || pipeline == fog_resolve_pipeline_;
             vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
                 post_process_pipeline_layout_, 0U, 1U, medium ? &resources.fog_set : &input_set, 0U, nullptr);
@@ -9518,18 +9572,22 @@ void VulkanRenderer::update_frame_uniform(
     }
 #endif
     prepare_lighting(frame, view_matrix, extent, spot_selector);
-    SpotVisibility visibility{};
+    SpotVisibilityBatch batch{};
+    auto& visibility = batch.first;
     const auto counts = lighting_uniforms_.local_light_counts;
-    if (spot_selector.visibility && counts.x > counts.z && fog_supported_ && mode_ == RunMode::scene) {
-        spot_selector.visibility(spot_selector.instance, spot_selector.preview,
-            std::span(local_lights_).first(counts.x - counts.z), visibility);
+    const auto authored = counts.x - counts.z;
+    if (spot_selector.visibility && authored && fog_supported_ && mode_ == RunMode::scene) {
+        batch.collect(spot_selector, active_lights().first(authored));
         const auto valid = [](float x) { return std::isfinite(x) && x >= 0.F; };
         if (!valid(visibility.detail_m) || !valid(visibility.cone_m) ||
-            !valid(visibility.halo_m) || !valid(visibility.halo_gain)) visibility = {};
+            !valid(visibility.halo_m) || !valid(visibility.halo_gain)) batch = {};
     }
+    const auto words = std::span(batch.words).first((authored + 31U) / 32U);
     spot_impostors_active_ = (visibility.cone_m > 0.F || (visibility.halo_m > 0.F && visibility.halo_gain > 0.F)) &&
-        std::any_of(visibility.mask.begin(), visibility.mask.end(), [](auto word) { return word != 0; });
+        std::any_of(words.begin(), words.end(), [](auto word) { return word != 0; });
     frame.uniform_buffer.write(std::as_bytes(std::span{&visibility, 1}), spot_visibility_offset);
+    if (!words.empty())
+        frame.local_light_buffer.write(std::as_bytes(words), spot_visibility_offset_bytes);
     const glm::vec4 material_scale{
         static_cast<float>(extent.width) / static_cast<float>(display_extent.width),
         static_cast<float>(extent.height) / static_cast<float>(display_extent.height), 0.F, 0.F};
@@ -9699,7 +9757,7 @@ void VulkanRenderer::update_frame_uniform(
     previous_gpu_grass_wind_seconds_ = gpu_grass_wind_seconds_;
 }
 
-ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) const {
+ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path, bool* inline_precipitation) const {
     const bool project_surface = !surface_shader_directory_.empty() && !path.has_parent_path() &&
         (path==snow_work_shader || path==surface_topology_shader ||
          (std::ranges::find(precipitation_shader_files, path.string()) != precipitation_shader_files.end() &&
@@ -9723,6 +9781,11 @@ ShaderModule VulkanRenderer::load_shader(const std::filesystem::path& path) cons
 
     const auto words=read_shader_words(full_path,
         (replacement || project_surface || project_ocean) ? 16U<<20 : 256U<<20);
+    if (inline_precipitation && (project_surface || replacement) && requires_inline_precipitation_lists(words)) {
+        if (!*inline_precipitation)
+            std::clog << "Legacy precipitation stage. Keeping inline light lists during snowfall.\n";
+        *inline_precipitation = true;
+    }
     if (replacement) {
         const auto model = shader_stage_model(override_stage->first);
         if (!model || !has_shader_entry(words,*model)) {
@@ -10012,7 +10075,8 @@ void VulkanRenderer::create_pipeline() {
     anti_aliasing_bindings[21] = {21U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     // Snow billboards sample the light list and both shadow atlases at the provoking vertex.
     for (unsigned binding : {4U, 7U, 20U}) anti_aliasing_bindings[binding].stageFlags |= VK_SHADER_STAGE_VERTEX_BIT;
-    anti_aliasing_bindings[22] = {22U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr};
+    anti_aliasing_bindings[22] = {22U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+        VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
     anti_aliasing_bindings[24] = {24U, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     anti_aliasing_bindings[23] = {23U, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
     for (unsigned binding : {4U, 7U, 18U, 19U, 20U, 22U})
@@ -10133,7 +10197,7 @@ void VulkanRenderer::create_pipeline() {
                 return module.get();
             }
         }
-        shader_cache.emplace_back(path, load_shader(path));
+        shader_cache.emplace_back(path, load_shader(path, path == "snowfall.vert.spv" ? &inline_precipitation_lists_ : nullptr));
         return shader_cache.back().second.get();
     };
 
@@ -12020,7 +12084,7 @@ void VulkanRenderer::create_pipeline() {
         if (!surface_shader_directory_.empty() && !(force_direct && std::string_view(force_direct) == "1") &&
             std::filesystem::is_regular_file(surface_shader_directory_ / snowfall_cull) &&
             std::filesystem::is_regular_file(surface_shader_directory_ / snowfall_draw)) {
-            const auto module = load_shader(snowfall_cull);
+            const auto module = load_shader(snowfall_cull, &inline_precipitation_lists_);
             const VkComputePipelineCreateInfo info{.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
                 .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
                           .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = module.get(), .pName = "main"},
@@ -12039,9 +12103,22 @@ void VulkanRenderer::create_pipeline() {
                 fog_blend_attachment, VK_FORMAT_UNDEFINED, "Wind-driven rain", cached_shader("rain.vert.spv"));
         auto additive = cloud_blend;
         additive.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        // The compute pipeline is built by a parallel job. Both jobs
+        // use the immutable startup option and publish distinct objects.
+        if (froxel_volumes_enabled_) {
+            froxel_resolve_pipeline_ = create_fullscreen_pipeline("froxel_volume.frag.spv", aa_color_format,
+                post_process_pipeline_layout_, additive, VK_FORMAT_UNDEFINED, "Resolve froxel lighting");
+            std::clog << "Experimental froxel volumes for unshadowed dynamic points\n";
+        }
         point_volume_pipeline_ = create_fullscreen_pipeline("point_volume.frag.spv", aa_color_format,
                 post_process_pipeline_layout_, additive, VK_FORMAT_UNDEFINED,
                 "Point light scattering", cached_shader("point_volume.vert.spv"));
+        point_volume_half_pipeline_ = create_fullscreen_pipeline("point_volume_half.frag.spv", aa_color_format,
+                post_process_pipeline_layout_, additive, VK_FORMAT_UNDEFINED,
+                "Point light scattering (half-res)", cached_shader("point_volume.vert.spv"));
+        point_volume_resolve_pipeline_ = create_fullscreen_pipeline("point_volume_resolve.frag.spv", aa_color_format,
+                post_process_pipeline_layout_, additive, VK_FORMAT_UNDEFINED,
+                "Point light scattering resolve");
         fog_trace_pipeline_ = create_fullscreen_pipeline("fog_trace.frag.spv", aa_color_format, post_process_pipeline_layout_,
                 post_blend_attachment, VK_FORMAT_UNDEFINED, "Fog sun visibility");
         fog_resolve_pipeline_ = create_fullscreen_pipeline("fog_resolve.frag.spv", aa_color_format, post_process_pipeline_layout_,
@@ -12424,7 +12501,10 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     snow_pipeline_ = nullptr;
     point_shadow_pipeline_ = nullptr;
     point_cutout_spom_pipeline_ = nullptr;
+    froxel_resolve_pipeline_ = nullptr;
     point_volume_pipeline_ = nullptr;
+    point_volume_half_pipeline_ = nullptr;
+    point_volume_resolve_pipeline_ = nullptr;
     fog_pipeline_ = nullptr;
     fog_trace_pipeline_ = nullptr;
     fog_resolve_pipeline_ = nullptr;
@@ -12986,6 +13066,32 @@ void VulkanRenderer::read_gpu_timestamps(
         if (result == VK_SUCCESS) timings.gpu_spot_raster_ms = elapsed(timestamp_spot_begin,timestamp_spot_end);
         else if (result != VK_NOT_READY) VK_CHECK(result);
     }
+    timings.gpu_point_shadow_ms = 0.0;
+    if (frame.point_shadow_queries_recorded) {
+        const VkResult ps_result = vkGetQueryPoolResults(
+            context_->device(), frame.timestamp_queries, timestamp_point_shadow_begin, 2U,
+            2U * sizeof(std::uint64_t), timestamps.data() + timestamp_point_shadow_begin,
+            sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
+        if (ps_result == VK_SUCCESS)
+            timings.gpu_point_shadow_ms = elapsed(timestamp_point_shadow_begin, timestamp_point_shadow_end);
+        else if (ps_result == VK_NOT_READY)
+            timings.gpu_point_shadow_ms = unavailable_timing_ms;
+        else
+            VK_CHECK(ps_result);
+    }
+    timings.gpu_point_volume_ms = 0.0;
+    if (frame.point_volume_queries_recorded) {
+        const VkResult pv_result = vkGetQueryPoolResults(
+            context_->device(), frame.timestamp_queries, timestamp_point_volume_begin, 2U,
+            2U * sizeof(std::uint64_t), timestamps.data() + timestamp_point_volume_begin,
+            sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT);
+        if (pv_result == VK_SUCCESS)
+            timings.gpu_point_volume_ms = elapsed(timestamp_point_volume_begin, timestamp_point_volume_end);
+        else if (pv_result == VK_NOT_READY)
+            timings.gpu_point_volume_ms = unavailable_timing_ms;
+        else
+            VK_CHECK(pv_result);
+    }
     if (frame.hair_queries_recorded) {
         const VkResult hair = vkGetQueryPoolResults(context_->device(), frame.timestamp_queries,
             timestamp_hair_begin, 2U, 2U * sizeof(std::uint64_t), timestamps.data() + timestamp_hair_begin,
@@ -13527,7 +13633,16 @@ void VulkanRenderer::record_commands(
         }
     }
 #endif
+    frame.point_shadow_queries_recorded = (frame.timestamp_queries != VK_NULL_HANDLE);
+    if (frame.point_shadow_queries_recorded) {
+        vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                             frame.timestamp_queries, timestamp_point_shadow_begin);
+    }
     record_point_shadows(command_buffer, frame);
+    if (frame.point_shadow_queries_recorded) {
+        vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                             frame.timestamp_queries, timestamp_point_shadow_end);
+    }
     record_cloud_cache(command_buffer, frame);
     if (bg_gi_enabled()) {
         if (bg_gi_.probe_read_layouts[0] == VK_IMAGE_LAYOUT_UNDEFINED) {
@@ -15509,9 +15624,109 @@ void VulkanRenderer::record_commands(
         const bool split_snow = (indirect_snow || volume_count != 0U) && snow_active();
         if (split_snow)
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, snow_pipeline_, {}, false, 3, 1, true);
+        frame.point_volume_queries_recorded = (volume_count != 0U && frame.timestamp_queries != VK_NULL_HANDLE);
         if (volume_count != 0U) {
-            record_depth_effect(command_buffer, aa_resources, current_render_extent_,
-                point_volume_pipeline_, {}, false, 6, volume_count, true, counts.z - compact_volumes);
+            if (frame.point_volume_queries_recorded) {
+                vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                                     frame.timestamp_queries, timestamp_point_volume_begin);
+            }
+            const bool use_half_volumes =
+                half_res_volumes_enabled_ &&
+                point_volume_half_pipeline_ != nullptr &&
+                point_volume_resolve_pipeline_ != nullptr &&
+                current_render_extent_.width >= 4U && current_render_extent_.height >= 4U &&
+                (!project_shaders_.contains("point_volume.frag.spv") ||
+                 project_shaders_.contains("point_volume_half.frag.spv"));
+            // Compact runtime lights are [shadowed | volume | surface].
+            // The reverse-order analytical draw keeps all shadowed and authored sources.
+            const auto froxel_count = use_half_volumes && froxel_resolve_pipeline_
+                ? frame.froxel_volume_count : 0U;
+            if (use_half_volumes) {
+                if (aa_resources.effects_open) {
+                    vkCmdEndRendering(command_buffer);
+                    aa_resources.effects_open = false;
+                }
+                if (aa_resources.depth_attachment_layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+                    transition_tracked_image(
+                        command_buffer, aa_resources.depth_attachment, aa_resources.depth_attachment_layout,
+                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+                            VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                        VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                }
+                transition_tracked_image(
+                    command_buffer, aa_resources.fsr_output, aa_resources.fsr_output_layout,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                        VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_SAMPLED_READ_BIT |
+                        VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+                        VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+                const VkExtent2D half_extent{
+                    (current_render_extent_.width + 1U) / 2U,
+                    (current_render_extent_.height + 1U) / 2U};
+                const VkRenderingAttachmentInfo vol_att{
+                    .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                    .imageView = aa_resources.fsr_output.view(),
+                    .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                    .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+                    .clearValue = {.color = {{0.0F, 0.0F, 0.0F, 0.0F}}},
+                };
+                const VkRenderingInfo vol_render{
+                    .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                    .renderArea = {{0, 0}, half_extent},
+                    .layerCount = 1U,
+                    .colorAttachmentCount = 1U,
+                    .pColorAttachments = &vol_att,
+                };
+                const VkViewport vol_vp{0.0F, 0.0F, static_cast<float>(half_extent.width),
+                                        static_cast<float>(half_extent.height), 0.0F, 1.0F};
+                const VkRect2D vol_scissor{{0, 0}, half_extent};
+                vkCmdBeginRendering(command_buffer, &vol_render);
+                vkCmdSetViewport(command_buffer, 0U, 1U, &vol_vp);
+                vkCmdSetScissor(command_buffer, 0U, 1U, &vol_scissor);
+                vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        post_process_pipeline_layout_, 0U, 1U, &aa_resources.fog_set,
+                                        0U, nullptr);
+                if (froxel_count) {
+                    const auto end = counts.x - counts.z + compact_volumes;
+                    const std::array interval{end - froxel_count, end};
+                    vkCmdPushConstants(command_buffer, post_process_pipeline_layout_,
+                        VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
+                        0, sizeof(interval), interval.data());
+                    froxel_resolve_pipeline_->bind(command_buffer);
+                    vkCmdDraw(command_buffer, 3U, 1U, 0U, 0U);
+                }
+                if (volume_count > froxel_count) {
+                    point_volume_half_pipeline_->bind(command_buffer);
+                    vkCmdDraw(command_buffer, 6U, volume_count - froxel_count,
+                              0U, counts.z - compact_volumes + froxel_count);
+                }
+                vkCmdEndRendering(command_buffer);
+                transition_tracked_image(
+                    command_buffer, aa_resources.fsr_output, aa_resources.fsr_output_layout,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                    VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                record_depth_effect(command_buffer, aa_resources, current_render_extent_,
+                                    point_volume_resolve_pipeline_, {}, false, 3U, 1U, true);
+            } else {
+                record_depth_effect(command_buffer, aa_resources, current_render_extent_,
+                    point_volume_pipeline_, {}, false, 6, volume_count, true, counts.z - compact_volumes);
+            }
+            if (frame.point_volume_queries_recorded) {
+                vkCmdWriteTimestamp2(command_buffer, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
+                                     frame.timestamp_queries, timestamp_point_volume_end);
+            }
         }
         if (indirect_snow) {
             record_depth_effect(command_buffer, aa_resources, current_render_extent_, indirect_snow_pipeline_, {}, false, 3, 1, true);

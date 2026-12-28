@@ -17,6 +17,7 @@ layout(set=0,binding=4) uniform sampler2DShadow sunAtlas;
 layout(set=0,binding=20) uniform sampler3D cloudNoise;
 struct Emitter { vec4 sphere; vec4 direction; vec4 energy; vec4 parameters; };
 layout(set=0,binding=6,std430) readonly buffer Emitters { Emitter lights[]; };
+#include "cluster_list.glsl"
 layout(set=0,binding=22,std430) readonly buffer Clusters { uint cells[]; };
 layout(location=0) out vec2 uv;
 layout(location=1) flat out float opacity;
@@ -54,17 +55,17 @@ vec3 incident(vec3 p, vec3 ray, vec4 clip, float day, float facet) {
         uvec4 grid = lighting.clusterDimensions;
         vec2 coord = clamp(.5+.5*clip.xy/clip.w,0.,1.);
         uvec2 tile = min(uvec2(coord*vec2(grid.xy)), grid.xy-1u);
-        vec2 limits = lighting.clusterProjection.zw;
-        float t = log2(max(clip.w,limits.x)/limits.x)/log2(limits.y/limits.x);
-        uint slice = min(uint(t*float(grid.z)),grid.z-1u);
+        uint slice = clusterDepthSlice(clip.w);
         uint id = tile.x+grid.x*(tile.y+grid.y*slice);
-        first = 2u*grid.x*grid.y*grid.z+id*grid.w;
-        count = min(cells[2u*id],grid.w);
+        if (!clusterRange(grid, id, cells[2u*id], cells[2u*id+1u], first, count)) {
+            first = 0u;
+            count = lighting.localLightCounts.x;
+        }
     }
     // Only the dominant shadow-casting point needs an atlas fetch.
     vec3 strongest = vec3(0), receiver = vec3(0), shadow = vec3(0);
     float peak = 0.;
-    for (uint i=0u;i<min(count,32u);++i) {
+    for (uint i=0u;i<count;++i) {
         Emitter e = lights[first==0u ? i : cells[first+i]];
         vec3 delta = e.sphere.xyz-p;
         float d2 = dot(delta,delta), range2 = e.sphere.w*e.sphere.w;

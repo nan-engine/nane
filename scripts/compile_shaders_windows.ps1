@@ -1,4 +1,4 @@
-param([switch]$SsilvbOnly, [switch]$LightVolumeOnly, [switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly, [switch]$DisplayOnly, [switch]$SurfaceGridOnly, [switch]$GameUiOnly)
+param([switch]$SsilvbOnly, [switch]$LightVolumeOnly, [switch]$SpotShadowOnly, [switch]$ClusterLightsOnly, [switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly, [switch]$DisplayOnly, [switch]$SurfaceGridOnly, [switch]$GameUiOnly)
 $ErrorActionPreference = "Stop"
 
 $rendererRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -37,7 +37,7 @@ $spirvOpt = Resolve-VulkanTool "spirv-opt.exe" -AllowMissing
 $spirvVal = Resolve-VulkanTool "spirv-val.exe" -AllowMissing
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
-if (!$SsilvbOnly -and !$LightVolumeOnly -and !$SpomOnly -and !$ModelOnly -and !$WeatherOnly -and !$DisplayOnly -and !$SurfaceGridOnly -and !$GameUiOnly) {
+if (!$SsilvbOnly -and !$LightVolumeOnly -and !$SpotShadowOnly -and !$ClusterLightsOnly -and !$SpomOnly -and !$ModelOnly -and !$WeatherOnly -and !$DisplayOnly -and !$SurfaceGridOnly -and !$GameUiOnly) {
     $dxc = Resolve-VulkanTool "dxc.exe"
     $tressfx = Join-Path $outputRoot 'tressfx.comp.spv'
     # DXC's Vulkan 1.2 target emits SPIR-V 1.5 as required by the engine.
@@ -60,7 +60,9 @@ function Compile-Shader {
     if ($SsilvbOnly -and $Source -notin @("ssilvb.frag","ssilvb_resolve.frag")) { return }
     if ($DisplayOnly -and $Source -notin @('tonemap.frag','composite.frag','motion_blur.frag',
             'smaa_edge.frag','smaa_neighborhood.frag','smaa_neighborhood_history.frag','smaa_temporal_resolve.frag')) { return }
-    if ($LightVolumeOnly -and $Source -notin @("point_volume.vert","point_volume.frag")) { return }
+    if ($ClusterLightsOnly -and $Source -notin @("cluster_lights.comp","cluster_allocate.comp","froxel_volume.comp","snowfall.vert")) { return }
+    if ($SpotShadowOnly -and $Source -notin @("spot_shadow.vert","spot_visibility.comp","spot_depth_restore.frag")) { return }
+    if ($LightVolumeOnly -and $Source -notin @("point_volume.vert","point_volume.frag","point_volume_resolve.frag","froxel_volume.comp")) { return }
     if ($TressFxOnly -and $Source -notin @('model_skinning.comp','tressfx.vert')) { return }
     if ($SpomOnly -and $Output -notlike '*spom*') { return }
     if ($WeatherOnly -and $Source -notin @('clouds.frag','fog.frag','scene_visibility.comp',
@@ -84,10 +86,13 @@ function Compile-Shader {
     }
     if ($spirvOpt -and ($Source -like 'editor_model*.frag' -or
             $Source -in @('spom_depth.frag', 'subsurface_blur.frag', 'octahedral_impostor.frag'))) {
-        & $spirvOpt -O $outputPath -o $outputPath
+        $optPath = "$outputPath.opt"
+        & $spirvOpt -O $outputPath -o $optPath
         if ($LASTEXITCODE -ne 0) {
+            if (Test-Path -LiteralPath $optPath) { Remove-Item -LiteralPath $optPath -Force }
             throw "spirv-opt failed for $Output"
         }
+        Move-Item -LiteralPath $optPath -Destination $outputPath -Force
     }
     if ($spirvVal) {
         & $spirvVal --target-env vulkan1.3 $outputPath
@@ -143,6 +148,8 @@ Compile-Shader -Source 'fog.frag' -Output 'fog_trace.frag.spv' -ExtraArguments @
 Compile-Shader -Source 'fog.frag' -Output 'fog_resolve.frag.spv' -ExtraArguments @('-DNANE_FOG_RESOLVE=1')
 Compile-Shader -Source 'clouds.frag' -Output 'cloud_trace.frag.spv' -ExtraArguments @('-DNANE_CLOUD_TRACE=1')
 Compile-Shader -Source 'clouds.frag' -Output 'cloud_resolve.frag.spv' -ExtraArguments @('-DNANE_CLOUD_RESOLVE=1')
+Compile-Shader -Source 'point_volume.frag' -Output 'point_volume_half.frag.spv' -ExtraArguments @('-DNANE_VOLUME_HALF_RES=1')
+Compile-Shader -Source 'point_volume.frag' -Output 'froxel_volume.frag.spv' -ExtraArguments @('-DNANE_FROXEL_VOLUME=1')
 foreach ($source in @('terrain.vert', 'terrain_aa.vert', 'scene.frag', 'scene_aa.frag')) {
     Compile-Shader -Source $source -Output ("snow_" + $source + ".spv") -ExtraArguments @('-DNANE_SNOW_SURFACE=1')
     if ($source.EndsWith('.frag')) {

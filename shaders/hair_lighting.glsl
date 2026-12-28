@@ -216,37 +216,22 @@ PbrLightingComponents evaluateHairSurfaceComponents(
     }
 
     // Punctual lights (clustered or looped)
-    const uint lightCount = min(lighting.localLightCounts.x, 4096u);
+    const uint lightCount = lighting.localLightCounts.x;
     if (lightCount > 0u)
     {
-        bool usedCluster = false;
-        if (lighting.localLightCounts.y == 2u)
+        uint first, listCount;
+        if (punctualClusterRange(worldPosition, first, listCount))
         {
-            const uvec2 dimensions = lighting.clusterDimensions.xy;
-            const vec2 uv = gl_FragCoord.xy * lighting.clusterViewport.zw;
-            const uvec2 tile = min(uvec2(uv * vec2(dimensions)), dimensions - 1u);
-            const float depth = cameraDepth(worldPosition);
-            const uint slice = punctualDepthSlice(depth);
-            const uint cluster = tile.x + dimensions.x * (tile.y + dimensions.y * slice);
-            const uint header = cluster * 2u;
-            const uint count = clusterData[header];
-            if (clusterData[header + 1u] == 0u)
+            for (uint entry = 0u; entry < listCount; ++entry)
             {
-                usedCluster = true;
-                const uint clusterCount = dimensions.x * dimensions.y * lighting.clusterDimensions.z;
-                const uint first = clusterCount * 2u + cluster * lighting.clusterDimensions.w;
-                const uint listCount = min(count, lighting.clusterDimensions.w);
-                for (uint entry = 0u; entry < listCount; ++entry)
-                {
-                    const PbrLightingComponents pHair = evaluateHairPunctualLight(
-                        clusterData[first + entry], clampedBaseColor, roughness, ao,
-                        fiberTangent, cylinderNormal, viewDirection, worldPosition, tanVar, shaftId);
-                    total.diffuse += pHair.diffuse;
-                    total.specular += pHair.specular;
-                }
+                const PbrLightingComponents pHair = evaluateHairPunctualLight(
+                    clusterData[first + entry], clampedBaseColor, roughness, ao,
+                    fiberTangent, cylinderNormal, viewDirection, worldPosition, tanVar, shaftId);
+                total.diffuse += pHair.diffuse;
+                total.specular += pHair.specular;
             }
         }
-        if (!usedCluster)
+        else
         {
             for (uint index = 0u; index < lightCount; ++index)
             {

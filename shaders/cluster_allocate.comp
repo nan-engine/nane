@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define LIGHTING_SET 0
+#include "lighting_common.glsl"
+#include "cluster_build.glsl"
+
+void main() {
+    const uint cell = gl_GlobalInvocationID.x;
+    // The first pass already wrote every index when no list grew long.
+    if (cell >= cellCount() || clusterData[statisticsBase()+2u] <= lighting.clusterDimensions.w) return;
+    const uint header = 2u * cell;
+    const uint count = clusterData[header];
+    if (count == 0u) return;
+    // When the entire load fits in the unused tail, move only the
+    // long lists. Otherwise reclaim the inline space for a dense grid.
+    // Zero pool words preserves legacy prefixes and marks long cells
+    // for full evaluation by readers that understand the selector.
+    const uint stride = lighting.clusterDimensions.w;
+    const uint reserved = stride * cellCount();
+    const bool keep = build.poolWords == 0u ||
+                      clusterData[statisticsBase()] + reserved <= build.poolWords;
+    if (keep && count <= stride) return;
+    uint offset = (keep ? reserved : 0u) + atomicAdd(clusterData[outputCounter()], count);
+    if (offset + count > build.poolWords) {
+        clusterData[header + 1u] = 1u;
+        atomicAdd(clusterData[statisticsBase() + 1u], 1u);
+        return;
+    }
+    // Count becomes the write cursor. The fill pass repeats the same
+    // sphere/cone tests for the same immutable light and camera data.
+    clusterData[header] = 0u;
+    clusterData[header + 1u] = poolBase() + offset;
+}

@@ -4,8 +4,10 @@
 #include "solar_day.hpp"
 #include "punctual_light.hpp"
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <glm/mat4x4.hpp>
 #include <glm/vec4.hpp>
 
@@ -66,6 +68,29 @@ inline constexpr unsigned gi_geometry_resolution = 128, gi_radiance_resolution =
 inline constexpr unsigned gi_bricks_axis = gi_geometry_resolution / gi_brick_size;
 inline constexpr unsigned gi_brick_count = gi_bricks_axis * gi_bricks_axis * gi_bricks_axis;
 inline constexpr unsigned gi_probe_resolution = gi_resolution / 2;
+// The radiance image starts before the probe grid. Include this apron
+// on every axis, including the side behind the camera (voxel_light.comp).
+inline constexpr float gi_radiance_apron = .5F * (gi_radiance_resolution - gi_resolution);
+struct GiLightBounds {
+    glm::vec3 low{}, high{};
+
+    explicit GiLightBounds(glm::vec4 grid) noexcept {
+        for (int i = 0; i < 3; ++i) {
+            // Keep a full guard cell and allow for loss of precision far
+            // from the world origin. The GPU still performs exact tile tests.
+            const float guard = grid.w + 4.F * std::numeric_limits<float>::epsilon() * std::abs(grid[i]);
+            low[i] = grid[i] - gi_radiance_apron * grid.w - guard;
+            high[i] = grid[i] + (gi_radiance_resolution - gi_radiance_apron) * grid.w + guard;
+        }
+    }
+
+    [[nodiscard]] bool intersects(glm::vec4 sphere) const noexcept {
+        for (int i = 0; i < 3; ++i) {
+            if (sphere[i] + sphere.w < low[i] || sphere[i] - sphere.w > high[i]) return false;
+        }
+        return true;
+    }
+};
 inline constexpr unsigned gi_probe_lobes = 7; // Six diffuse hemispheres and filtered leaf transmission.
 inline constexpr unsigned gi_max_triangles = 1'000'000;
 inline constexpr unsigned gi_triangle_cache_limit = 16'000'000;
@@ -117,7 +142,7 @@ struct alignas(16) LightingUniforms {
     glm::vec4 cluster_projection{};
     // xy: output extent, zw: inverse output extent.
     glm::vec4 cluster_viewport{};
-    // xyz: cluster dimensions, w: fixed per-cluster list capacity.
+    // xyz: cluster dimensions, w: inline entries per cell before shared spill.
     glm::uvec4 cluster_dimensions{};
     glm::vec4 cloud_layer{}; // base, thickness, coverage, density
     glm::vec4 cloud_wind_shadow{}; // advected world X/Z, shadow strength
@@ -139,7 +164,7 @@ struct alignas(16) LightingUniforms {
     StarSkyUniforms stars{};
     std::array<glm::vec4, gi_cascade_count> gi_grids{}; // Probe origin and cell size, zero until published.
     glm::vec4 snow_flakes{1.F, 1.F, 1.F, 0.F}; // Diameter scale, size spread, turbulence, reserved
-    glm::vec4 cluster_log{}; // log2 depth to slice scale, bias and inverse scale
+    glm::vec4 cluster_log{}; // log2 depth scale, bias, inverse scale and origin
 };
 static_assert(offsetof(LightingUniforms, snow_motion) == 1872);
 static_assert(offsetof(LightingUniforms, gi_focus) == 1072);

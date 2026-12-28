@@ -1,15 +1,18 @@
 #include "vulkan_renderer.hpp"
 #include "spot_shadow.hpp"
 #include "image_barrier.hpp"
+#include <SDL3/SDL_stdinc.h>
 #include <algorithm>
+#include <cstring>
 #include <iostream>
 
 namespace nane {
 
 struct SpotProjection {
     glm::vec4 lamp_inv_slope, axis;
-    explicit SpotProjection(const SpotShadowSet::Light& light) noexcept
-        : lamp_inv_slope(glm::vec3(light.position_range),1.F/light.slope), axis(light.axis,0.F) {}
+    explicit SpotProjection(const SpotShadowSet::Light& light, bool indirect = false) noexcept
+        : lamp_inv_slope(glm::vec3(light.position_range), 1.F / light.slope),
+          axis(light.axis, indirect ? 1.F : 0.F) {}
 
     void bind(VkCommandBuffer cmd, VkPipelineLayout layout) const noexcept {
         // A grazing receiver can span metres of axial depth in one texel.
@@ -20,11 +23,10 @@ struct SpotProjection {
     }
 };
 
-static VkImageMemoryBarrier2 make_layer_barrier(
+static VkImageMemoryBarrier2 make_depth_barrier(
     VkImage image, VkImageLayout old_layout, VkImageLayout new_layout,
     VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
-    VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access,
-    std::uint32_t base_layer, std::uint32_t layer_count = 1U) noexcept {
+    VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) noexcept {
     return VkImageMemoryBarrier2{
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
         .srcStageMask = src_stage,
@@ -40,10 +42,39 @@ static VkImageMemoryBarrier2 make_layer_barrier(
             .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
             .baseMipLevel = 0U,
             .levelCount = 1U,
-            .baseArrayLayer = base_layer,
-            .layerCount = layer_count,
+            .baseArrayLayer = 0U,
+            .layerCount = 1U,
         },
     };
+}
+
+static void buffer_barrier(
+    VkCommandBuffer cmd, VkBuffer buffer,
+    VkPipelineStageFlags2 src_stage, VkAccessFlags2 src_access,
+    VkPipelineStageFlags2 dst_stage, VkAccessFlags2 dst_access) noexcept {
+    const VkBufferMemoryBarrier2 b{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
+        .srcStageMask = src_stage,
+        .srcAccessMask = src_access,
+        .dstStageMask = dst_stage,
+        .dstAccessMask = dst_access,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .buffer = buffer,
+        .offset = 0U,
+        .size = VK_WHOLE_SIZE,
+    };
+    const VkDependencyInfo dep{
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+        .bufferMemoryBarrierCount = 1U,
+        .pBufferMemoryBarriers = &b,
+    };
+    vkCmdPipelineBarrier2(cmd, &dep);
+}
+
+static SpotCullTile make_cull_tile(const SpotShadowSet::Light& light, const SpotReceiver& receiver) noexcept {
+    return {light.position_range, glm::vec4(light.axis, light.slope),
+            glm::vec4(light.right, 0.F), glm::vec4(light.up, receiver.restricted ? 1.F : 0.F), receiver.planes};
 }
 
 bool SpotShadowFrame::overlaps(const Bounds& bounds) const noexcept {
@@ -53,95 +84,70 @@ bool SpotShadowFrame::overlaps(const Bounds& bounds) const noexcept {
 }
 
 void SpotShadowFrame::prepare_depth(VulkanContext& context, VkDescriptorSet lighting, unsigned edge,
-                                    VkFormat format) {
-    if (depth.width() == edge && depth.format() == format && allocated_layers >= spots.count) return;
+                                    VkFormat format, VkSampler cmp_sampler) {
+    if (depth.image() != VK_NULL_HANDLE && depth.width() == edge && depth.format() == format) return;
     depth_cache.initialized = false;
+    depth_initialized = false;
     static_caster_revision = 0;
-    layer_views.clear();
-    allocated_layers = spots.count;
-    // Keep both static and live depth arrays strictly SAMPLED | DEPTH_ATTACHMENT
-    // so AMD/NVIDIA drivers preserve TC-compatible HTILE/HiZ compression.
+    atlas_edge = edge;
     depth.create_render_target(context, edge, edge, format,
         VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-        VK_IMAGE_ASPECT_DEPTH_BIT, VK_FILTER_NEAREST, "Spot shadow depth", allocated_layers);
-    {
-        layer_views.resize(allocated_layers);
-        VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        view.image = depth.image();
-        view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        view.format = format;
-        for (unsigned layer = 0; layer < allocated_layers; ++layer) {
-            view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layer, 1};
-            VK_CHECK(vkCreateImageView(context.device(), &view, nullptr,
-                layer_views[layer].put(context.device(), vkDestroyImageView)));
-        }
-    }
+        VK_IMAGE_ASPECT_DEPTH_BIT, VK_FILTER_NEAREST, "Spot shadow 2D atlas");
     const VkDescriptorImageInfo sampled{depth.sampler(), depth.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lighting, 9, 0, 1,
-                                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &sampled};
-    vkUpdateDescriptorSets(context.device(), 1, &write, 0, nullptr);
+    const VkDescriptorImageInfo cmp{cmp_sampler, depth.view(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const std::array writes{
+        VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lighting, 9, 0, 1,
+                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &sampled},
+        VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, lighting, 11, 0, 1,
+                             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &cmp},
+    };
+    vkUpdateDescriptorSets(context.device(), static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
 }
 
-bool SpotShadowPipeline::prepare_static_depth(VulkanContext& context, unsigned edge, unsigned layers,
-                                              VkFormat format) {
+bool SpotShadowPipeline::prepare_static_depth(VulkanContext& context, unsigned edge, VkFormat format) {
     const VkDeviceSize texel_bytes = format == VK_FORMAT_D16_UNORM ? 2ULL : 4ULL;
-    const VkDeviceSize bytes = VkDeviceSize(edge) * VkDeviceSize(edge) * VkDeviceSize(layers) * texel_bytes;
+    const VkDeviceSize bytes = VkDeviceSize(edge) * VkDeviceSize(edge) * texel_bytes;
     const bool allowed = restore_pipeline.get() != VK_NULL_HANDLE &&
                          restore_descriptor_set != VK_NULL_HANDLE &&
-                         layers > 0 && format != VK_FORMAT_UNDEFINED &&
+                         edge >= spot_atlas_min_tile && format != VK_FORMAT_UNDEFINED &&
                          bytes <= max_allocation &&
                          (device_local_memory_bytes == 0 || bytes * 4ULL <= device_local_memory_bytes);
     if (!allowed) {
         if (static_depth.image() != VK_NULL_HANDLE) {
             VK_CHECK(vkDeviceWaitIdle(context.device()));
-            static_layer_views.clear();
             static_depth.destroy();
-            static_layer_layouts.clear();
-            static_allocated_layers = 0;
-            static_spots.count = 0;
-            static_scene_revision = 0;
-            static_caster_revision = 0;
+            static_atlas_edge = 0U;
+            static_depth_initialized = false;
+            static_slot_valid.fill(0U);
+            static_scene_revision = 0U;
+            static_caster_revision = 0U;
         }
         static_cache_ready = false;
         return false;
     }
     if (static_depth.image() != VK_NULL_HANDLE && static_depth.width() == edge &&
-        static_depth.format() == format && static_allocated_layers >= layers) {
+        static_depth.format() == format) {
         static_cache_ready = true;
         return true;
     }
     if (static_depth.image() != VK_NULL_HANDLE) {
         VK_CHECK(vkDeviceWaitIdle(context.device()));
-        static_layer_views.clear();
         static_depth.destroy();
     }
-    static_allocated_layers = layers;
+    static_atlas_edge = edge;
     static_depth.create_render_target(
         context, edge, edge, format,
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-        VK_IMAGE_ASPECT_DEPTH_BIT, VK_FILTER_NEAREST, "Spot shadow static depth", static_allocated_layers);
-    static_layer_views.resize(static_allocated_layers);
-    VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    view.image = static_depth.image();
-    view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-    view.format = format;
-    for (unsigned layer = 0; layer < static_allocated_layers; ++layer) {
-        view.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, layer, 1};
-        VK_CHECK(vkCreateImageView(context.device(), &view, nullptr,
-            static_layer_views[layer].put(context.device(), vkDestroyImageView)));
-    }
+        VK_IMAGE_ASPECT_DEPTH_BIT, VK_FILTER_NEAREST, "Spot shadow static 2D atlas");
     const VkDescriptorImageInfo sampled{static_depth.sampler(), static_depth.view(),
                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, restore_descriptor_set,
                                      0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &sampled};
     vkUpdateDescriptorSets(context.device(), 1, &write, 0, nullptr);
-    static_layer_layouts.assign(static_allocated_layers, VK_IMAGE_LAYOUT_UNDEFINED);
-    static_spots.count = 0;
-    static_scene_revision = 0;
-    static_caster_revision = 0;
-    static_parts_count = 0;
-    static_triangles_count = 0;
-    static_omitted_count = 0;
+    static_depth_initialized = false;
+    static_slot_valid.fill(0U);
+    static_scene_revision = 0U;
+    static_caster_revision = 0U;
     static_cache_ready = true;
     return true;
 }
@@ -154,6 +160,7 @@ void VulkanRenderer::create_spot_depth_pipeline() {
         constexpr auto required = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
         if ((caps.optimalTilingFeatures & required) == required) {
             p.depth_format = format;
+            p.depth_linear = (caps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0U;
             break;
         }
     }
@@ -162,20 +169,59 @@ void VulkanRenderer::create_spot_depth_pipeline() {
         return;
     }
     const auto device = context_->device();
+    const VkFilter cmp_filter = p.depth_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+    const VkSamplerCreateInfo cmp_info{
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = cmp_filter,
+        .minFilter = cmp_filter,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .compareEnable = VK_TRUE,
+        .compareOp = VK_COMPARE_OP_GREATER_OR_EQUAL,
+        .minLod = 0.0F,
+        .maxLod = 0.0F,
+    };
+    VK_CHECK(vkCreateSampler(device, &cmp_info, nullptr, p.cmp_sampler.put(device, vkDestroySampler)));
+    context_->set_debug_name(VK_OBJECT_TYPE_SAMPLER, handle_value(p.cmp_sampler.get()),
+                             "Spot shadow comparison sampler");
+
+    // Depth pipeline descriptor set: binding 0 = instances SSBO, binding 1 = compacted visible indices SSBO.
+    const std::array depth_bindings{
+        VkDescriptorSetLayoutBinding{0U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+    };
+    const VkDescriptorSetLayoutCreateInfo depth_set_info{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = static_cast<std::uint32_t>(depth_bindings.size()),
+        .pBindings = depth_bindings.data(),
+    };
+    VK_CHECK(vkCreateDescriptorSetLayout(device, &depth_set_info, nullptr,
+        p.depth_set_layout.put(device, vkDestroyDescriptorSetLayout)));
+    const VkDescriptorPoolSize depth_pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2U * max_frames_in_flight};
+    const VkDescriptorPoolCreateInfo depth_pool_info{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+        .maxSets = max_frames_in_flight,
+        .poolSizeCount = 1U,
+        .pPoolSizes = &depth_pool_size,
+    };
+    VK_CHECK(vkCreateDescriptorPool(device, &depth_pool_info, nullptr,
+        p.depth_descriptor_pool.put(device, vkDestroyDescriptorPool)));
+
+    const VkDescriptorSetLayout depth_set_layout_handle = p.depth_set_layout.get();
     const VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT, 0, sizeof(SpotProjection)};
-    const VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
-                                             0, nullptr, 1, &push};
+    const VkPipelineLayoutCreateInfo layout{
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0,
+        1U, &depth_set_layout_handle, 1U, &push};
     VK_CHECK(vkCreatePipelineLayout(device, &layout, nullptr, p.depth_layout.put(device, vkDestroyPipelineLayout)));
     const auto shader = load_shader("spot_shadow.vert.spv");
     const VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr,
         0, VK_SHADER_STAGE_VERTEX_BIT, shader.get(), "main", nullptr};
-    const VkVertexInputBindingDescription bindings[]{
-        {0, model_vertex_stride_, VK_VERTEX_INPUT_RATE_VERTEX}, {1, sizeof(RuntimeGpuInstance), VK_VERTEX_INPUT_RATE_INSTANCE}};
-    const VkVertexInputAttributeDescription attributes[]{
-        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, 0}, {1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0},
-        {2, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 16}, {3, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 32}};
+    const VkVertexInputBindingDescription binding{0U, model_vertex_stride_, VK_VERTEX_INPUT_RATE_VERTEX};
+    const VkVertexInputAttributeDescription attribute{0U, 0U, VK_FORMAT_R32G32B32_SFLOAT, 0U};
     const VkPipelineVertexInputStateCreateInfo vertices{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-        nullptr, 0, 2, bindings, 4, attributes};
+        nullptr, 0, 1U, &binding, 1U, &attribute};
     const VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
     const VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
@@ -211,9 +257,9 @@ void VulkanRenderer::create_spot_depth_pipeline() {
                                         p.depth_pipeline.put(device, vkDestroyPipeline)));
     context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(p.depth_pipeline.get()), "Raster lamp shadows");
 
-    // Fullscreen shader restore copies static depth into dirty rectangles inside
+    // Fullscreen shader restore copies static 2D atlas depth into dirty rectangles inside
     // the same DEPTH_ATTACHMENT pass, avoiding TRANSFER_* HTILE decompression.
-    const VkDescriptorSetLayoutBinding binding{
+    const VkDescriptorSetLayoutBinding restore_binding{
         .binding = 0,
         .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         .descriptorCount = 1,
@@ -222,7 +268,7 @@ void VulkanRenderer::create_spot_depth_pipeline() {
     const VkDescriptorSetLayoutCreateInfo set_layout_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
         .bindingCount = 1,
-        .pBindings = &binding,
+        .pBindings = &restore_binding,
     };
     VK_CHECK(vkCreateDescriptorSetLayout(device, &set_layout_info, nullptr,
         p.restore_set_layout.put(device, vkDestroyDescriptorSetLayout)));
@@ -244,13 +290,10 @@ void VulkanRenderer::create_spot_depth_pipeline() {
     };
     VK_CHECK(vkAllocateDescriptorSets(device, &alloc_info, &p.restore_descriptor_set));
 
-    const VkPushConstantRange restore_push{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(std::uint32_t)};
     const VkPipelineLayoutCreateInfo restore_layout_info{
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1,
         .pSetLayouts = &set_layout_handle,
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = &restore_push,
     };
     VK_CHECK(vkCreatePipelineLayout(device, &restore_layout_info, nullptr,
         p.restore_layout.put(device, vkDestroyPipelineLayout)));
@@ -286,6 +329,69 @@ void VulkanRenderer::create_spot_depth_pipeline() {
                                         p.restore_pipeline.put(device, vkDestroyPipeline)));
     context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(p.restore_pipeline.get()),
                              "Raster lamp static depth restore");
+
+    // Optional GPU culling compute pipeline for single-pass indirect spot atlas updates.
+    const auto& limits = context_->properties().limits;
+    const auto* cull_mode = SDL_getenv("NANE_SPOT_CULL");
+    const bool cull_supported =
+        (!cull_mode || std::strcmp(cull_mode, "cpu") != 0) &&
+        limits.maxDrawIndirectCount >= SpotShadowFrame::max_cull_metas &&
+        context_->indirect_count() && context_->indirect_first_instance() &&
+        limits.maxPerStageDescriptorStorageBuffers >= 7U &&
+        limits.maxDescriptorSetStorageBuffers >= 7U &&
+        limits.maxComputeWorkGroupInvocations >= 64U &&
+        limits.maxComputeWorkGroupSize[0] >= 64U &&
+        limits.maxComputeWorkGroupCount[0] >= SpotShadowFrame::max_cull_metas &&
+        limits.maxComputeWorkGroupCount[1] >= SpotShadowFrame::max_cull_tiles;
+    if (cull_supported) {
+        std::array<VkDescriptorSetLayoutBinding, 7> cull_bindings{};
+        for (std::uint32_t i = 0U; i < cull_bindings.size(); ++i) {
+            cull_bindings[i] = {
+                .binding = i,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .descriptorCount = 1U,
+                .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
+            };
+        }
+        const VkDescriptorSetLayoutCreateInfo cull_set_info{
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .bindingCount = static_cast<std::uint32_t>(cull_bindings.size()),
+            .pBindings = cull_bindings.data(),
+        };
+        VK_CHECK(vkCreateDescriptorSetLayout(device, &cull_set_info, nullptr,
+            p.cull_set_layout.put(device, vkDestroyDescriptorSetLayout)));
+        const VkDescriptorPoolSize cull_pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7U * max_frames_in_flight};
+        const VkDescriptorPoolCreateInfo cull_pool_info{
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+            .maxSets = max_frames_in_flight,
+            .poolSizeCount = 1U,
+            .pPoolSizes = &cull_pool_size,
+        };
+        VK_CHECK(vkCreateDescriptorPool(device, &cull_pool_info, nullptr,
+            p.cull_descriptor_pool.put(device, vkDestroyDescriptorPool)));
+        const VkDescriptorSetLayout cull_layout_handle = p.cull_set_layout.get();
+        const VkPushConstantRange cull_push{VK_SHADER_STAGE_COMPUTE_BIT, 0U, sizeof(std::uint32_t) * 5U};
+        const VkPipelineLayoutCreateInfo cull_layout_info{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+            .setLayoutCount = 1U,
+            .pSetLayouts = &cull_layout_handle,
+            .pushConstantRangeCount = 1U,
+            .pPushConstantRanges = &cull_push,
+        };
+        VK_CHECK(vkCreatePipelineLayout(device, &cull_layout_info, nullptr,
+            p.cull_layout.put(device, vkDestroyPipelineLayout)));
+        const auto cull_shader = load_shader("spot_visibility.comp.spv");
+        const VkComputePipelineCreateInfo cull_pipe_info{
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0U,
+                      VK_SHADER_STAGE_COMPUTE_BIT, cull_shader.get(), "main", nullptr},
+            .layout = p.cull_layout.get(),
+        };
+        VK_CHECK(vkCreateComputePipelines(device, pipeline_cache_, 1U, &cull_pipe_info, nullptr,
+            p.cull_pipeline.put(device, vkDestroyPipeline)));
+        context_->set_debug_name(VK_OBJECT_TYPE_PIPELINE, handle_value(p.cull_pipeline.get()),
+                                 "Spot shadow GPU culling");
+    }
 }
 
 void VulkanRenderer::create_spot_shadows() {
@@ -303,44 +409,138 @@ void VulkanRenderer::create_spot_shadows() {
             p.device_local_memory_bytes += memory_props.memoryHeaps[i].size;
         }
     }
-    p.dirty_rects.reserve(maximum_local_lights);
-    p.stale_layers.reserve(maximum_local_lights);
-    p.layer_barriers.reserve(64U);
-    p.static_raster_draws.reserve(SpotShadowFrame::max_parts);
-    p.layer_dynamic_draws.reserve(SpotShadowFrame::max_parts);
+    p.dirty_rects.reserve(max_spot_atlas_slots);
+    p.stale_layers.reserve(max_spot_atlas_slots);
+    p.reserve_scene(editor_model_draws_.size(), editor_scene_instances_.size());
+    p.draw_metas.reserve(SpotShadowFrame::max_cull_metas);
+    p.asset_buckets.reserve(SpotShadowFrame::max_cull_buckets);
+    p.cull_tile_scratch.reserve(max_spot_atlas_slots);
+    p.cull_slot_scratch.reserve(max_spot_atlas_slots);
     create_spot_depth_pipeline();
-    for (auto& frame : frames_) frame.spot_shadow = std::make_unique<SpotShadowFrame>();
+
+    constexpr auto host =
+        VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    const auto dev = context_->device();
+    for (auto& frame : frames_) {
+        frame.spot_shadow = std::make_unique<SpotShadowFrame>();
+        auto& sf = *frame.spot_shadow;
+        if (p.depth_set_layout.get() != VK_NULL_HANDLE) {
+            const VkDescriptorSetLayout dlayout = p.depth_set_layout.get();
+            const VkDescriptorSetAllocateInfo dalloc{
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = p.depth_descriptor_pool.get(),
+                .descriptorSetCount = 1U,
+                .pSetLayouts = &dlayout,
+            };
+            VK_CHECK(vkAllocateDescriptorSets(dev, &dalloc, &sf.depth_set));
+        }
+        sf.cull_visible.create(
+            *context_,
+            sizeof(std::uint32_t) * (1ULL + SpotShadowFrame::max_visible_indices),
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0U, "Spot shadow visible indices");
+        if (p.cull_pipeline.get() != VK_NULL_HANDLE) {
+            sf.cull_tiles.create(
+                *context_,
+                VkDeviceSize{SpotShadowFrame::max_cull_tile_uploads} * sizeof(SpotCullTile),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, host, "Spot shadow cull tiles");
+            sf.draw_meta_buffer.create(
+                *context_,
+                VkDeviceSize{SpotShadowFrame::max_cull_metas} * sizeof(SpotDrawMeta),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO, host, "Spot shadow draw metadata");
+            sf.cull_indirect.create(
+                *context_,
+                VkDeviceSize{SpotShadowFrame::max_cull_tiles} * SpotShadowFrame::max_cull_metas *
+                    sizeof(VkDrawIndexedIndirectCommand),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0U, "Spot shadow indirect commands");
+            sf.cull_counts.create(
+                *context_,
+                VkDeviceSize{SpotShadowFrame::max_cull_tiles} * SpotShadowFrame::max_cull_buckets *
+                    sizeof(std::uint32_t),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                    VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0U, "Spot shadow bucket counts");
+            const VkDescriptorSetLayout clayout = p.cull_set_layout.get();
+            const VkDescriptorSetAllocateInfo calloc_info{
+                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                .descriptorPool = p.cull_descriptor_pool.get(),
+                .descriptorSetCount = 1U,
+                .pSetLayouts = &clayout,
+            };
+            VK_CHECK(vkAllocateDescriptorSets(dev, &calloc_info, &sf.cull_set));
+        }
+    }
 }
 
 void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame, unsigned timestamp) {
     auto& f = *frame.spot_shadow;
     auto& p = *spot_shadow_;
-    const auto edge = f.depth.width();
+    const auto atlas_edge = f.depth.width();
+    const unsigned tile_count = f.tile_count;
     auto stamp = [&](unsigned i) {
         if (frame.timestamp_queries)
-            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.timestamp_queries, timestamp+i);
+            vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, frame.timestamp_queries, timestamp + i);
     };
     f.recorded = true;
-    const std::array<std::uint64_t, 4> versions{caster_revision_, runtime_transforms_.revision(),
+    if (!tile_count || !atlas_edge || !f.depth.image()) {
+        stamp(0);
+        stamp(1);
+        return;
+    }
+
+    // Bind per-frame instance buffer and compacted visible index buffer to spot depth descriptor set.
+    if (f.depth_set != VK_NULL_HANDLE &&
+        f.bound_instance_buffer != frame.scene_instance_buffer.handle()) {
+        const VkDescriptorBufferInfo inst_info{
+            frame.scene_instance_buffer.handle(), 0U, frame.scene_instance_buffer.size()};
+        const VkDescriptorBufferInfo vis_info{
+            f.cull_visible.handle(), 0U, f.cull_visible.size()};
+        const std::array writes{
+            VkWriteDescriptorSet{
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = f.depth_set,
+                .dstBinding = 0U,
+                .descriptorCount = 1U,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .pBufferInfo = &inst_info,
+            },
+            VkWriteDescriptorSet{
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = f.depth_set,
+                .dstBinding = 1U,
+                .descriptorCount = 1U,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .pBufferInfo = &vis_info,
+            },
+        };
+        vkUpdateDescriptorSets(context_->device(), static_cast<std::uint32_t>(writes.size()),
+                               writes.data(), 0U, nullptr);
+        f.bound_instance_buffer = frame.scene_instance_buffer.handle();
+        f.bound_source_buffer = VK_NULL_HANDLE;
+    }
+
+    const std::array<std::uint64_t, 4> versions{
+        caster_revision_, runtime_transforms_.revision(),
         skin_palette_revision_, skinned_draw_revision_};
     const bool split = p.static_cache_ready && p.restore_pipeline.get() != VK_NULL_HANDLE &&
                        p.static_depth.image() != VK_NULL_HANDLE &&
-                       p.static_depth.width() == edge && p.static_depth.format() == p.depth_format &&
-                       p.static_allocated_layers >= f.spots.count;
+                       p.static_depth.width() == atlas_edge && p.static_depth.format() == p.depth_format;
 
-    const auto same_lights_and_positions = [&] {
-        return f.spots.same_layers(f.depth_cache.previous) &&
-               std::equal(f.spots.lights.begin(), f.spots.lights.begin() + f.spots.count,
-                          f.depth_cache.previous.lights.begin(), [](const auto& a, const auto& b) {
-                              return a.same_projection(b);
-                          });
+    const auto same_lights_and_rects = [&] {
+        if (!f.spots.same_layers(f.depth_cache.previous) ||
+            tile_count != f.depth_cache.previous_tile_count) return false;
+        for (unsigned i = 0U; i < tile_count; ++i) {
+            if (!f.spots.lights[i].same_projection(f.depth_cache.previous.lights[i]) ||
+                !f.tiles[i].same_rect(f.depth_cache.previous_tiles[i]) ||
+                f.tiles[i].moving || f.depth_cache.previous_tiles[i].moving) return false;
+        }
+        return true;
     };
 
-    // same_layers deliberately ignores positions for logging. A depth cache
-    // hit additionally requires identical projections, scene and poses.
-    if (f.depth_cache.initialized && f.depth_cache.revision == gpu_scene_revision_ &&
-        (!split || f.static_caster_revision == caster_revision_) &&
-        f.versions == versions && same_lights_and_positions()) {
+    if (f.depth_initialized && f.depth_cache.initialized && f.depth_cache.revision == gpu_scene_revision_ &&
+        f.static_caster_revision == caster_revision_ &&
+        f.versions == versions && same_lights_and_rects()) {
         stamp(0);
         stamp(1);
         return;
@@ -363,372 +563,600 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
         }
     };
 
-    constexpr auto tests = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
-    if (split) {
-        if (p.partition_scene_revision != gpu_scene_revision_ ||
-            p.partition_caster_revision != caster_revision_ ||
-            p.partition_skinned_draw_revision != skinned_draw_revision_) {
-            p.static_draws.clear();
-            p.dynamic_draws.clear();
-            unsigned order = 0;
-            for (const auto index : shadow_model_draw_order_) {
-                ++order;
-                const auto& draw = editor_model_draws_[index];
-                const auto& asset = editor_model_assets_[draw.asset_index];
-                const auto& mesh = asset.submeshes[draw.submesh_index];
-                if (!asset.ready || !asset.vertex_count || draw.vertex_offset < 0 || !asset.index_buffer ||
-                    mesh.material.model == MaterialModel::strand_hair || mesh.material.model == MaterialModel::gpu_grass ||
-                    mesh.impostor_sphere.w < 0 || (draw.coverage & material_coverage_alpha_mask_bit)) continue;
-                if (draw.static_caster && !draw.uses_skinned_pool)
-                    p.static_draws.push_back({order, index});
-                else
-                    p.dynamic_draws.push_back({order, index});
+    // Rebuild static/dynamic partition and GPU draw-metadata buckets on scene/caster changes.
+    if (p.partition_scene_revision != gpu_scene_revision_ ||
+        p.partition_caster_revision != caster_revision_ ||
+        p.partition_skinned_draw_revision != skinned_draw_revision_) {
+        p.static_draws.clear();
+        p.dynamic_draws.clear();
+        p.draw_metas.clear();
+        p.asset_buckets.clear();
+        p.meta_valid = (p.cull_pipeline.get() != VK_NULL_HANDLE);
+
+        p.meta_instance_count = 0U;
+        const auto range_bounds = [&](unsigned first, unsigned count) {
+            auto lo = world_bounds_[first].center - world_bounds_[first].extent;
+            auto hi = world_bounds_[first].center + world_bounds_[first].extent;
+            for (unsigned i = 1; i < count; ++i) {
+                const auto& b = world_bounds_[first + i];
+                lo = glm::min(lo, b.center - b.extent);
+                hi = glm::max(hi, b.center + b.extent);
             }
-            p.partition_scene_revision = gpu_scene_revision_;
-            p.partition_caster_revision = caster_revision_;
-            p.partition_skinned_draw_revision = skinned_draw_revision_;
-        }
+            return Bounds{(lo + hi) * .5F, (hi - lo) * .5F};
+        };
 
-        const bool static_scene_changed =
-            p.static_scene_revision != gpu_scene_revision_ || p.static_caster_revision != caster_revision_;
-        p.stale_layers.resize(f.spots.count);
-        bool any_static_bake = false;
-        for (unsigned i = 0; i < f.spots.count; ++i) {
-            const bool stale = static_scene_changed || i >= p.static_spots.count ||
-                               p.static_layer_layouts[i] == VK_IMAGE_LAYOUT_UNDEFINED ||
-                               !f.spots.lights[i].same_projection(p.static_spots.lights[i]);
-            p.stale_layers[i] = stale ? 1U : 0U;
-            any_static_bake |= stale;
-        }
-
-        // Collect only dynamic/skinned casters (typically a few dozen draws).
-        unsigned dyn_parts = 0, dyn_triangles = 0, dyn_omitted = 0, deformed = 0;
-        for (const auto& entry : p.dynamic_draws) {
-            const auto& draw = editor_model_draws_[entry.draw_index];
+        unsigned order = 0;
+        for (const auto index : shadow_model_draw_order_) {
+            ++order;
+            const auto& draw = editor_model_draws_[index];
             const auto& asset = editor_model_assets_[draw.asset_index];
             const auto& mesh = asset.submeshes[draw.submesh_index];
-            const auto& vertices = draw.uses_skinned_pool ? skinned_vertex_pool_[skinning_pool_parity_] : asset.vertex_buffer;
+            if (!asset.ready || !asset.vertex_count || draw.vertex_offset < 0 || !asset.index_buffer ||
+                mesh.material.model == MaterialModel::strand_hair || mesh.material.model == MaterialModel::gpu_grass ||
+                mesh.impostor_sphere.w < 0 || (draw.coverage & material_coverage_alpha_mask_bit)) continue;
+            const bool is_static = draw.static_caster && !draw.uses_skinned_pool;
+            if (!is_static) {
+                p.dynamic_draws.push_back({order, index});
+                continue;
+            }
+            const auto& vertices = asset.vertex_buffer;
             if (!vertices || (VkDeviceSize(draw.vertex_offset) + asset.vertex_count) * model_vertex_stride_ > vertices.size())
                 continue;
-            const std::uint64_t pose = pose_revision_for(draw);
-            for (auto src = draw.first_instance; src < draw.first_instance + draw.instance_count; ++src) {
-                const auto& inst = editor_scene_instances_[src];
-                const auto id = scene_metadata_[src].id;
-                const auto m = id && runtime_transforms_.contains(id) ? runtime_transforms_.current(id)
-                    : TransformRows{inst.model_row_0, inst.model_row_1, inst.model_row_2};
-                const auto bounds = src < visibility_sources_.size()
-                    ? Bounds{glm::vec3(visibility_sources_[src].center), glm::vec3(visibility_sources_[src].extent)}
-                    : scene_metadata_[src].local_bounds;
-                const Bounds caster = transform_bounds(bounds, m.x, m.y, m.z);
-                if (!f.overlaps(caster)) continue;
-                unsigned first = 0, count = 0;
-                select_lod_range(draw, mesh, first, count);
-                if (!count || (VkDeviceSize(first) + count) * 4 > asset.index_buffer.size() ||
-                    dyn_parts >= f.max_parts || count / 3 > f.max_triangles - dyn_triangles) {
-                    ++dyn_omitted;
-                    continue;
+            unsigned first = 0, count = 0;
+            select_lod_range(draw, mesh, first, count);
+            if (!count || (VkDeviceSize(first) + count) * 4ULL > asset.index_buffer.size()) continue;
+
+            // CPU and GPU use the same ranges. Keep all static geometry, including when
+            // a moving light is the only tile being redrawn in this frame.
+            for (unsigned offset = 0U; offset < draw.instance_count; offset += 64U) {
+                const unsigned n = std::min(64U, draw.instance_count - offset);
+                const unsigned src = draw.first_instance + offset;
+                p.static_draws.push_back({range_bounds(src, n), index, src, n, first, count});
+                if (p.draw_metas.size() == SpotShadowFrame::max_cull_metas) p.meta_valid = false;
+                if (!p.meta_valid) continue;
+                p.meta_instance_count += n;
+                p.draw_metas.push_back({
+                    .first_instance = src, .instance_count = n,
+                    .first_index = first, .index_count = count, .vertex_offset = draw.vertex_offset,
+                    .bucket_index = draw.asset_index,
+                    .bucket_cmd_base = static_cast<unsigned>(p.static_draws.size() - 1U),
+                });
+            }
+        }
+        if (p.meta_valid) {
+            // Temporarily use the two bucket fields as the asset and range indices.
+            // Only static ranges go through compaction. Dynamic bounds are already
+            // needed on the CPU for dirty rectangles, including the old footprint.
+            std::sort(p.draw_metas.begin(), p.draw_metas.end(), [](const auto& a, const auto& b) {
+                return a.bucket_index < b.bucket_index ||
+                    (a.bucket_index == b.bucket_index && a.first_instance < b.first_instance);
+            });
+            unsigned key = 0U;
+            for (unsigned i = 0; i < p.draw_metas.size(); ++i) {
+                auto& m = p.draw_metas[i];
+                const auto& bounds = p.static_draws[m.bucket_cmd_base].bounds;
+                if (!i || key != m.bucket_index) {
+                    key = m.bucket_index;
+                    const auto& asset = editor_model_assets_[key];
+                    p.asset_buckets.push_back({asset.vertex_buffer.handle(), asset.index_buffer.handle(), i, 0U, bounds});
+                } else {
+                    auto& old = p.asset_buckets.back().static_bounds;
+                    const auto lo = glm::min(bounds.center - bounds.extent, old.center - old.extent);
+                    const auto hi = glm::max(bounds.center + bounds.extent, old.center + old.extent);
+                    old = {(lo + hi) * .5F, (hi - lo) * .5F};
                 }
-                p.casters[dyn_parts] = {entry.order, src, entry.draw_index, first, count, draw.vertex_offset,
-                                        pose, caster, {m.x, m.y, m.z}};
-                p.raster_draws[dyn_parts] = {vertices.handle(), asset.index_buffer.handle(), first, count,
-                                             caster, draw.vertex_offset, src, false};
-                if (draw.uses_skinned_pool) ++deformed;
-                ++dyn_parts;
-                dyn_triangles += count / 3;
+                auto& bucket = p.asset_buckets.back();
+                m.bucket_index = static_cast<unsigned>(p.asset_buckets.size() - 1U);
+                m.bucket_cmd_base = bucket.cmd_base;
+                ++bucket.max_cmds;
             }
         }
+        p.partition_scene_revision = gpu_scene_revision_;
+        p.partition_caster_revision = caster_revision_;
+        p.partition_skinned_draw_revision = skinned_draw_revision_;
+        ++p.meta_scene_revision;
+    }
 
-        const bool force_full_reset = f.static_caster_revision != caster_revision_;
-        const auto prior_layout = f.depth_cache.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                                            : VK_IMAGE_LAYOUT_UNDEFINED;
-        p.dirty_rects.resize(f.spots.count);
-        f.depth_cache.update(f.spots, edge, gpu_scene_revision_, std::span(p.casters).first(dyn_parts),
-                             std::span(p.dirty_rects).first(f.spots.count), force_full_reset);
-        f.static_caster_revision = caster_revision_;
-        f.versions = versions;
+    const bool use_gpu_cull =
+        p.meta_valid && !p.draw_metas.empty() && !p.asset_buckets.empty() &&
+        gpu_visibility_active() && !gpu_visibility_bypassed_ &&
+        frame.visibility.metadata.handle() != VK_NULL_HANDLE &&
+        f.cull_set != VK_NULL_HANDLE &&
+        context_->indirect_count() && context_->indirect_first_instance() &&
+        p.cull_pipeline.get() != VK_NULL_HANDLE;
 
-        bool any_dirty_rect = false;
-        for (unsigned i = 0; i < f.spots.count; ++i) {
-            if (!p.dirty_rects[i].empty()) { any_dirty_rect = true; break; }
+    // All instances may intersect every tile. Bound the dispatch before compaction
+    // so no visible indices or indirect commands can disappear under heavy overlap.
+    const unsigned batch_limit = use_gpu_cull
+        ? std::min(SpotShadowFrame::max_cull_tiles, SpotShadowFrame::max_visible_indices / p.meta_instance_count)
+        : max_spot_atlas_slots;
+    unsigned cull_tile_cursor = 0U;
+    bool cull_dispatched_before = false;
+    const auto dispatch_gpu_cull = [&](std::span<const SpotCullTile> tiles_span) {
+        const auto batch_tiles = static_cast<std::uint32_t>(tiles_span.size());
+        const auto meta_count = static_cast<std::uint32_t>(p.draw_metas.size());
+        const auto bucket_count = static_cast<std::uint32_t>(p.asset_buckets.size());
+        if (f.uploaded_meta_revision != p.meta_scene_revision) {
+            f.draw_meta_buffer.write(std::as_bytes(std::span{p.draw_metas}));
+            f.uploaded_meta_revision = p.meta_scene_revision;
         }
-
-        if (!any_static_bake && !any_dirty_rect) {
-            if (!p.reported_spots.same_layers(f.spots) || p.reported_size != edge) {
-                std::clog << "Raster spots " << f.spots.count << " layers";
-                for (unsigned i = 0; i < f.spots.count; ++i) std::clog << " " << f.spots.lights[i].index;
-                std::clog << " size " << edge << " parts " << (p.static_parts_count + dyn_parts)
-                          << " static " << p.static_parts_count << " dynamic " << dyn_parts
-                          << " skinned " << deformed
-                          << " triangles " << (p.static_triangles_count + dyn_triangles)
-                          << " omitted " << (p.static_omitted_count + dyn_omitted) << '\n';
-                p.reported_spots.assign(f.spots);
-                p.reported_size = edge;
-            }
-            stamp(0);
-            stamp(1);
-            return;
-        }
-
-        stamp(0);
-
-        const VkViewport viewport{0, 0, float(edge), float(edge), 0, 1};
-        const VkBuffer transforms = frame.scene_instance_buffer.handle();
-        constexpr VkDeviceSize base = 0;
-
-        if (any_static_bake) {
-            p.static_raster_draws.clear();
-            unsigned static_triangles = 0, static_omitted = 0;
-            const auto overlaps_stale = [&](const Bounds& bounds) noexcept {
-                for (unsigned i = 0; i < f.spots.count; ++i)
-                    if (p.stale_layers[i] && intersects_spot(f.spots.lights[i], bounds)) return true;
-                return false;
+        if (f.bound_source_buffer != frame.visibility.metadata.handle()) {
+            const std::array buffers{
+                VkDescriptorBufferInfo{frame.scene_instance_buffer.handle(), 0U, frame.scene_instance_buffer.size()},
+                VkDescriptorBufferInfo{frame.visibility.metadata.handle(), 0U, frame.visibility.metadata.size()},
+                VkDescriptorBufferInfo{f.cull_tiles.handle(), 0U, f.cull_tiles.size()},
+                VkDescriptorBufferInfo{f.draw_meta_buffer.handle(), 0U, f.draw_meta_buffer.size()},
+                VkDescriptorBufferInfo{f.cull_visible.handle(), 0U, f.cull_visible.size()},
+                VkDescriptorBufferInfo{f.cull_indirect.handle(), 0U, f.cull_indirect.size()},
+                VkDescriptorBufferInfo{f.cull_counts.handle(), 0U, f.cull_counts.size()},
             };
-            for (const auto& entry : p.static_draws) {
-                const auto& draw = editor_model_draws_[entry.draw_index];
-                const auto& asset = editor_model_assets_[draw.asset_index];
-                const auto& mesh = asset.submeshes[draw.submesh_index];
-                const auto& vertices = asset.vertex_buffer;
-                if (!vertices || (VkDeviceSize(draw.vertex_offset) + asset.vertex_count) * model_vertex_stride_ > vertices.size())
-                    continue;
-                for (auto src = draw.first_instance; src < draw.first_instance + draw.instance_count; ++src) {
-                    const Bounds caster = world_bounds_[src];
-                    if (!overlaps_stale(caster)) continue;
-                    unsigned first = 0, count = 0;
-                    select_lod_range(draw, mesh, first, count);
-                    if (!count || (VkDeviceSize(first) + count) * 4 > asset.index_buffer.size() ||
-                        p.static_raster_draws.size() >= f.max_parts ||
-                        count / 3 > f.max_triangles - static_triangles) {
-                        ++static_omitted;
-                        continue;
-                    }
-                    const auto& inst = editor_scene_instances_[src];
-                    const auto id = scene_metadata_[src].id;
-                    const auto m = id && runtime_transforms_.contains(id) ? runtime_transforms_.current(id)
-                        : TransformRows{inst.model_row_0, inst.model_row_1, inst.model_row_2};
-                    const bool closed = mesh.closed_shadow_shell &&
-                        !(draw.coverage & material_coverage_two_sided_bit) &&
-                        first == mesh.first_index && count == mesh.index_count &&
-                        glm::dot(glm::vec3(m.x), glm::cross(glm::vec3(m.y), glm::vec3(m.z))) > 0.F;
-                    p.static_raster_draws.push_back({vertices.handle(), asset.index_buffer.handle(),
-                                                     first, count, caster, draw.vertex_offset, src, closed});
-                    static_triangles += count / 3;
-                }
+            std::array<VkWriteDescriptorSet, 7> writes{};
+            for (std::uint32_t i = 0U; i < writes.size(); ++i) {
+                writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, f.cull_set, i, 0U, 1U,
+                             VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &buffers[i], nullptr};
             }
-            p.static_parts_count = static_cast<unsigned>(p.static_raster_draws.size());
-            p.static_triangles_count = static_triangles;
-            p.static_omitted_count = static_omitted;
+            vkUpdateDescriptorSets(context_->device(), static_cast<std::uint32_t>(writes.size()),
+                                   writes.data(), 0U, nullptr);
+            f.bound_source_buffer = frame.visibility.metadata.handle();
+        }
+        const unsigned tile_base = cull_tile_cursor;
+        f.cull_tiles.write(std::as_bytes(tiles_span),
+                           VkDeviceSize{tile_base} * sizeof(SpotCullTile));
+        cull_tile_cursor += batch_tiles;
+        if (cull_dispatched_before) {
+            constexpr auto compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            constexpr auto written = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+            buffer_barrier(cmd, f.cull_visible.handle(),
+                           compute | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, written | VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
+                           VK_PIPELINE_STAGE_2_TRANSFER_BIT | compute, VK_ACCESS_2_TRANSFER_WRITE_BIT | written);
+            buffer_barrier(cmd, f.cull_counts.handle(),
+                           compute | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, written | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                           VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
+            buffer_barrier(cmd, f.cull_indirect.handle(),
+                           compute | VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, written | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT,
+                           compute, written);
+        }
+        cull_dispatched_before = true;
+        vkCmdFillBuffer(cmd, f.cull_visible.handle(), 0U, sizeof(std::uint32_t), 0U);
+        vkCmdFillBuffer(cmd, f.cull_counts.handle(), 0U,
+                        VkDeviceSize{batch_tiles} * bucket_count * sizeof(std::uint32_t), 0U);
+        buffer_barrier(cmd, f.cull_visible.handle(),
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        buffer_barrier(cmd, f.cull_counts.handle(),
+                       VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                       VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.cull_pipeline.get());
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, p.cull_layout.get(),
+                                0U, 1U, &f.cull_set, 0U, nullptr);
+        const std::array<std::uint32_t, 5> push_counts{
+            meta_count, batch_tiles, bucket_count, SpotShadowFrame::max_visible_indices, tile_base};
+        vkCmdPushConstants(cmd, p.cull_layout.get(), VK_SHADER_STAGE_COMPUTE_BIT,
+                           0U, sizeof(push_counts), push_counts.data());
+        vkCmdDispatch(cmd, meta_count, batch_tiles, 1U);
+        buffer_barrier(cmd, f.cull_visible.handle(),
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
+        buffer_barrier(cmd, f.cull_indirect.handle(),
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+        buffer_barrier(cmd, f.cull_counts.handle(),
+                       VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                       VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT, VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
+    };
 
-            p.layer_barriers.clear();
-            for (unsigned i = 0; i < f.spots.count; ++i) {
-                if (!p.stale_layers[i]) continue;
-                const bool was_valid = p.static_layer_layouts[i] != VK_IMAGE_LAYOUT_UNDEFINED;
-                p.layer_barriers.push_back(make_layer_barrier(
-                    p.static_depth.image(), p.static_layer_layouts[i], VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                    was_valid ? VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT : VK_PIPELINE_STAGE_2_NONE,
-                    was_valid ? VK_ACCESS_2_SHADER_SAMPLED_READ_BIT : VK_ACCESS_2_NONE,
-                    tests,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                    i));
+    const auto draw_indirect_for_tile = [&](const SpotShadowSet::Light& lamp, const SpotReceiver& receiver,
+                                            std::uint32_t batch_tile_idx) {
+        const auto meta_count = static_cast<std::uint32_t>(p.draw_metas.size());
+        const auto bucket_count = static_cast<std::uint32_t>(p.asset_buckets.size());
+        const VkDeviceSize cmd_base_tile =
+            VkDeviceSize{batch_tile_idx} * meta_count * sizeof(VkDrawIndexedIndirectCommand);
+        const VkDeviceSize count_base_tile =
+            VkDeviceSize{batch_tile_idx} * bucket_count * sizeof(std::uint32_t);
+        VkBuffer last_vb = VK_NULL_HANDLE;
+        VkBuffer last_ib = VK_NULL_HANDLE;
+        for (std::uint32_t b = 0U; b < bucket_count; ++b) {
+            const auto& bucket = p.asset_buckets[b];
+            if (!intersects_spot(lamp, bucket.static_bounds) ||
+                !receiver.accepts(bucket.static_bounds, glm::vec3(lamp.position_range))) continue;
+            const VkBuffer vb = bucket.vertex;
+            if (vb != last_vb) {
+                last_vb = vb;
+                constexpr VkDeviceSize zero = 0U;
+                vkCmdBindVertexBuffers(cmd, 0U, 1U, &last_vb, &zero);
             }
-            if (!p.layer_barriers.empty()) {
-                const VkDependencyInfo dep{
-                    .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                    .imageMemoryBarrierCount = static_cast<std::uint32_t>(p.layer_barriers.size()),
-                    .pImageMemoryBarriers = p.layer_barriers.data(),
-                };
-                vkCmdPipelineBarrier2(cmd, &dep);
+            if (bucket.index != last_ib) {
+                last_ib = bucket.index;
+                vkCmdBindIndexBuffer(cmd, last_ib, 0U, VK_INDEX_TYPE_UINT32);
             }
+            vkCmdDrawIndexedIndirectCount(
+                cmd,
+                f.cull_indirect.handle(),
+                cmd_base_tile + VkDeviceSize{bucket.cmd_base} * sizeof(VkDrawIndexedIndirectCommand),
+                f.cull_counts.handle(),
+                count_base_tile + VkDeviceSize{b} * sizeof(std::uint32_t),
+                bucket.max_cmds,
+                sizeof(VkDrawIndexedIndirectCommand));
+        }
+    };
+
+    constexpr auto tests =
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+
+    const bool static_scene_changed =
+        !p.static_depth_initialized || p.static_scene_revision != gpu_scene_revision_ ||
+        p.static_caster_revision != caster_revision_;
+    if (split && static_scene_changed) {
+        p.static_slot_valid.fill(0U);
+    }
+
+    // Track which stationary tiles need a static bake. Moving tiles bypass static_depth completely.
+    p.stale_layers.assign(tile_count, 0U);
+    bool any_static_bake = false;
+    if (split) {
+        std::fill(p.static_slot_valid.begin() + tile_count, p.static_slot_valid.end(), std::uint8_t{0});
+        for (unsigned i = 0U; i < tile_count; ++i) {
+            const auto& tile = f.tiles[i];
+            if (tile.moving) {
+                p.static_slot_valid[i] = 0U;
+                continue;
+            }
+            const bool stale = !p.static_slot_valid[i] ||
+                               !f.spots.lights[i].same_projection(p.static_lights[i]) ||
+                               !tile.same_rect(p.static_tiles[i]);
+            if (stale) {
+                p.stale_layers[i] = 1U;
+                any_static_bake = true;
+            }
+        }
+    }
+
+    // Reuse the dynamic caster list for dirty rectangles and direct instanced draws.
+    p.raster_draws.clear();
+    p.casters.clear();
+    for (const auto& entry : p.dynamic_draws) {
+        const auto& draw = editor_model_draws_[entry.draw_index];
+        const auto& asset = editor_model_assets_[draw.asset_index];
+        const auto& mesh = asset.submeshes[draw.submesh_index];
+        const auto& vertices = draw.uses_skinned_pool ? skinned_vertex_pool_[skinning_pool_parity_] : asset.vertex_buffer;
+        if (!vertices || (VkDeviceSize(draw.vertex_offset) + asset.vertex_count) * model_vertex_stride_ > vertices.size())
+            continue;
+        unsigned first = 0, count = 0;
+        select_lod_range(draw, mesh, first, count);
+        if (!count || (VkDeviceSize(first) + count) * 4 > asset.index_buffer.size()) continue;
+        const std::uint64_t pose = pose_revision_for(draw);
+        for (auto src = draw.first_instance; src < draw.first_instance + draw.instance_count; ++src) {
+            const auto& inst = editor_scene_instances_[src];
+            const auto id = scene_metadata_[src].id;
+            const auto m = id && runtime_transforms_.contains(id) ? runtime_transforms_.current(id)
+                : TransformRows{inst.model_row_0, inst.model_row_1, inst.model_row_2};
+            const auto bounds = src < visibility_sources_.size()
+                ? Bounds{glm::vec3(visibility_sources_[src].center), glm::vec3(visibility_sources_[src].extent)}
+                : scene_metadata_[src].local_bounds;
+            const Bounds caster = transform_bounds(bounds, m.x, m.y, m.z);
+            if (!f.overlaps(caster)) continue;
+            p.casters.push_back({entry.order, src, entry.draw_index, first, count, draw.vertex_offset,
+                                 pose, caster, {m.x, m.y, m.z}});
+            p.raster_draws.push_back({vertices.handle(), asset.index_buffer.handle(), first, count,
+                                      caster, draw.vertex_offset, src});
+        }
+    }
+
+    const auto dyn_parts = static_cast<unsigned>(p.casters.size());
+    const bool force_full_reset = !f.depth_initialized || f.static_caster_revision != caster_revision_;
+    p.dirty_rects.resize(tile_count);
+    f.depth_cache.update_atlas(
+        f.spots, std::span(f.tiles).first(tile_count), gpu_scene_revision_,
+        std::span(p.casters).first(dyn_parts), std::span(p.dirty_rects).first(tile_count),
+        force_full_reset);
+    f.static_caster_revision = caster_revision_;
+    f.versions = versions;
+
+    // Stationary tiles whose static snapshot just baked must also restore + apply dynamic casters.
+    bool any_live_dirty = false;
+    for (unsigned i = 0U; i < tile_count; ++i) {
+        if (split && p.stale_layers[i]) {
+            p.dirty_rects[i].set_full(f.tiles[i].size);
+        }
+        auto& receiver = p.receivers[i];
+        receiver = {};
+        if (f.tiles[i].moving && f.depth_initialized) {
+            receiver = spot_receiver(f.spots.lights[i], f.tiles[i].size, lighting_uniforms_.camera_view,
+                                     glm::vec2(lighting_uniforms_.cluster_projection),
+                                     {lighting_uniforms_.cluster_viewport.z, lighting_uniforms_.cluster_viewport.w});
+            p.dirty_rects[i].clear();
+            p.dirty_rects[i].include(receiver.region);
+        } else if (!split && !p.dirty_rects[i].empty()) {
+            p.dirty_rects[i].set_full(f.tiles[i].size);
+        }
+        if (!p.dirty_rects[i].empty()) any_live_dirty = true;
+    }
+
+    if (!any_static_bake && !any_live_dirty) {
+        stamp(0);
+        stamp(1);
+        return;
+    }
+
+    stamp(0);
+
+    const auto draw_static = [&](const SpotShadowSet::Light& lamp, const SpotReceiver& receiver) {
+        VkBuffer last_vertex{}, last_index{};
+        for (const auto& range : p.static_draws) {
+            if (!intersects_spot(lamp, range.bounds) ||
+                !receiver.accepts(range.bounds, glm::vec3(lamp.position_range))) continue;
+            const auto& draw = editor_model_draws_[range.draw_index];
+            const auto& asset = editor_model_assets_[draw.asset_index];
+            unsigned instances = 0U;
+            const auto flush = [&](unsigned end) {
+                if (!instances) return;
+                if (last_vertex != asset.vertex_buffer.handle()) {
+                    constexpr VkDeviceSize zero = 0;
+                    last_vertex = asset.vertex_buffer.handle();
+                    vkCmdBindVertexBuffers(cmd, 0, 1, &last_vertex, &zero);
+                }
+                if (last_index != asset.index_buffer.handle()) {
+                    last_index = asset.index_buffer.handle();
+                    vkCmdBindIndexBuffer(cmd, last_index, 0, VK_INDEX_TYPE_UINT32);
+                }
+                vkCmdDrawIndexed(cmd, range.index_count, instances, range.first_index, draw.vertex_offset, end - instances);
+                instances = 0;
+            };
+            const unsigned end = range.first_instance + range.instance_count;
+            for (unsigned src = range.first_instance; src < end; ++src) {
+                if (range.instance_count == 1U || (intersects_spot(lamp, world_bounds_[src]) &&
+                    receiver.accepts(world_bounds_[src], glm::vec3(lamp.position_range)))) ++instances;
+                else flush(src);
+            }
+            flush(end);
+        }
+    };
+
+    // 1. Single-pass Static 2D Atlas Bake for newly stale stationary tiles only.
+    if (split && any_static_bake) {
+        p.cull_tile_scratch.clear();
+        p.cull_slot_scratch.clear();
+        for (unsigned i = 0U; i < tile_count; ++i) {
+            if (!p.stale_layers[i]) continue;
+            p.cull_slot_scratch.push_back(i);
+            p.cull_tile_scratch.push_back(make_cull_tile(f.spots.lights[i], p.receivers[i]));
+        }
+        const auto total_static = static_cast<unsigned>(p.cull_slot_scratch.size());
+        bool first_static = !p.static_depth_initialized;
+        for (unsigned batch_start = 0U; batch_start < total_static; batch_start += batch_limit) {
+            const unsigned batch_count = std::min(batch_limit, total_static - batch_start);
+            if (use_gpu_cull) {
+                dispatch_gpu_cull(std::span(p.cull_tile_scratch).subspan(batch_start, batch_count));
+            }
+            const auto static_barrier_in = make_depth_barrier(
+                p.static_depth.image(),
+                first_static ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                first_static ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                first_static ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+                tests,
+                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+            const VkDependencyInfo dep_in{
+                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                .imageMemoryBarrierCount = 1U,
+                .pImageMemoryBarriers = &static_barrier_in,
+            };
+            vkCmdPipelineBarrier2(cmd, &dep_in);
 
             VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+            attachment.imageView = p.static_depth.view();
             attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-            attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            attachment.loadOp = first_static ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
             attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
             attachment.clearValue.depthStencil = {0.F, 0};
             VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-            rendering.renderArea = {{0, 0}, {edge, edge}};
+            rendering.renderArea = {{0, 0}, {atlas_edge, atlas_edge}};
             rendering.layerCount = 1;
             rendering.pDepthAttachment = &attachment;
 
+            vkCmdBeginRendering(cmd, &rendering);
             vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.depth_pipeline.get());
-            vkCmdSetViewport(cmd, 0, 1, &viewport);
-            vkCmdSetScissor(cmd, 0, 1, &rendering.renderArea);
-            vkCmdBindVertexBuffers(cmd, 1, 1, &transforms, &base);
-            VkBuffer last_vertex{}, last_index{};
-            VkCullModeFlags last_cull = ~0U;
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.depth_layout.get(),
+                                    0U, 1U, &f.depth_set, 0U, nullptr);
+            vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
 
-            for (unsigned i = 0; i < f.spots.count; ++i) {
-                if (!p.stale_layers[i]) continue;
-                attachment.imageView = p.static_layer_views[i].get();
-                vkCmdBeginRendering(cmd, &rendering);
-                const auto& lamp = f.spots.lights[i];
-                SpotProjection(lamp).bind(cmd, p.depth_layout.get());
-                unsigned first = 0, count = 0, source = 0, instances = 0;
-                int vertex_offset = 0;
-                const auto flush = [&] {
-                    if (instances) vkCmdDrawIndexed(cmd, count, instances, first, vertex_offset, source);
-                    instances = 0;
-                };
-                for (const auto& draw : p.static_raster_draws) {
-                    if (!intersects_spot(lamp, draw.bounds)) continue;
-                    const VkCullModeFlags cull = draw.closed &&
-                        glm::dot(lamp.axis,draw.bounds.center-glm::vec3(lamp.position_range)) >
-                            glm::dot(glm::abs(lamp.axis),draw.bounds.extent) + .04F
-                        ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
-                    if (instances && last_cull == cull && last_vertex == draw.vertex && last_index == draw.index &&
-                        first == draw.first && count == draw.count && vertex_offset == draw.offset && source + instances == draw.source) {
-                        ++instances;
-                        continue;
-                    }
-                    flush();
-                    if (last_cull != cull) { vkCmdSetCullMode(cmd, cull); last_cull = cull; }
-                    if (draw.vertex != last_vertex) {
-                        last_vertex = draw.vertex;
-                        constexpr VkDeviceSize zero = 0;
-                        vkCmdBindVertexBuffers(cmd, 0, 1, &last_vertex, &zero);
-                    }
-                    if (draw.index != last_index) {
-                        last_index = draw.index;
-                        vkCmdBindIndexBuffer(cmd, last_index, 0, VK_INDEX_TYPE_UINT32);
-                    }
-                    first = draw.first;
-                    count = draw.count;
-                    vertex_offset = draw.offset;
-                    source = draw.source;
-                    instances = 1;
+            for (unsigned b = 0U; b < batch_count; ++b) {
+                const unsigned slot = p.cull_slot_scratch[batch_start + b];
+                const auto& tile = f.tiles[slot];
+                const auto& lamp = f.spots.lights[slot];
+                const VkRect2D tile_rect{{tile.x, tile.y}, {tile.size, tile.size}};
+                if (!first_static) {
+                    const VkClearAttachment clear{
+                        .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                        .colorAttachment = 0U,
+                        .clearValue = {.depthStencil = {0.F, 0U}},
+                    };
+                    const VkClearRect clear_rect{tile_rect, 0U, 1U};
+                    vkCmdClearAttachments(cmd, 1U, &clear, 1U, &clear_rect);
                 }
-                flush();
-                vkCmdEndRendering(cmd);
+                const VkViewport vp{float(tile.x), float(tile.y), float(tile.size), float(tile.size), 0.F, 1.F};
+                vkCmdSetViewport(cmd, 0U, 1U, &vp);
+                vkCmdSetScissor(cmd, 0U, 1U, &tile_rect);
+                SpotProjection(lamp, use_gpu_cull).bind(cmd, p.depth_layout.get());
+                if (use_gpu_cull) {
+                    draw_indirect_for_tile(lamp, p.receivers[slot], b);
+                } else {
+                    draw_static(lamp, p.receivers[slot]);
+                }
             }
+            vkCmdEndRendering(cmd);
 
-            p.layer_barriers.clear();
-            for (unsigned i = 0; i < f.spots.count; ++i) {
-                if (!p.stale_layers[i]) continue;
-                p.layer_barriers.push_back(make_layer_barrier(
-                    p.static_depth.image(), VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, tests,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, i));
-                p.static_layer_layouts[i] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            }
-            for (unsigned j = f.spots.count; j < p.static_allocated_layers; ++j) {
-                if (p.static_layer_layouts[j] != VK_IMAGE_LAYOUT_UNDEFINED) continue;
-                p.layer_barriers.push_back(make_layer_barrier(
-                    p.static_depth.image(), VK_IMAGE_LAYOUT_UNDEFINED,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE,
-                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT, j));
-                p.static_layer_layouts[j] = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            }
-            if (!p.layer_barriers.empty()) {
-                const VkDependencyInfo dep{
-                    .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                    .imageMemoryBarrierCount = static_cast<std::uint32_t>(p.layer_barriers.size()),
-                    .pImageMemoryBarriers = p.layer_barriers.data(),
-                };
-                vkCmdPipelineBarrier2(cmd, &dep);
-            }
-            p.static_spots.assign(f.spots);
-            p.static_scene_revision = gpu_scene_revision_;
-            p.static_caster_revision = caster_revision_;
-        }
-
-        if (!p.reported_spots.same_layers(f.spots) || p.reported_size != edge) {
-            std::clog << "Raster spots " << f.spots.count << " layers";
-            for (unsigned i = 0; i < f.spots.count; ++i) std::clog << " " << f.spots.lights[i].index;
-            std::clog << " size " << edge << " parts " << (p.static_parts_count + dyn_parts)
-                      << " static " << p.static_parts_count << " dynamic " << dyn_parts
-                      << " skinned " << deformed
-                      << " triangles " << (p.static_triangles_count + dyn_triangles)
-                      << " omitted " << (p.static_omitted_count + dyn_omitted) << '\n';
-            p.reported_spots.assign(f.spots);
-            p.reported_size = edge;
-        }
-
-        // Transition only dirty layers (or the entire array on first use out of UNDEFINED).
-        const bool first_use = prior_layout == VK_IMAGE_LAYOUT_UNDEFINED;
-        p.layer_barriers.clear();
-        if (first_use) {
-            p.layer_barriers.push_back(make_layer_barrier(
-                f.depth.image(), VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, tests,
-                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                0U, f.allocated_layers));
-        } else {
-            for (unsigned i = 0; i < f.spots.count; ++i) {
-                if (p.dirty_rects[i].empty()) continue;
-                p.layer_barriers.push_back(make_layer_barrier(
-                    f.depth.image(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                    VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                    VK_PIPELINE_STAGE_2_NONE, VK_ACCESS_2_NONE, tests,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                    i));
-            }
-        }
-        if (!p.layer_barriers.empty()) {
-            const VkDependencyInfo dep{
+            const auto static_barrier_out = make_depth_barrier(
+                p.static_depth.image(),
+                VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                tests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            const VkDependencyInfo dep_out{
                 .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                .imageMemoryBarrierCount = static_cast<std::uint32_t>(p.layer_barriers.size()),
-                .pImageMemoryBarriers = p.layer_barriers.data(),
+                .imageMemoryBarrierCount = 1U,
+                .pImageMemoryBarriers = &static_barrier_out,
             };
-            vkCmdPipelineBarrier2(cmd, &dep);
+            vkCmdPipelineBarrier2(cmd, &dep_out);
+            first_static = false;
         }
+        p.static_depth_initialized = true;
+        p.static_scene_revision = gpu_scene_revision_;
+        p.static_caster_revision = caster_revision_;
+        for (unsigned i = 0U; i < tile_count; ++i) {
+            if (!p.stale_layers[i]) continue;
+            p.static_lights[i] = f.spots.lights[i];
+            p.static_tiles[i] = f.tiles[i];
+            p.static_slot_valid[i] = 1U;
+        }
+    }
+
+    if (p.reported_size != atlas_edge || p.reported_gpu != use_gpu_cull) {
+        std::clog << "Spot 2D atlas " << atlas_edge << "x" << atlas_edge << " tiles " << tile_count
+                  << " cull " << (use_gpu_cull ? "hybrid" : "cpu")
+                  << " static " << (split ? "split" : "unified")
+                  << " ranges " << p.static_draws.size() << " buckets " << p.asset_buckets.size()
+                  << " metas " << p.draw_metas.size() << " batch " << batch_limit << '\n';
+        p.reported_gpu = use_gpu_cull;
+        p.reported_size = atlas_edge;
+    }
+
+    // 2. Single-pass Live 2D Atlas Update (stationary dirty rects + moving tiles).
+    p.cull_tile_scratch.clear();
+    p.cull_slot_scratch.clear();
+    for (unsigned i = 0U; i < tile_count; ++i) {
+        if (p.dirty_rects[i].empty() || (split && !f.tiles[i].moving)) continue;
+        p.cull_slot_scratch.push_back(i);
+        p.cull_tile_scratch.push_back(make_cull_tile(f.spots.lights[i], p.receivers[i]));
+    }
+    // Keep full updates first. Cached lights only need direct draws into dirty
+    // rectangles, so they do not consume GPU workgroups or indirect commands.
+    const auto direct_count = static_cast<unsigned>(p.cull_slot_scratch.size());
+    if (split) {
+        for (unsigned i = 0U; i < tile_count; ++i) {
+            if (!f.tiles[i].moving && !p.dirty_rects[i].empty()) p.cull_slot_scratch.push_back(i);
+        }
+    }
+    const auto total_live = static_cast<unsigned>(p.cull_slot_scratch.size());
+    bool first_live = !f.depth_initialized;
+    for (unsigned batch_start = 0U; batch_start < total_live;) {
+        // The final batch also handles every cached tile, even for a CPU-only update.
+        const unsigned remaining = direct_count - std::min(batch_start, direct_count);
+        const unsigned batch_count = remaining > batch_limit ? batch_limit : total_live - batch_start;
+        if (use_gpu_cull && remaining) {
+            dispatch_gpu_cull(std::span(p.cull_tile_scratch).subspan(batch_start, std::min(remaining, batch_limit)));
+        }
+
+        const auto live_barrier_in = make_depth_barrier(
+            f.depth.image(),
+            first_live ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            first_live ? VK_PIPELINE_STAGE_2_NONE : VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+            first_live ? VK_ACCESS_2_NONE : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
+            tests,
+            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        const VkDependencyInfo dep_in{
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U,
+            .pImageMemoryBarriers = &live_barrier_in,
+        };
+        vkCmdPipelineBarrier2(cmd, &dep_in);
 
         VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        attachment.imageView = f.depth.view();
         attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
+        attachment.loadOp = first_live ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
         attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachment.clearValue.depthStencil = {0.F, 0};
         VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
+        rendering.renderArea = {{0, 0}, {atlas_edge, atlas_edge}};
         rendering.layerCount = 1;
         rendering.pDepthAttachment = &attachment;
-        vkCmdSetViewport(cmd, 0, 1, &viewport);
 
-        for (unsigned i = 0; i < f.spots.count; ++i) {
-            const auto& dirty = p.dirty_rects[i];
-            if (dirty.empty()) continue;
-            const auto& lamp = f.spots.lights[i];
-            p.layer_dynamic_draws.clear();
-            for (unsigned d = 0; d < dyn_parts; ++d) {
-                const auto& bounds = p.raster_draws[d].bounds;
-                if (!intersects_spot(lamp, bounds)) continue;
-                const auto region = spot_region(lamp, bounds, edge);
-                if (dirty.intersects(region)) p.layer_dynamic_draws.push_back({d, region});
-            }
+        vkCmdBeginRendering(cmd, &rendering);
 
-            const auto area = dirty.bounds();
-            rendering.renderArea = {{static_cast<int>(area.left), static_cast<int>(area.top)},
-                                    {area.right - area.left, area.bottom - area.top}};
-            attachment.loadOp = (first_use || dirty.is_full(edge))
-                ? VK_ATTACHMENT_LOAD_OP_DONT_CARE : VK_ATTACHMENT_LOAD_OP_LOAD;
-            attachment.imageView = f.layer_views[i].get();
-            vkCmdBeginRendering(cmd, &rendering);
-
-            // Sub-pass 1: restore static depth inside dirty rectangles only.
-            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.restore_pipeline.get());
-            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.restore_layout.get(),
-                                    0, 1, &p.restore_descriptor_set, 0, nullptr);
-            const std::uint32_t layer_index = i;
-            vkCmdPushConstants(cmd, p.restore_layout.get(), VK_SHADER_STAGE_FRAGMENT_BIT,
-                               0, sizeof(layer_index), &layer_index);
-            for (unsigned r = 0; r < dirty.count; ++r) {
-                const auto rect = dirty.rects[r];
-                if (rect.empty()) continue;
-                const VkRect2D scissor{{static_cast<int>(rect.left), static_cast<int>(rect.top)},
-                                       {rect.right - rect.left, rect.bottom - rect.top}};
-                vkCmdSetScissor(cmd, 0, 1, &scissor);
-                vkCmdDraw(cmd, 3, 1, 0, 0);
-            }
-
-            // Sub-pass 2: render overlapping dynamic casters in the same pass.
-            if (!p.layer_dynamic_draws.empty()) {
-                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.depth_pipeline.get());
-                vkCmdBindVertexBuffers(cmd, 1, 1, &transforms, &base);
-                vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
-                SpotProjection(lamp).bind(cmd, p.depth_layout.get());
-                VkBuffer last_vertex{}, last_index{};
-                for (unsigned r = 0; r < dirty.count; ++r) {
+        // Pass A: Restore static depth into dirty rectangles of stationary tiles.
+        if (split) {
+            bool restore_bound = false;
+            for (unsigned b = 0U; b < batch_count; ++b) {
+                const unsigned slot = p.cull_slot_scratch[batch_start + b];
+                const auto& tile = f.tiles[slot];
+                if (tile.moving) continue;
+                const auto& dirty = p.dirty_rects[slot];
+                if (!restore_bound) {
+                    const VkViewport full_vp{0.F, 0.F, float(atlas_edge), float(atlas_edge), 0.F, 1.F};
+                    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.restore_pipeline.get());
+                    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.restore_layout.get(),
+                                            0U, 1U, &p.restore_descriptor_set, 0U, nullptr);
+                    vkCmdSetViewport(cmd, 0U, 1U, &full_vp);
+                    restore_bound = true;
+                }
+                for (unsigned r = 0U; r < dirty.count; ++r) {
                     const auto rect = dirty.rects[r];
                     if (rect.empty()) continue;
-                    const VkRect2D scissor{{static_cast<int>(rect.left), static_cast<int>(rect.top)},
-                                           {rect.right - rect.left, rect.bottom - rect.top}};
-                    vkCmdSetScissor(cmd, 0, 1, &scissor);
+                    const VkRect2D scissor{
+                        {tile.x + static_cast<int>(rect.left), tile.y + static_cast<int>(rect.top)},
+                        {rect.right - rect.left, rect.bottom - rect.top}};
+                    vkCmdSetScissor(cmd, 0U, 1U, &scissor);
+                    vkCmdDraw(cmd, 3U, 1U, 0U, 0U);
+                }
+            }
+        }
+
+        // Pass B: Render dynamic casters into stationary dirty rects, and all casters into moving tiles.
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.depth_pipeline.get());
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.depth_layout.get(),
+                                0U, 1U, &f.depth_set, 0U, nullptr);
+        vkCmdSetCullMode(cmd, VK_CULL_MODE_NONE);
+
+        for (unsigned b = 0U; b < batch_count; ++b) {
+            const unsigned slot = p.cull_slot_scratch[batch_start + b];
+            const auto& tile = f.tiles[slot];
+            const auto& lamp = f.spots.lights[slot];
+            const auto& dirty = p.dirty_rects[slot];
+            const bool full_direct = tile.moving || !split;
+            const VkViewport vp{float(tile.x), float(tile.y), float(tile.size), float(tile.size), 0.F, 1.F};
+            vkCmdSetViewport(cmd, 0U, 1U, &vp);
+            if (full_direct) {
+                const auto rect = dirty.rects[0];
+                const VkRect2D tile_rect{
+                    {tile.x + static_cast<int>(rect.left), tile.y + static_cast<int>(rect.top)},
+                    {rect.right - rect.left, rect.bottom - rect.top}};
+                if (!first_live) {
+                    const VkClearAttachment clear{
+                        .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+                        .colorAttachment = 0U,
+                        .clearValue = {.depthStencil = {0.F, 0U}},
+                    };
+                    const VkClearRect clear_rect{tile_rect, 0U, 1U};
+                    vkCmdClearAttachments(cmd, 1U, &clear, 1U, &clear_rect);
+                }
+                vkCmdSetScissor(cmd, 0U, 1U, &tile_rect);
+                SpotProjection(lamp, use_gpu_cull).bind(cmd, p.depth_layout.get());
+                if (use_gpu_cull) draw_indirect_for_tile(lamp, p.receivers[slot], b);
+                else draw_static(lamp, p.receivers[slot]);
+            }
+
+            p.layer_dynamic_draws.clear();
+            for (unsigned d = 0U; d < dyn_parts; ++d) {
+                const auto& bounds = p.raster_draws[d].bounds;
+                if (!intersects_spot(lamp, bounds) ||
+                    !p.receivers[slot].accepts(bounds, glm::vec3(lamp.position_range))) continue;
+                const auto region = spot_region(lamp, bounds, tile.size);
+                if (dirty.intersects(region)) p.layer_dynamic_draws.push_back({d, region});
+            }
+            if (!p.layer_dynamic_draws.empty()) {
+                SpotProjection(lamp).bind(cmd, p.depth_layout.get());
+                VkBuffer last_v{}, last_i{};
+                for (unsigned r = 0U; r < dirty.count; ++r) {
+                    const auto rect = dirty.rects[r];
+                    if (rect.empty()) continue;
+                    const VkRect2D scissor{
+                        {tile.x + static_cast<int>(rect.left), tile.y + static_cast<int>(rect.top)},
+                        {rect.right - rect.left, rect.bottom - rect.top}};
+                    vkCmdSetScissor(cmd, 0U, 1U, &scissor);
                     unsigned first = 0, count = 0, source = 0, instances = 0;
                     int vertex_offset = 0;
                     const auto flush = [&] {
@@ -738,21 +1166,21 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                     for (const auto& item : p.layer_dynamic_draws) {
                         if (!rect.intersects(item.region)) continue;
                         const auto& draw = p.raster_draws[item.draw_pos];
-                        if (instances && last_vertex == draw.vertex && last_index == draw.index &&
+                        if (instances && last_v == draw.vertex && last_i == draw.index &&
                             first == draw.first && count == draw.count && vertex_offset == draw.offset &&
                             source + instances == draw.source) {
                             ++instances;
                             continue;
                         }
                         flush();
-                        if (draw.vertex != last_vertex) {
-                            last_vertex = draw.vertex;
-                            constexpr VkDeviceSize zero = 0;
-                            vkCmdBindVertexBuffers(cmd, 0, 1, &last_vertex, &zero);
+                        if (draw.vertex != last_v) {
+                            last_v = draw.vertex;
+                            constexpr VkDeviceSize zero = 0U;
+                            vkCmdBindVertexBuffers(cmd, 0U, 1U, &last_v, &zero);
                         }
-                        if (draw.index != last_index) {
-                            last_index = draw.index;
-                            vkCmdBindIndexBuffer(cmd, last_index, 0, VK_INDEX_TYPE_UINT32);
+                        if (draw.index != last_i) {
+                            last_i = draw.index;
+                            vkCmdBindIndexBuffer(cmd, last_i, 0U, VK_INDEX_TYPE_UINT32);
                         }
                         first = draw.first;
                         count = draw.count;
@@ -763,191 +1191,31 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                     flush();
                 }
             }
-            vkCmdEndRendering(cmd);
         }
-
-        p.layer_barriers.clear();
-        if (first_use) {
-            p.layer_barriers.push_back(make_layer_barrier(
-                f.depth.image(), VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, tests,
-                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                0U, f.allocated_layers));
-        } else {
-            for (unsigned i = 0; i < f.spots.count; ++i) {
-                if (p.dirty_rects[i].empty()) continue;
-                p.layer_barriers.push_back(make_layer_barrier(
-                    f.depth.image(), VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, tests,
-                    VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                    VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                    i));
-            }
-        }
-        if (!p.layer_barriers.empty()) {
-            const VkDependencyInfo dep{
-                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                .imageMemoryBarrierCount = static_cast<std::uint32_t>(p.layer_barriers.size()),
-                .pImageMemoryBarriers = p.layer_barriers.data(),
-            };
-            vkCmdPipelineBarrier2(cmd, &dep);
-        }
-        // Restore set 2 (lighting) on the main graphics pipeline layout since
-        // restore_layout disturbed incompatible descriptor bindings.
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_,
-                                2U, 1U, &frame.lighting_descriptor_set, 0U, nullptr);
-        stamp(1);
-        return;
-    }
-
-    // Fallback unified path (when restore pipeline or VRAM budget prevent a shared static snapshot).
-    f.versions = versions;
-    f.static_caster_revision = caster_revision_;
-    unsigned parts = 0, triangles = 0, omitted = 0;
-    unsigned deformed = 0;
-    // Submit opaque model triangles, including the live skinning pool. Thin
-    // alpha cards need an opacity test and must not become solid rectangles.
-    unsigned order = 0;
-    for (auto index : shadow_model_draw_order_) {
-        ++order;
-        const auto& draw = editor_model_draws_[index];
-        const auto& asset = editor_model_assets_[draw.asset_index];
-        const auto& mesh = asset.submeshes[draw.submesh_index];
-        if (!asset.ready || !asset.vertex_count || draw.vertex_offset < 0 ||
-            mesh.material.model == MaterialModel::strand_hair || mesh.material.model == MaterialModel::gpu_grass ||
-            mesh.impostor_sphere.w < 0 || (draw.coverage & material_coverage_alpha_mask_bit)) continue;
-        const auto& vertices = draw.uses_skinned_pool ? skinned_vertex_pool_[skinning_pool_parity_] : asset.vertex_buffer;
-        if (!vertices || !asset.index_buffer ||
-            (VkDeviceSize(draw.vertex_offset) + asset.vertex_count)*model_vertex_stride_ > vertices.size()) continue;
-        const std::uint64_t pose = pose_revision_for(draw);
-        for (auto src = draw.first_instance; src < draw.first_instance + draw.instance_count; ++src) {
-            Bounds caster{};
-            if (draw.static_caster) {
-                caster = world_bounds_[src];
-                if (!f.overlaps(caster)) continue;
-            }
-            const auto& inst = editor_scene_instances_[src];
-            const auto id = scene_metadata_[src].id;
-            const auto m = id && runtime_transforms_.contains(id) ? runtime_transforms_.current(id)
-                : TransformRows{inst.model_row_0, inst.model_row_1, inst.model_row_2};
-            if (!draw.static_caster) {
-                const auto bounds = src < visibility_sources_.size()
-                    ? Bounds{glm::vec3(visibility_sources_[src].center),glm::vec3(visibility_sources_[src].extent)}
-                    : scene_metadata_[src].local_bounds;
-                caster = transform_bounds(bounds,m.x,m.y,m.z);
-                if (!f.overlaps(caster)) continue;
-            }
-            unsigned first = 0, count = 0;
-            select_lod_range(draw, mesh, first, count);
-            if (!count || (VkDeviceSize(first)+count)*4 > asset.index_buffer.size() ||
-                parts >= f.max_parts || count/3 > f.max_triangles - triangles) { ++omitted; continue; }
-            ++parts;
-            triangles += count/3;
-            p.casters[parts-1] = {order,src,index,first,count,draw.vertex_offset,
-                                  pose, caster,{m.x,m.y,m.z}};
-            if (draw.uses_skinned_pool) ++deformed;
-            p.raster_draws[parts-1] = {vertices.handle(), asset.index_buffer.handle(), first, count,
-                                       caster, draw.vertex_offset, src,
-                mesh.closed_shadow_shell && draw.static_caster && !(draw.coverage & material_coverage_two_sided_bit) &&
-                first == mesh.first_index && count == mesh.index_count &&
-                glm::dot(glm::vec3(m.x),glm::cross(glm::vec3(m.y),glm::vec3(m.z))) > 0.F};
-        }
-    }
-    if (!p.reported_spots.same_layers(f.spots) || p.reported_size != edge) {
-        std::clog << "Raster spots " << f.spots.count << " layers";
-        for (unsigned i = 0; i < f.spots.count; ++i) std::clog << " " << f.spots.lights[i].index;
-        std::clog << " size " << edge << " parts " << parts << " skinned " << deformed
-                  << " triangles " << triangles << " omitted " << omitted << '\n';
-        p.reported_spots.assign(f.spots);
-        p.reported_size = edge;
-    }
-    const auto prior_layout = f.depth_cache.initialized ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-                                                        : VK_IMAGE_LAYOUT_UNDEFINED;
-    const auto regions = std::span(p.regions).first(f.spots.count);
-    f.depth_cache.update(f.spots,edge,gpu_scene_revision_,std::span(p.casters).first(parts),regions);
-    if (std::ranges::all_of(regions, &SpotRegion::empty)) {
-        // The frame fence has retired the previous read of this image. Keep
-        // the normal query and queue submission contract on a complete hit.
-        stamp(0);
-        stamp(1);
-        return;
-    }
-    stamp(0);
-    transition_image(cmd, f.depth.image(), VK_IMAGE_ASPECT_DEPTH_BIT, prior_layout,
-                     VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_NONE, 0, tests,
-                     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                     0, 1, f.allocated_layers);
-    VkRenderingAttachmentInfo attachment{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
-    attachment.imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL;
-    attachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-    attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-    attachment.clearValue.depthStencil = {0.F, 0};
-    VkRenderingInfo rendering{VK_STRUCTURE_TYPE_RENDERING_INFO};
-    rendering.layerCount = 1;
-    rendering.pDepthAttachment = &attachment;
-    vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p.depth_pipeline.get());
-    const VkViewport viewport{0, 0, float(edge), float(edge), 0, 1};
-    vkCmdSetViewport(cmd, 0, 1, &viewport);
-    VkBuffer last_vertex{}, last_index{};
-    const VkBuffer transforms = frame.scene_instance_buffer.handle();
-    constexpr VkDeviceSize base = 0;
-    vkCmdBindVertexBuffers(cmd, 1, 1, &transforms, &base);
-    VkCullModeFlags last_cull = ~0U;
-    for (unsigned i = 0; i < f.spots.count; ++i) {
-        const auto area = regions[i];
-        if (area.empty()) continue;
-        // CLEAR only inside renderArea. Replay all overlapping casters,
-        // including the static background uncovered by a moving object.
-        rendering.renderArea = {{static_cast<int>(area.left),static_cast<int>(area.top)},
-                                {area.right-area.left,area.bottom-area.top}};
-        vkCmdSetScissor(cmd, 0, 1, &rendering.renderArea);
-        attachment.imageView = f.layer_views[i].get();
-        vkCmdBeginRendering(cmd, &rendering);
-        const auto& lamp = f.spots.lights[i];
-        SpotProjection(lamp).bind(cmd, p.depth_layout.get());
-        unsigned first = 0, count = 0, source = 0, instances = 0;
-        int vertex_offset = 0;
-        const auto flush = [&] {
-            if (instances) vkCmdDrawIndexed(cmd, count, instances, first, vertex_offset, source);
-            instances = 0;
-        };
-        for (const auto& draw : std::span(p.raster_draws).first(parts)) {
-            if (!intersects_spot(lamp, draw.bounds) ||
-                !area.intersects(spot_region(lamp,draw.bounds,edge))) continue;
-            const VkCullModeFlags cull = draw.closed &&
-                glm::dot(lamp.axis,draw.bounds.center-glm::vec3(lamp.position_range)) >
-                    glm::dot(glm::abs(lamp.axis),draw.bounds.extent) + .04F
-                ? VK_CULL_MODE_BACK_BIT : VK_CULL_MODE_NONE;
-            if (instances && last_cull == cull && last_vertex == draw.vertex && last_index == draw.index &&
-                first == draw.first && count == draw.count && vertex_offset == draw.offset && source + instances == draw.source) {
-                ++instances;
-                continue;
-            }
-            flush();
-            if (last_cull != cull) { vkCmdSetCullMode(cmd, cull); last_cull = cull; }
-            if (draw.vertex != last_vertex) {
-                last_vertex = draw.vertex;
-                constexpr VkDeviceSize zero = 0;
-                vkCmdBindVertexBuffers(cmd, 0, 1, &last_vertex, &zero);
-            }
-            if (draw.index != last_index) {
-                last_index = draw.index;
-                vkCmdBindIndexBuffer(cmd, last_index, 0, VK_INDEX_TYPE_UINT32);
-            }
-            first = draw.first;
-            count = draw.count;
-            vertex_offset = draw.offset;
-            source = draw.source;
-            instances = 1;
-        }
-        flush();
         vkCmdEndRendering(cmd);
+
+        const auto live_barrier_out = make_depth_barrier(
+            f.depth.image(),
+            VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            tests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        const VkDependencyInfo dep_out{
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1U,
+            .pImageMemoryBarriers = &live_barrier_out,
+        };
+        vkCmdPipelineBarrier2(cmd, &dep_out);
+        batch_start += batch_count;
+        first_live = false;
     }
-    transition_image(cmd, f.depth.image(), VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-                     VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, tests, VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT,
-                     0, 1, f.allocated_layers);
+
+    f.depth_initialized = true;
+    // Restore set 2 (lighting) on the main graphics pipeline layout since
+    // spot depth / restore layouts are incompatible with pipeline_layout_.
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_,
+                            2U, 1U, &frame.lighting_descriptor_set, 0U, nullptr);
     stamp(1);
 }
+
 } // namespace nane

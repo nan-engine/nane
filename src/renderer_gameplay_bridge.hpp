@@ -181,6 +181,10 @@ namespace nane {
         .set_runtime_emitters = +[](void* ctx, std::span<const RuntimeEmitter> lights, float scale) noexcept {
             return static_cast<Renderer*>(ctx)->set_runtime_emitters(lights, scale);
         },
+        .set_runtime_light_batch = +[](void* ctx, std::span<const RuntimeEmitter> emitters,
+                                      std::span<const RuntimePointLight> points, float scale) noexcept {
+            return static_cast<Renderer*>(ctx)->set_runtime_light_batch(emitters, points, scale);
+        },
     };
 #else
     (void)renderer;

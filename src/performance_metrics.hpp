@@ -38,6 +38,8 @@ struct FrameTimings {
     double gpu_workload_ms = unavailable_timing_ms;
     double gpu_shadow_ms = unavailable_timing_ms;
     double gpu_spot_raster_ms = unavailable_timing_ms;
+    double gpu_point_shadow_ms = unavailable_timing_ms;
+    double gpu_point_volume_ms = unavailable_timing_ms;
     double gpu_postprocess_ms = unavailable_timing_ms;
     // Final display-mapping draw only; excludes SMAA/FSR and exposure.
     double gpu_display_ms = unavailable_timing_ms;
@@ -106,6 +108,8 @@ private:
       gpu_workload,
       gpu_shadow,
       gpu_spot_raster,
+      gpu_point_shadow,
+      gpu_point_volume,
       gpu_postprocess,
       gpu_display,
       gpu_exposure,
@@ -290,6 +294,8 @@ struct BenchmarkResult {
     double average_gpu_workload_ms = unavailable_timing_ms;
     double average_gpu_shadow_ms = unavailable_timing_ms;
     double average_gpu_spot_raster_ms = unavailable_timing_ms;
+    double average_gpu_point_shadow_ms = unavailable_timing_ms;
+    double average_gpu_point_volume_ms = unavailable_timing_ms;
     double average_gpu_postprocess_ms = unavailable_timing_ms;
     double average_gpu_display_ms = unavailable_timing_ms;
     double average_gpu_exposure_ms = unavailable_timing_ms;

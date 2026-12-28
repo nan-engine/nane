@@ -2,11 +2,15 @@
 #include "lighting.hpp"
 #include "shadow_coverage.hpp"
 #include "spot_depth_cache.hpp"
+#include "spot_receiver.hpp"
+#include "spot_shadow_atlas.hpp"
 #include "snow_surface.hpp"
 #include "weather_json.hpp"
 #include "ocean_spectrum.hpp"
 #include "thunderstorm.hpp"
 #include "camera_projection.hpp"
+#include "cluster_depth.hpp"
+#include "precipitation_shaders.hpp"
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -25,15 +29,54 @@ void expect(bool ok, const char *message) {
 int main(int argc, char** argv) {
     const ProviderProject project(argc, argv);
     {
+        constexpr std::array<std::uint32_t, 13> decorations{
+            0x07230203, 0x00010500, 0, 3, 0,
+            (4U << 16U) | 71U, 1, 33, 22,  // Binding 22
+            (4U << 16U) | 71U, 2, 1, 22};  // SpecId 22
+        constexpr auto required = [](std::span<const std::uint32_t> words) {
+            return nane::requires_inline_precipitation_lists(words);
+        };
+        static_assert(!required(std::span{decorations}.first<5>()));
+        static_assert(required(std::span{decorations}.first<9>()));
+        static_assert(required(std::span{decorations}.first<11>()));
+        static_assert(!required(decorations));
         nane::SpotVisibility profile{};
         profile.enable(0);
         profile.enable(511);
         profile.enable(512);
-        profile.enable(nane::maximum_local_lights - 1);
-        profile.enable(nane::maximum_local_lights);
+        profile.enable(nane::SpotVisibility::window_size - 1);
+        profile.enable(nane::SpotVisibility::window_size);
         expect(profile.mask[0] == 1U && profile.mask[15] == (1U << 31) &&
                profile.mask[16] == 1U && profile.mask.back() == (1U << 31),
-               "visibility mask spans the entire authored light buffer independently of shadows");
+               "visibility callback preserves its original page size");
+        std::vector<nane::GpuPunctualLight> many(nane::maximum_local_lights);
+        many[4096].position_range.w = many.back().position_range.w = 1.F;
+        nane::SpotVisibilityBatch batch{};
+        batch.collect({.visibility = [](std::uint64_t, bool, std::span<const nane::GpuPunctualLight> lights,
+                                       nane::SpotVisibility& visibility) noexcept {
+            for (std::size_t i = 0; i < lights.size(); ++i)
+                if (lights[i].position_range.w > 0) visibility.enable(i);
+        }}, many);
+        expect(!batch.first.mask[0] && batch.words[128] == 1U &&
+               batch.words.back() == (1U << 30), "mask includes lights above 4095 and a partial last page");
+        batch.collect({}, {});
+        expect(batch.words[128] == 0 && batch.words.back() == 0,
+               "reused visibility storage clears all windows when the street is unloaded");
+        auto requests = std::make_unique<nane::SpotShadowRequests>();
+        for (auto& light : many) {
+            light.direction_type = {0,-1,0,1};
+            light.spot_scale_offset = {2,-1,0,0};
+            light.color_intensity.w = 1;
+        }
+        many.back().spot_scale_offset.w = -2.F;
+        requests->collect({}, many, {}, {}, true, nane::maximum_local_lights);
+        expect(requests->selected.count == 1 &&
+               requests->selected.lights[0].index == nane::maximum_local_lights - 1,
+               "last source can cast a spot shadow independently of the size of the atlas");
+        for (auto& light : many) light.spot_scale_offset.w = -2.F;
+        requests->collect({}, many, {}, {}, true, nane::maximum_local_lights);
+        expect(requests->selected.count == nane::max_spot_atlas_slots,
+               "oversized caller capacity cannot overrun the bounded projection list");
     }
     {
         auto requests = std::make_unique<nane::SpotShadowRequests>();
@@ -193,6 +236,200 @@ int main(int argc, char** argv) {
         expect(multi[0].is_full(4096) && multi[1].is_full(4096), "force_full_reset refreshes all layers");
     }
     {
+        using namespace nane;
+        const glm::vec2 scale{.91F, -1.62F}, pixel{1.F / 2560.F, 1.F / 1440.F};
+        SpotShadowSet::Light lamp{4U, {0, 0, 6, 28}, .7F};
+        lamp.orient({0, 0, 1});
+        expect(spot_receiver(lamp, 512, glm::mat4(1.F), scale, pixel).region.empty(),
+               "a beam behind the camera pointing away has no visible receivers");
+        lamp.orient({0, 0, -1});
+        auto incoming = spot_receiver(lamp, 512, glm::mat4(1.F), scale, pixel);
+        expect(!incoming.region.empty() && incoming.accepts({{0, 0, 4}, {.3F,.3F,.3F}}, {0,0,6}),
+               "an offscreen occluder between a light and a visible wall still casts a shadow");
+
+        // Sample receiver rays at multiple depths including a translated and
+        // rotated camera. All neighbouring PCF rays must survive both tests.
+        unsigned checked = 0, clipped = 0;
+        for (const float turn : {0.F, 1.3F, 3.F}) {
+            const auto eye = glm::vec3(1750.F, 2.F, -230.F);
+            const auto view = glm::lookAtRH(eye, eye + glm::vec3(std::sin(turn),0,-std::cos(turn)), {0,1,0});
+            for (const auto offset : {glm::vec3(-11,2,2), glm::vec3(8,1,-6), glm::vec3(-10,1,-14)}) {
+                const auto origin = eye + offset;
+                lamp.position_range = {origin, 28.F};
+                for (const auto axis : {glm::vec3(1,0,-1), glm::vec3(-1,-.3F,-1), glm::vec3(.6F,0,1)}) {
+                    lamp.orient(glm::normalize(axis));
+                    for (const unsigned edge : {128U, 1024U}) {
+                        const auto result = spot_receiver(lamp, edge, view, scale, pixel);
+                        const auto rect = result.region;
+                        if (!rect.empty() && rect.area() < edge * edge) ++clipped;
+                        for (int x = -8; x <= 8; ++x) for (int y = -8; y <= 8; ++y) {
+                            if (x*x + y*y > 64) continue;
+                            const glm::vec2 uv{float(x)/8.F, float(y)/8.F};
+                            const auto ray = lamp.axis + lamp.slope * (uv.x * lamp.right + uv.y * lamp.up);
+                            for (float z : {2.F, 10.F, 20.F, 27.F}) {
+                                if (glm::length(z * ray) > lamp.position_range.w) continue;
+                                const auto pos = view * glm::vec4(origin + z * ray, 1.F);
+                                if (pos.z > -.1F || std::abs(pos.x * scale.x) > -pos.z ||
+                                    std::abs(pos.y * scale.y) > -pos.z) continue;
+                                ++checked;
+                                for (float dx : {-2.F, 2.F}) for (float dy : {-2.F, 2.F}) {
+                                    const auto sample = glm::clamp((uv * .5F + .5F) * float(edge) +
+                                        glm::vec2(dx,dy), glm::vec2(.5F), glm::vec2(float(edge) - .5F));
+                                    expect(sample.x >= float(rect.left) && sample.x < float(rect.right) &&
+                                           sample.y >= float(rect.top) && sample.y < float(rect.bottom),
+                                           "visible filter footprint fits the shadow scissor");
+                                    const auto tap = sample * (2.F / float(edge)) - 1.F;
+                                    const auto d = lamp.axis + lamp.slope * (tap.x * lamp.right + tap.y * lamp.up);
+                                    for (float t : {.15F,.99F})
+                                        expect(result.accepts({origin + (z*t) * d, {}}, origin),
+                                               "intervening casters on filter rays survive clipping");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        expect(checked > 1000 && clipped > 0, "receiver coverage test exercises partial tiles");
+    }
+    {
+        // Adaptive 2D spot shadow atlas allocator & hysteresis tests.
+        expect(nane::spot_atlas_edge_for_resolution(1024, 4096) == 2048, "1024 resolution maps to 2048 atlas");
+        expect(nane::spot_atlas_edge_for_resolution(2048, 4096) == 4096, "2048 resolution maps to 4096 atlas");
+        expect(nane::spot_atlas_edge_for_resolution(4096, 2048) == 2048, "clamps atlas to maxImageDimension2D");
+        expect(nane::spot_atlas_edge_for_resolution(2048, 256) == 0, "rejects tiny device dimension");
+
+        expect(nane::choose_spot_tile_size(800.F, 4096) == 1024, "hero tier 1024");
+        expect(nane::choose_spot_tile_size(400.F, 4096) == 512, "near tier 512");
+        expect(nane::choose_spot_tile_size(200.F, 4096) == 256, "mid tier 256");
+        expect(nane::choose_spot_tile_size(80.F, 4096) == 128, "far tier 128");
+        expect(nane::choose_spot_tile_size(800.F, 2048) == 512, "2048 atlas caps tile at 512");
+        // ±20% hysteresis holds 256 across 320..384 upgrade band and 112..140 downgrade band.
+        expect(nane::choose_spot_tile_size(350.F, 4096, 256) == 256, "hysteresis holds upgrade below +20%");
+        expect(nane::choose_spot_tile_size(390.F, 4096, 256) == 512, "hysteresis upgrades above +20%");
+        expect(nane::choose_spot_tile_size(120.F, 4096, 256) == 256, "hysteresis holds downgrade above -20%");
+        expect(nane::choose_spot_tile_size(100.F, 4096, 256) == 128, "hysteresis downgrades below -20%");
+
+        auto allocator = std::make_unique<nane::SpotAtlasAllocator>();
+        auto spots = std::make_unique<nane::SpotShadowSet>();
+        std::array<nane::SpotAtlasTile, nane::max_spot_atlas_slots> tiles{};
+        spots->count = 3;
+        spots->lights[0] = {10, {0, 5, -5, 16}, 0.7F};
+        spots->lights[1] = {20, {0, 5, -35, 16}, 0.7F};
+        spots->lights[2] = {30, {0, 5, -140, 16}, 0.7F};
+        const unsigned count1 = allocator->allocate(*spots, 4096, {0, 2, 0}, 60.F, 1080.F, tiles);
+        expect(count1 == 3 && spots->count == 3, "allocator places all 3 lamps");
+        expect(tiles[0].size > tiles[2].size, "closer lamp receives larger tile than distant lamp");
+        // Verify non-overlapping placement inside atlas bounds.
+        for (unsigned i = 0; i < count1; ++i) {
+            expect(tiles[i].x + tiles[i].size <= 4096 && tiles[i].y + tiles[i].size <= 4096,
+                   "tile fits inside atlas");
+            for (unsigned j = i + 1; j < count1; ++j) {
+                const bool sep = tiles[i].x + tiles[i].size <= tiles[j].x ||
+                                 tiles[j].x + tiles[j].size <= tiles[i].x ||
+                                 tiles[i].y + tiles[i].size <= tiles[j].y ||
+                                 tiles[j].y + tiles[j].size <= tiles[i].y;
+                expect(sep, "allocated atlas tiles do not overlap");
+            }
+        }
+        const auto saved0 = tiles[0];
+        const auto saved1 = tiles[1];
+        // Reorder spots and confirm retained rects stay put.
+        std::swap(spots->lights[0], spots->lights[1]);
+        const unsigned count2 = allocator->allocate(*spots, 4096, {0, 2, 0}, 60.F, 1080.F, tiles);
+        expect(count2 == 3 && tiles[0].same_rect(saved1) && tiles[1].same_rect(saved0),
+               "retained tiles keep exact atlas rects across reorder");
+
+        // Moving detection: changing pose flips moving=true; 2 still frames restore moving=false.
+        spots->lights[0].position_range.x += 0.5F;
+        (void)allocator->allocate(*spots, 4096, {0, 2, 0}, 60.F, 1080.F, tiles);
+        expect(tiles[0].moving && !tiles[1].moving, "moved lamp marks moving=true without affecting sibling");
+        (void)allocator->allocate(*spots, 4096, {0, 2, 0}, 60.F, 1080.F, tiles);
+        expect(tiles[0].moving, "first still frame keeps moving=true");
+        (void)allocator->allocate(*spots, 4096, {0, 2, 0}, 60.F, 1080.F, tiles);
+        expect(!tiles[0].moving, "second still frame promotes back to stationary");
+
+        // Reduce tile sizes under pressure before dropping any selected light.
+        allocator->reset();
+        spots->count = 20;
+        for (unsigned i = 0; i < 20; ++i)
+            spots->lights[i] = {100 + i, {0, 5, -5, 16}, 0.7F};
+        const unsigned packed = allocator->allocate(*spots, 1024, {0, 2, 0}, 60.F, 1080.F, tiles);
+        expect(packed == 20 && packed == spots->count, "tight atlas preserves every selected lamp");
+        for (unsigned i = 0; i < packed; ++i) {
+            expect(tiles[i].x + tiles[i].size <= 1024 && tiles[i].y + tiles[i].size <= 1024,
+                   "tight tile inside bounds");
+            for (unsigned j = i + 1; j < packed; ++j) {
+                const bool sep = tiles[i].x + tiles[i].size <= tiles[j].x ||
+                                 tiles[j].x + tiles[j].size <= tiles[i].x ||
+                                 tiles[i].y + tiles[i].size <= tiles[j].y ||
+                                 tiles[j].y + tiles[j].size <= tiles[i].y;
+                expect(sep, "tight tiles never overlap");
+            }
+        }
+
+        spots->count = nane::max_spot_atlas_slots;
+        for (unsigned i = 0; i < spots->count; ++i)
+            spots->lights[i] = {100 + i, {0, 5, -5, 16}, 0.7F};
+        expect(allocator->allocate(*spots, 4096, {0, 2, 0}, 60.F, 1080.F, tiles) == nane::max_spot_atlas_slots,
+               "all atlas slots fit even when every light requests the highest tier");
+        const auto dense_tiles = tiles;
+        (void)allocator->allocate(*spots, 4096, {0, 2, 0}, 60.F, 1080.F, tiles);
+        for (unsigned i = 0; i < spots->count; ++i)
+            expect(tiles[i].same_rect(dense_tiles[i]), "stable dense layout avoids rebaking cached tiles");
+        expect(allocator->allocate(*spots, 512, {0, 2, 0}, 60.F, 1080.F, tiles) == 16,
+               "only drop lights beyond absolute minimum tile capacity");
+        for (unsigned i = 0; i < spots->count; ++i)
+            expect(tiles[i].light_index == 100 + i, "small device preserves selection order");
+
+        // Heterogeneous SpotDepthCache::update_atlas test.
+        auto atlas_cache = std::make_unique<nane::SpotDepthCache>();
+        spots->count = 2;
+        spots->lights[0] = {1, {0, 10, 0, 20}, 1.F};
+        spots->lights[1] = {2, {100, 10, 0, 20}, 1.F};
+        tiles[0] = {0, 0, 512, false, 2, 1};
+        tiles[1] = {512, 0, 256, true, 0, 2};
+        std::array<nane::SpotDirtyRects, 2> dirty{};
+        std::array<nane::SpotDepthCache::Caster, 1> cas{};
+        cas[0].bounds = {{0, 0, 0}, {1, 1, 1}};
+        atlas_cache->update_atlas(*spots, std::span(tiles).first(2), 1, cas, dirty);
+        expect(dirty[0].is_full(512) && dirty[1].is_full(256), "atlas cache initializes heterogeneous rects");
+        atlas_cache->update_atlas(*spots, std::span(tiles).first(2), 1, cas, dirty);
+        expect(dirty[0].empty() && dirty[1].is_full(256),
+               "stationary tile stays clean while moving tile refreshes every frame");
+        tiles[1].moving = false;
+        atlas_cache->update_atlas(*spots, std::span(tiles).first(2), 1, cas, dirty);
+        expect(dirty[0].empty() && dirty[1].is_full(256), "stopping must replace camera-clipped depth");
+        atlas_cache->update_atlas(*spots, std::span(tiles).first(2), 1, cas, dirty);
+        expect(dirty[1].empty(), "the stationary replacement is reusable");
+        tiles[1].size = 128;
+        atlas_cache->update_atlas(*spots, std::span(tiles).first(2), 1, cas, dirty);
+        expect(dirty[0].empty() && dirty[1].is_full(128), "resized tile invalidates only itself");
+
+        cas[0].bounds.center.y = -50.F;
+        ++cas[0].first;
+        atlas_cache->update_atlas(*spots, std::span(tiles).first(2), 1, cas, dirty);
+        expect(!dirty[0].empty(), "a departing caster invalidates its old footprint");
+        cas[0].bounds.center.y -= 1.F;
+        ++cas[0].first;
+        atlas_cache->update_atlas(*spots, std::span(tiles).first(2), 1, cas, dirty);
+        expect(dirty[0].empty(), "out-of-range motion must not dirty a stationary tile");
+        std::vector<nane::SpotDepthCache::Caster> crowded(atlas_cache->casters.size() + 1U);
+        atlas_cache->update_atlas(*spots, std::span(tiles).first(2), 1, crowded, dirty);
+        expect(dirty[0].is_full(512) && !atlas_cache->initialized, "excess history requests a full repaint");
+        atlas_cache->update_atlas(*spots, std::span(tiles).first(2), 1, cas, dirty);
+        expect(dirty[0].is_full(512) && atlas_cache->initialized, "incremental tracking recovers after overflow");
+
+        // clustered_light_depth_range skips zero-intensity/zero-range lights.
+        std::array<nane::GpuPunctualLight, 2> range_lights{};
+        range_lights[0].position_range = {0, 0, -20, 5};
+        range_lights[0].color_intensity = {1, 1, 1, 10};
+        range_lights[1].position_range = {0, 0, -900, 50};
+        range_lights[1].color_intensity = {1, 1, 1, 0};
+        const auto range = nane::clustered_light_depth_range(range_lights, glm::mat4(1.F));
+        expect(range.y < 100.F, "inactive zero-intensity lights do not stretch cluster depth range");
+    }
+    {
         nane::WeatherSystem empty;
         nane::WeatherSettings all;
         all.clouds.enabled = all.rain.enabled = all.snow.enabled = true;
@@ -238,6 +475,19 @@ int main(int argc, char** argv) {
         expect(group_sky_occluders({}).ends == 0U, "empty selection has no group ends");
     }
     {
+        const GiLightBounds volume({100.F, 150.F, -500.F, 2.F});
+        expect(volume.intersects({65.F, 150.F, -500.F, 4.F}) &&
+               volume.intersects({100.F, 314.F, -500.F, 5.F}) &&
+               volume.intersects({100.F, 150.F, -340.F, .25F}),
+               "all sides of the radiance apron accept off-camera and edge lights");
+        expect(!volume.intersects({62.F, 150.F, -500.F, 2.F}) &&
+               !volume.intersects({100.F, 315.F, -500.F, 2.F}) &&
+               !volume.intersects({100.F, 150.F, -536.F, 1.F}),
+               "outside lights cannot reach a radiance cell");
+        const GiLightBounds shifted({100.F, 150.F, -600.F, 2.F});
+        expect(shifted.intersects({100.F, 150.F, -536.F, 1.F}), "cascade position changes the light bounds");
+    }
+    {
         constexpr std::uint64_t large_range = 4ULL * 1024 * 1024 * 1024 - 1;
         expect(gi_cache_capacity(gi_max_triangles, gi_max_triangles, large_range) == gi_max_triangles,
                "small scenes keep the initial GI allocation");
@@ -258,9 +508,9 @@ int main(int argc, char** argv) {
         const glm::vec3 eye{10, 2, -5};
         const glm::mat4 view = glm::lookAtRH(eye, eye + glm::vec3{1, 0, 0}, {0, 1, 0});
         std::array lights{
-            GpuPunctualLight{.position_range = {110, 0, 0, 10}},
-            GpuPunctualLight{.position_range = {2'010, 0, 0, 20}, .direction_type = {1, 0, 0, 1}},
-            GpuPunctualLight{.position_range = {-200, 0, 0, 10}},
+            GpuPunctualLight{.position_range = {110, 0, 0, 10}, .color_intensity = {1, 1, 1, 1}},
+            GpuPunctualLight{.position_range = {2'010, 0, 0, 20}, .direction_type = {1, 0, 0, 1}, .color_intensity = {1, 1, 1, 1}},
+            GpuPunctualLight{.position_range = {-200, 0, 0, 10}, .color_intensity = {1, 1, 1, 1}},
         };
         const auto range = clustered_light_depth_range(lights, view);
         expect(range.x > camera_near && range.x <= 90 && range.y >= 2'020 && range.y < camera_far,
@@ -273,6 +523,22 @@ int main(int argc, char** argv) {
         expect(clustered_light_depth_range({}, view) == full_range &&
                    clustered_light_depth_range(std::span{lights}.last(1), view) == full_range,
                "empty and fully clipped light sets keep a valid logarithmic range");
+        const glm::vec2 room{camera_near, 12.F};
+        expect(cluster_depth_log(full_range).w > camera_near &&
+               cluster_depth_log(room).w == camera_near && cluster_depth_log(range).w == range.x,
+               "only long views with close lights redistribute slices");
+        for (const auto bounds : {room, range, full_range, glm::vec2{camera_near, 110.F}}) {
+            const auto log = cluster_depth_log(bounds);
+            for (unsigned i = 0; i <= 1024; ++i) {
+                const float depth = bounds.x * std::exp2(std::log2(bounds.y / bounds.x) * float(i) / 1024.F);
+                const float slice = std::clamp(std::floor(std::log2(depth) * log.x + log.y),
+                                               0.F, float(local_light_cluster_z - 1));
+                const float low = slice == 0.F ? 0.F : log.w * std::exp2(log.z * slice);
+                const float high = log.w * std::exp2(log.z * (slice + 1.F));
+                expect(depth >= low * (1.F - 1.e-5F) && depth <= high * (1.F + 1.e-5F),
+                       "cluster culling covers the depth selected by surface shading");
+            }
+        }
     }
     {
         const PunctualLight point{.color = {1.0F, 0.5F, 0.25F},

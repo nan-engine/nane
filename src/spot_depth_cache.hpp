@@ -1,5 +1,6 @@
 #pragma once
 #include "scene_visibility.hpp"
+#include "spot_shadow_atlas.hpp"
 #include "spot_shadow_selection.hpp"
 #include <cstdint>
 #include <utility>
@@ -167,6 +168,8 @@ struct SpotDepthCache {
         }
     };
     SpotShadowSet previous{};
+    std::array<SpotAtlasTile, max_spot_atlas_slots> previous_tiles{};
+    unsigned previous_tile_count{};
     std::array<Caster,SpotShadowSet::max_parts> casters{};
     unsigned count{};
     std::uint64_t revision{};
@@ -243,6 +246,61 @@ struct SpotDepthCache {
         std::copy(current.begin(), current.end(), casters.begin());
         count = static_cast<unsigned>(current.size());
         previous.assign(spots);
+        previous_tile_count = 0U;
+        revision = scene_revision;
+        initialized = true;
+    }
+
+    void update_atlas(const SpotShadowSet& spots, std::span<const SpotAtlasTile> tiles,
+                      std::uint64_t scene_revision, std::span<const Caster> current,
+                      std::span<SpotDirtyRects> dirty_rects, bool force_full_reset = false) noexcept {
+        const bool cacheable = current.size() <= casters.size();
+        const bool reset = !cacheable || !initialized || force_full_reset || revision != scene_revision;
+        const unsigned n = static_cast<unsigned>(std::min<std::size_t>(spots.count, tiles.size()));
+        for (unsigned i = 0; i < n; ++i) {
+            const auto& a = spots.lights[i];
+            const auto& b = previous.lights[i];
+            const bool rect_changed = i >= previous_tile_count || !tiles[i].same_rect(previous_tiles[i]);
+            // A moving tile can contain only the previous camera's visible region.
+            if (reset || i >= previous.count || !a.same_projection(b) || rect_changed ||
+                tiles[i].moving || previous_tiles[i].moving) {
+                dirty_rects[i].set_full(tiles[i].size);
+            } else {
+                dirty_rects[i].clear();
+            }
+        }
+        const auto dirty = [&](const Bounds& bounds) {
+            for (unsigned i = 0; i < n; ++i) {
+                const unsigned edge = tiles[i].size;
+                if (edge > 0U && !dirty_rects[i].is_full(edge) && intersects_spot(spots.lights[i], bounds)) {
+                    dirty_rects[i].include(spot_region(spots.lights[i], bounds, edge));
+                }
+            }
+        };
+        if (!reset) {
+            unsigned old = 0;
+            for (const auto& next : current) {
+                while (old < count && casters[old].key() < next.key()) dirty(casters[old++].bounds);
+                if (old < count && casters[old].key() == next.key()) {
+                    const auto& prior = casters[old++];
+                    if (prior.same(next)) continue;
+                    dirty(prior.bounds);
+                }
+                dirty(next.bounds);
+            }
+            while (old < count) dirty(casters[old++].bounds);
+        }
+        // History capacity limits incremental updates only. Always draw every current caster.
+        if (!cacheable) {
+            count = 0;
+            initialized = false;
+            return;
+        }
+        std::copy(current.begin(), current.end(), casters.begin());
+        count = static_cast<unsigned>(current.size());
+        previous.assign(spots);
+        previous_tile_count = static_cast<unsigned>(std::min<std::size_t>(n, previous_tiles.size()));
+        std::copy_n(tiles.begin(), previous_tile_count, previous_tiles.begin());
         revision = scene_revision;
         initialized = true;
     }

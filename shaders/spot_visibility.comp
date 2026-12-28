@@ -1,0 +1,138 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "visibility_layout.glsl"
+#include "spot_depth.glsl"
+
+layout(local_size_x = 64) in;
+
+struct Instance {
+    vec4 row0, row1, row2, color, material;
+    float indexOfRefraction; uint shadingModel; uint subsurfaceProfile; float subsurfaceStrength;
+    vec4 previous0, previous1, previous2;
+};
+
+struct SpotCullTile {
+    vec4 positionRange;
+    vec4 axisSlope;
+    vec4 right;
+    vec4 up;
+    vec4 planes[5];
+};
+
+struct SpotDrawMeta {
+    uint firstInstance;
+    uint instanceCount;
+    uint firstIndex;
+    uint indexCount;
+    int vertexOffset;
+    uint bucketIndex;
+    uint bucketCmdBase;
+    uint padding;
+};
+
+struct DrawCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int vertexOffset;
+    uint firstInstance;
+};
+
+layout(set = 0, binding = 0, std430) readonly buffer Instances { Instance instances[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Sources { Source sources[]; };
+layout(set = 0, binding = 2, std430) readonly buffer SpotTiles { SpotCullTile tiles[]; };
+layout(set = 0, binding = 3, std430) readonly buffer SpotDraws { SpotDrawMeta draws[]; };
+layout(set = 0, binding = 4, std430) buffer SpotVisible { uint cursor; uint indices[]; };
+layout(set = 0, binding = 5, std430) writeonly buffer SpotIndirect { DrawCommand commands[]; };
+layout(set = 0, binding = 6, std430) buffer SpotCounts { uint bucketCounts[]; };
+
+layout(push_constant) uniform CullPush {
+    uvec4 counts; // x: metaCount, y: tileCount, z: bucketCount, w: maxVisibleIndices
+    uint tileBase;
+} push;
+
+shared uint wgCount;
+shared uint wgBase;
+
+bool intersectsTile(SpotCullTile tile, vec3 center, vec3 extent) {
+    vec3 delta = center - tile.positionRange.xyz;
+    float range = tile.positionRange.w;
+    vec3 gap = max(abs(delta) - extent, vec3(0.0));
+    if (dot(gap, gap) > range * range) return false;
+
+    vec3 axis = tile.axisSlope.xyz;
+    float slope = tile.axisSlope.w;
+    vec3 right = tile.right.xyz;
+    vec3 up = tile.up.xyz;
+
+    vec3 d = vec3(dot(right, delta), dot(up, delta), dot(axis, delta));
+    vec3 e = vec3(dot(abs(right), extent), dot(abs(up), extent), dot(abs(axis), extent));
+
+    float farZ = min(range, d.z + e.z);
+    if (farZ < spotNear || d.z - e.z > range) return false;
+
+    vec2 lateral = max(abs(d.xy) - e.xy, vec2(0.0));
+    float width = farZ * slope;
+    if (dot(lateral, lateral) > width * width) return false;
+    if (tile.up.w > 0.5) {
+        for (int i = 0; i < 5; ++i) {
+            vec4 plane = tile.planes[i];
+            if (dot(plane.xyz, delta) + plane.w + dot(abs(plane.xyz), extent) < 0.0) return false;
+        }
+    }
+    return true;
+}
+
+void main() {
+    uint metaIdx = gl_WorkGroupID.x;
+    uint tileIdx = gl_WorkGroupID.y;
+    if (metaIdx >= push.counts.x || tileIdx >= push.counts.y) return;
+
+    SpotCullTile tile = tiles[push.tileBase + tileIdx];
+    SpotDrawMeta meta = draws[metaIdx];
+    uint lane = gl_LocalInvocationID.x;
+    if (lane == 0u) {
+        wgCount = 0u;
+        wgBase = 0u;
+    }
+    barrier();
+
+    bool visible = false;
+    uint src = 0u;
+    uint localOffset = 0u;
+    if (lane < meta.instanceCount) {
+        src = meta.firstInstance + lane;
+        Instance inst = instances[src];
+        Source s = sources[src];
+        vec4 localPos = vec4(s.center, 1.0);
+        vec3 center = vec3(dot(inst.row0, localPos), dot(inst.row1, localPos), dot(inst.row2, localPos));
+        vec3 extent = vec3(dot(abs(inst.row0.xyz), s.extent.xyz),
+                           dot(abs(inst.row1.xyz), s.extent.xyz),
+                           dot(abs(inst.row2.xyz), s.extent.xyz));
+        visible = intersectsTile(tile, center, extent);
+        if (visible) {
+            localOffset = atomicAdd(wgCount, 1u);
+        }
+    }
+    barrier();
+
+    if (wgCount == 0u) return;
+    if (lane == 0u) {
+        wgBase = atomicAdd(cursor, wgCount);
+    }
+    barrier();
+
+    uint base = wgBase;
+    if (base >= push.counts.w) return;
+    uint clamped = min(wgCount, push.counts.w - base);
+
+    if (visible && localOffset < clamped) {
+        indices[base + localOffset] = src;
+    }
+
+    if (lane == 0u) {
+        uint cmdSlot = atomicAdd(bucketCounts[tileIdx * push.counts.z + meta.bucketIndex], 1u);
+        uint cmdIndex = tileIdx * push.counts.x + meta.bucketCmdBase + cmdSlot;
+        commands[cmdIndex] = DrawCommand(meta.indexCount, clamped, meta.firstIndex, meta.vertexOffset, base);
+    }
+}

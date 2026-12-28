@@ -82,7 +82,7 @@ sets the scale in [0, 1] for both the point lights and all opted-in
 materials. An empty list allows surface emission alone. Zero scale and
 stopping play remove the runtime lights. Authored scene lights are separate.
 
-Runtime and authored lights share the 4,096 local light slots. Positions and
+Runtime and authored lights share the 65,535 local light slots. Positions and
 ranges use metres, RGB uses linear space and intensity uses candela. Use the
 clustered backend or automatic selection for large batches.
 

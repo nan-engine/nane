@@ -1323,7 +1323,7 @@ std::string cli_usage(std::string_view executable_name) {
                   "                          material-spheres, subsurface-profiles, light-swarm,\n"
                   "                          aa-wires, motion-bars, or particle-gallery\n"
                   "  --motion-fixture-fps N fixed motion-bars simulation step: 30, 60, or 144\n"
-                  "  --local-light-count N   light-swarm lights, 0..4096 (default: 256)\n"
+                  "  --local-light-count N   light-swarm lights, 0..65535 (default: 256)\n"
                   "  --light-swarm-layout L  separated or overlap (default: separated)\n"
                   "  --scene-asset PATH      Repeat this cooked model in the stress scene\n"
                   "  --stream-asset PATH     Load/place a model while rendering\n"

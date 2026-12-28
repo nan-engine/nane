@@ -3764,7 +3764,7 @@ void EditorApplication::execute_mcp_command(
             return;
         }
         if (local_light && scene_.local_light_count() >= maximum_local_lights) {
-            fail("scene already contains the bounded maximum of 4096 local lights");
+            fail("scene already contains the bounded maximum of 65535 local lights");
             return;
         }
         PunctualLight candidate_light{};

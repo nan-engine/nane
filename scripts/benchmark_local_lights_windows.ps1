@@ -1,6 +1,6 @@
 param(
     [string]$ExePath='build/windows-release/bin/nane.exe',
-    [ValidateSet(1,16,64,256,4096)][int[]]$Counts=@(1,16,64,256,4096),
+    [ValidateRange(1,65535)][int[]]$Counts=@(1,16,64,256,4096),
     [ValidateSet('separated','overlap')][string[]]$Layouts=@('separated','overlap'),
     [ValidateRange(3,10)][int]$Repeats=3,
     [ValidateRange(1,30)][int]$Warmup=3,
@@ -37,6 +37,7 @@ $backends=@('forward','clustered')
 $shaderEvidence=@()
 foreach ($relative in @(
     'shaders/spv/cluster_lights.comp.spv',
+    'shaders/spv/cluster_allocate.comp.spv',
     'shaders/spv/scene.frag.spv',
     'shaders/spv/scene_aa.frag.spv',
     'shaders/spv/editor_model.frag.spv',

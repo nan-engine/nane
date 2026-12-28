@@ -95,6 +95,8 @@ struct GameplayRendererBridge {
     bool (*set_runtime_light_gain)(void*, SceneNodeId, float) noexcept = nullptr;
     void (*reset_runtime_light_gains)(void*) noexcept = nullptr;
     bool (*set_runtime_emitters)(void*, std::span<const RuntimeEmitter>, float) noexcept = nullptr;
+    bool (*set_runtime_light_batch)(void*, std::span<const RuntimeEmitter>,
+                                    std::span<const RuntimePointLight>, float) noexcept = nullptr;
 };
 
 struct GameplayFrameInput {
@@ -160,6 +162,11 @@ struct GameplayUpdateContext {
     [[nodiscard]] bool set_runtime_light_gain(SceneNodeId id, float gain) const noexcept;
     // Same transient batch, with the full scene light model from light_emitter.hpp.
     [[nodiscard]] bool set_runtime_emitters(std::span<const RuntimeEmitter> lights, float scale = 1.F) const noexcept;
+    // Submit both lists atomically. Compact points retain their native
+    // radius and floating-point scattering coefficient.
+    [[nodiscard]] bool set_runtime_light_batch(std::span<const RuntimeEmitter> emitters,
+                                               std::span<const RuntimePointLight> points,
+                                               float scale = 1.F) const noexcept;
     [[nodiscard]] const GameVideoControls* video_controls() const noexcept;
 
     [[nodiscard]] bool emit_particle_burst(const ParticleLayer& layer, const glm::mat4& world) const noexcept {

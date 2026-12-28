@@ -1,6 +1,7 @@
 #include "image_barrier.hpp"
 #include "vulkan_renderer.hpp"
 #include "camera_projection.hpp"
+#include "cluster_depth.hpp"
 #include "shadow_coverage.hpp"
 #include "cloud_noise.hpp"
 #include "texture_compression.hpp"
@@ -40,17 +41,24 @@ constexpr VkPipelineStageFlags2 compute = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT
 constexpr VkAccessFlags2 storage_rw =
     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
 constexpr VkDeviceSize local_light_buffer_size =
-    sizeof(GpuPunctualLight) * static_cast<VkDeviceSize>(maximum_local_lights);
+    spot_visibility_offset_bytes + sizeof(SpotVisibilityBatch::words);
 constexpr VkDeviceSize local_light_cluster_header_bytes =
     sizeof(std::uint32_t) * 2ULL * local_light_cluster_count;
-constexpr VkDeviceSize local_light_cluster_index_bytes =
-    sizeof(std::uint32_t) * static_cast<VkDeviceSize>(local_light_cluster_count) *
-    local_light_cluster_capacity;
+// Sparse grids store indices at fixed offsets. If even one cell grows
+// past the stride the GPU reuses the same words for compact lists. The
+// statistics and the optional volume prefix table remain outside both.
+constexpr VkDeviceSize cluster_counter_bytes = sizeof(LocalLightStatistics) + sizeof(std::uint32_t);
+constexpr VkDeviceSize local_light_cluster_buffer_size = 16ULL << 20;
 constexpr VkDeviceSize local_light_cluster_statistics_offset =
-    local_light_cluster_header_bytes + local_light_cluster_index_bytes;
-constexpr VkDeviceSize local_light_cluster_buffer_size =
-    local_light_cluster_statistics_offset + sizeof(LocalLightStatistics);
-static_assert(sizeof(LocalLightStatistics) == 16U);
+    local_light_cluster_buffer_size - cluster_counter_bytes;
+constexpr std::uint32_t froxel_list_words =
+    local_light_cluster_x * local_light_cluster_y * (local_light_cluster_z + 1024U);
+constexpr auto cluster_pool_words = static_cast<std::uint32_t>(
+    (local_light_cluster_statistics_offset - local_light_cluster_header_bytes) / sizeof(std::uint32_t));
+static_assert(sizeof(LocalLightStatistics) == 4 * sizeof(std::uint32_t));
+static_assert(local_light_cluster_z == 32U);
+static_assert(1ULL * local_light_cluster_count * local_light_inline_count + froxel_list_words <= cluster_pool_words);
+
 void memory_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 source, VkAccessFlags2 reads,
                     VkPipelineStageFlags2 destination, VkAccessFlags2 writes) {
     const VkMemoryBarrier2 barrier{
@@ -165,14 +173,79 @@ void VulkanRenderer::create_lighting_resources() {
         VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
         VK_FILTER_LINEAR, "Baked cloud sun visibility 0", 0, true);
     {
-        // Dedicated immutable 1x1 fallback so spot_fallback_view_ never aliases cloud_shadow_caches_[0].
-        constexpr std::array<std::uint8_t, 4> zero_pixel{0, 0, 0, 0};
-        spot_fallback_texture_.create(*context_, 1U, 1U, VK_FORMAT_R8G8B8A8_UNORM, "Spot shadow fallback");
-        upload_to_device_texture(spot_fallback_texture_, std::as_bytes(std::span{zero_pixel}), 4U,
-                                 "Spot shadow fallback");
+        // Dedicated immutable 1x1 depth fallback for spot shadow atlas bindings 9 and 11.
+        VkFormat fallback_format = VK_FORMAT_D16_UNORM;
+        bool fallback_linear = false;
+        for (const auto candidate : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM}) {
+            VkFormatProperties caps{};
+            vkGetPhysicalDeviceFormatProperties(context_->physical_device(), candidate, &caps);
+            constexpr auto required = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+            if ((caps.optimalTilingFeatures & required) == required) {
+                fallback_format = candidate;
+                fallback_linear = (caps.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0U;
+                break;
+            }
+        }
+        spot_fallback_texture_.create_render_target(
+            *context_, 1U, 1U, fallback_format,
+            VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT, VK_FILTER_NEAREST, "Spot shadow fallback");
+        const VkFilter cmp_filter = fallback_linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+        const VkSamplerCreateInfo cmp_info{
+            .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+            .magFilter = cmp_filter,
+            .minFilter = cmp_filter,
+            .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+            .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+            .compareEnable = VK_TRUE,
+            .compareOp = VK_COMPARE_OP_GREATER_OR_EQUAL,
+            .minLod = 0.0F,
+            .maxLod = 0.0F,
+        };
+        VK_CHECK(vkCreateSampler(context_->device(), &cmp_info, nullptr,
+                                 spot_fallback_cmp_sampler_.put(context_->device(), vkDestroySampler)));
+        context_->set_debug_name(VK_OBJECT_TYPE_SAMPLER, handle_value(spot_fallback_cmp_sampler_.get()),
+                                 "Spot shadow fallback comparison sampler");
+        asset_upload_.begin(*context_, UploadBatch::alignment);
+        const VkCommandBuffer init_cmd = asset_upload_.command_buffer();
+        transition_image(init_cmd, spot_fallback_texture_.image(), VK_IMAGE_ASPECT_DEPTH_BIT,
+                         VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_NONE, 0U,
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+        const VkRenderingAttachmentInfo clear_att{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+            .imageView = spot_fallback_texture_.view(),
+            .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
+            .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+            .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = {.depthStencil = {0.0F, 0U}},
+        };
+        const VkRenderingInfo clear_info{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {{0, 0}, {1U, 1U}},
+            .layerCount = 1U,
+            .pDepthAttachment = &clear_att,
+        };
+        vkCmdBeginRendering(init_cmd, &clear_info);
+        vkCmdEndRendering(init_cmd);
+        transition_image(init_cmd, spot_fallback_texture_.image(), VK_IMAGE_ASPECT_DEPTH_BIT,
+                         VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT,
+                         VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                         VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        asset_upload_.submit();
+        asset_upload_.wait();
     }
     constexpr auto host =
         VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT;
+    spot_fallback_atlas_ubo_.create(
+        *context_, sizeof(SpotAtlasUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+        VMA_MEMORY_USAGE_AUTO, host, "spot shadow atlas fallback");
+    const SpotAtlasUniforms empty_atlas{};
+    spot_fallback_atlas_ubo_.write(std::as_bytes(std::span{&empty_atlas, std::size_t{1}}));
     voxel_geometry_.create(
         *context_, gi_provisioned_ ? voxel_geometry_bytes : 32ULL,
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -297,6 +370,11 @@ void VulkanRenderer::create_lighting_resources() {
         frame.local_light_buffer.create(
             *context_, local_light_buffer_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             VMA_MEMORY_USAGE_AUTO, host, "local punctual lights");
+        frame.spot_atlas_buffer.create(
+            *context_, sizeof(SpotAtlasUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VMA_MEMORY_USAGE_AUTO, host, "spot shadow atlas table");
+        const SpotAtlasUniforms initial_atlas{};
+        frame.spot_atlas_buffer.write(std::as_bytes(std::span{&initial_atlas, std::size_t{1}}));
         frame.local_light_revision = 0U;
         frame.local_light_cluster_buffer.create(
             *context_, local_light_cluster_buffer_size,
@@ -374,6 +452,7 @@ void VulkanRenderer::create_lighting_resources() {
             bg_gi_.in_flight = false;
             bg_gi_.has_pending_publish = false;
             bg_gi_.work_probe_initialized = false;
+            bg_gi_.local_lights_grid = {};
             bg_gi_.local_lights_revision = 0U;
             bg_gi_.local_lights_night = false;
             bg_gi_.cloud_shadow_wait_frame = 0U;
@@ -457,6 +536,8 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
                                      VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
                                      nullptr},
         VkDescriptorSetLayoutBinding{9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{10, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
                                      VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         VkDescriptorSetLayoutBinding{13, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
@@ -490,8 +571,8 @@ void VulkanRenderer::create_lighting_pipelines() {
     bg_cloud_.mode_bound = bg_cloud_enabled();
     const unsigned sets = (gi_provisioned_ ? 3U : 2U) + (has_bg_gi ? 1U : 0U) + (has_bg_cloud ? 2U : 0U);
     const std::array sizes{
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2U * sets},
-        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets * (surface_data_.empty() ? 6U : profile_mips_ ? 10U : 9U)},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 3U * sets},
+        VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, sets * (surface_data_.empty() ? 7U : profile_mips_ ? 11U : 10U)},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, sets * (surface_data_.empty() ? 7U : 8U)},
         VkDescriptorPoolSize{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 4U * sets},
     };
@@ -504,16 +585,12 @@ void VulkanRenderer::create_lighting_pipelines() {
     context_->set_debug_name(VK_OBJECT_TYPE_DESCRIPTOR_POOL, handle_value(lighting_pool_.get()),
                              "lighting descriptor pool");
     const auto layout = lighting_layout_.get();
-    // The lamp shader requires a 2D array even when the scene has no active lights.
-    VkImageViewCreateInfo fallback_view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-    fallback_view.image = spot_fallback_texture_.image();
-    fallback_view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
-    fallback_view.format = spot_fallback_texture_.format();
-    fallback_view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VK_CHECK(vkCreateImageView(context_->device(), &fallback_view, nullptr,
-                               spot_fallback_view_.put(context_->device(), vkDestroyImageView)));
-    const VkDescriptorImageInfo placeholder{spot_fallback_texture_.sampler(), spot_fallback_view_.get(),
+    // Valid 2D depth placeholders even in scenes with no active shadowed spots.
+    const VkDescriptorImageInfo placeholder{spot_fallback_texture_.sampler(), spot_fallback_texture_.view(),
                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorImageInfo placeholder_cmp{spot_fallback_cmp_sampler_.get(), spot_fallback_texture_.view(),
+                                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    const VkDescriptorBufferInfo placeholder_atlas{spot_fallback_atlas_ubo_.handle(), 0U, sizeof(SpotAtlasUniforms)};
     for (auto &frame : frames_) {
         const VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                                      nullptr, lighting_pool_.get(), 1, &layout};
@@ -621,11 +698,18 @@ void VulkanRenderer::create_lighting_pipelines() {
         vkUpdateDescriptorSets(
             context_->device(), static_cast<std::uint32_t>(writes.size()) - (surface_data_.empty() ? 2U : 0U),
             writes.data(), 0, nullptr);
-        // A valid descriptor even in scenes with no downlights. It is never sampled
-        // unless a marked light has a real per-flight depth image.
-        const VkWriteDescriptorSet fallback{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
-            frame.lighting_descriptor_set, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &placeholder};
-        vkUpdateDescriptorSets(context_->device(), 1, &fallback, 0, nullptr);
+        // Valid descriptors even in scenes with no downlights.
+        const VkDescriptorBufferInfo frame_atlas{frame.spot_atlas_buffer.handle(), 0U, sizeof(SpotAtlasUniforms)};
+        const std::array spot_fallbacks{
+            VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                frame.lighting_descriptor_set, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &placeholder},
+            VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                frame.lighting_descriptor_set, 10, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &frame_atlas},
+            VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                frame.lighting_descriptor_set, 11, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &placeholder_cmp},
+        };
+        vkUpdateDescriptorSets(context_->device(), static_cast<std::uint32_t>(spot_fallbacks.size()),
+                               spot_fallbacks.data(), 0, nullptr);
     }
     if (has_bg_gi) {
         const VkDescriptorSetAllocateInfo allocation{
@@ -716,9 +800,16 @@ void VulkanRenderer::create_lighting_pipelines() {
         vkUpdateDescriptorSets(
             context_->device(), static_cast<std::uint32_t>(writes.size()) - (surface_data_.empty() ? 2U : 0U),
             writes.data(), 0, nullptr);
-        const VkWriteDescriptorSet fallback{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
-            bg_gi_.descriptor_set, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &placeholder};
-        vkUpdateDescriptorSets(context_->device(), 1, &fallback, 0, nullptr);
+        const std::array spot_fallbacks{
+            VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                bg_gi_.descriptor_set, 9, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &placeholder},
+            VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                bg_gi_.descriptor_set, 10, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &placeholder_atlas},
+            VkWriteDescriptorSet{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr,
+                bg_gi_.descriptor_set, 11, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &placeholder_cmp},
+        };
+        vkUpdateDescriptorSets(context_->device(), static_cast<std::uint32_t>(spot_fallbacks.size()),
+                               spot_fallbacks.data(), 0, nullptr);
     }
     if (has_bg_cloud) {
         for (std::uint32_t s = 0U; s < 2U; ++s) {
@@ -810,6 +901,9 @@ void VulkanRenderer::create_lighting_pipelines() {
     }
     if (authored_scene_enabled_) create_spot_shadows();
     make_compute("cluster_lights.comp.spv", local_light_cluster_pipeline_, "cluster local lights");
+    make_compute("cluster_allocate.comp.spv", cluster_allocate_pipeline_, "allocate long light lists");
+    if (froxel_volumes_enabled_)
+        make_compute("froxel_volume.comp.spv", froxel_cull_, "Build volume lists by froxel depth");
     make_compute("cloud_density_bake.comp.spv", cloud_density_bake_, "Bake cloud volume");
     make_compute("cloud_shadow_bake.comp.spv", cloud_shadow_bake_, "Bake cloud shadows");
     if (gi_provisioned_)
@@ -1268,40 +1362,75 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     const double hour = wrap_day_hour(lighting_settings_.hour);
     // The night-only flag follows the project's solar orbit even with a fixed key light.
     const auto daylight = lighting_settings_.dynamic ? evaluate_sun(hour, solar_orbit_, u, eye) :
-        local_lights_.empty() ? SunState{} : evaluate_sun(hour, solar_orbit_);
+        active_lights().empty() ? SunState{} : evaluate_sun(hour, solar_orbit_);
     const bool night = daylight.direction_intensity.y < 0.F;
+    const std::uint32_t viewport_width = std::max(extent.width, 1U);
+    const std::uint32_t viewport_height = std::max(extent.height, 1U);
     bool spot_changed = false;
     if (frame.spot_shadow) {
         auto& shadows = *frame.spot_shadow;
         auto& requests = spot_shadow_->requests;
         requests.selected.count = 0;
-        const auto size = lighting_settings_.shadow_resolution;
         const auto format = spot_shadow_->depth_format;
-        if ((has_shadow_spots_ || runtime_spots_) && format != VK_FORMAT_UNDEFINED &&
+        const auto& limits = context_->properties().limits;
+        const unsigned atlas_edge = spot_atlas_edge_for_resolution(
+            lighting_settings_.shadow_resolution, limits.maxImageDimension2D);
+        if ((has_shadow_spots_ || runtime_spots_) && format != VK_FORMAT_UNDEFINED && atlas_edge > 0U &&
             local_light_backend_actual() != LocalLightBackend::off && mode_ != RunMode::instancing) {
-            const auto& limits = context_->properties().limits;
-            const auto bytes = VkDeviceSize(size) * size * (format == VK_FORMAT_D16_UNORM ? 2U : 4U);
-            const auto layers = std::min<VkDeviceSize>({limits.maxImageArrayLayers,
-                spot_shadow_->max_allocation / bytes});
-            requests.collect(spot_selector, std::span(local_lights_).first(local_lights_.size() - compact_point_count_),
-                             eye, -rotation[2], night, static_cast<unsigned>(layers));
+            requests.collect(spot_selector, active_lights().first(local_light_count() - compact_point_count_),
+                             eye, -rotation[2], night, max_spot_atlas_slots);
         }
         requests.retain_layers(spot_shadow_->active_spots);
-        spot_changed = !shadows.spots.same_layers(requests.selected);
+        std::array<SpotAtlasTile, max_spot_atlas_slots> next_tiles{};
+        const unsigned allocated = spot_shadow_->allocator.allocate(
+            requests.selected, atlas_edge, eye, vertical_fov_degrees_,
+            static_cast<float>(viewport_height), next_tiles);
+        bool rects_changed = (allocated != shadows.tile_count);
+        if (!rects_changed) {
+            for (unsigned i = 0U; i < allocated; ++i) {
+                if (!next_tiles[i].same_rect(shadows.tiles[i]) ||
+                    next_tiles[i].light_index != shadows.tiles[i].light_index) {
+                    rects_changed = true;
+                    break;
+                }
+            }
+        }
+        spot_changed = rects_changed || !shadows.spots.same_layers(requests.selected);
         spot_shadow_->active_spots.assign(requests.selected);
+        spot_shadow_->active_tile_count = allocated;
+        std::copy_n(next_tiles.begin(), allocated, spot_shadow_->active_tiles.begin());
         shadows.spots.assign(requests.selected);
-        if (shadows.spots.count) {
-            spot_shadow_->prepare_static_depth(*context_, size, shadows.spots.count, format);
-            shadows.prepare_depth(*context_, frame.lighting_descriptor_set, size, format);
+        shadows.tile_count = allocated;
+        std::copy_n(next_tiles.begin(), allocated, shadows.tiles.begin());
+        if (allocated > 0U && atlas_edge > 0U) {
+            spot_shadow_->prepare_static_depth(*context_, atlas_edge, format);
+            shadows.prepare_depth(*context_, frame.lighting_descriptor_set, atlas_edge, format,
+                                  spot_shadow_->cmp_sampler.get());
+            SpotAtlasUniforms atlas_ubo{};
+            const float inv_edge = 1.0F / static_cast<float>(atlas_edge);
+            for (unsigned i = 0U; i < allocated; ++i) {
+                const auto& t = next_tiles[i];
+                atlas_ubo.tiles[i].rect_edge = {
+                    static_cast<float>(t.x) * inv_edge,
+                    static_cast<float>(t.y) * inv_edge,
+                    static_cast<float>(t.size) * inv_edge,
+                    static_cast<float>(t.size),
+                };
+            }
+            frame.spot_atlas_buffer.write(std::as_bytes(std::span{&atlas_ubo, std::size_t{1}}));
+        } else if (spot_changed) {
+            const SpotAtlasUniforms empty_atlas{};
+            frame.spot_atlas_buffer.write(std::as_bytes(std::span{&empty_atlas, std::size_t{1}}));
         }
     }
     const bool local_lights_changed = spot_changed ||
         frame.local_light_revision != local_light_revision_ ||
         frame.local_lights_night != night;
     if (local_lights_changed) {
-        if (!local_lights_.empty()) {
-            local_lights_upload_.assign(local_lights_.begin(), local_lights_.end());
-            for (auto &light : local_lights_upload_) {
+        if (const auto lights = active_lights(); !lights.empty()) {
+            const auto upload = std::span{local_lights_upload_}.first(lights.size());
+            std::ranges::copy(lights, upload.begin());
+            for (auto &light : upload) {
                 if (!night && light.spot_scale_offset.z > 0.5F) light.color_intensity.w = 0.0F;
                 if (light.spot_scale_offset.w == -2.F) light.spot_scale_offset.w = 0.F;
             }
@@ -1309,13 +1438,12 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
                 const auto& spots = frame.spot_shadow->spots;
                 for (unsigned layer = 0; layer < spots.count; ++layer) {
                     const auto& light = spots.lights[layer];
-                    auto& params = local_lights_upload_[light.index].spot_scale_offset;
+                    auto& params = upload[light.index].spot_scale_offset;
                     params.z = 2.F + static_cast<float>(layer) + (params.z - std::floor(params.z));
                     params.w = -1.F - light.slope;
                 }
             }
-            frame.local_light_buffer.write(
-                std::as_bytes(std::span{local_lights_upload_}));
+            frame.local_light_buffer.write(std::as_bytes(upload));
         }
         frame.local_light_revision = local_light_revision_;
         frame.local_lights_night = night;
@@ -1323,15 +1451,13 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     const LocalLightBackend local_backend = local_light_backend_actual();
     const std::uint32_t active_local_lights = local_backend == LocalLightBackend::off
         ? 0U
-        : static_cast<std::uint32_t>(local_lights_.size());
+        : local_light_count();
     u.local_light_counts = glm::uvec4(
         active_local_lights,
         local_backend == LocalLightBackend::clustered ? 2U
             : local_backend == LocalLightBackend::forward ? 1U : 0U,
         active_local_lights ? compact_point_count_ : 0U,
         std::bit_cast<std::uint32_t>(runtime_emission_));
-    const std::uint32_t viewport_width = std::max(extent.width, 1U);
-    const std::uint32_t viewport_height = std::max(extent.height, 1U);
     const float aspect =
         static_cast<float>(viewport_width) / static_cast<float>(viewport_height);
     glm::mat4 projection = camera_projection(
@@ -1340,11 +1466,10 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     if (local_backend == LocalLightBackend::clustered &&
         (local_lights_changed || u.camera_view != view)) {
         // Distribute depth slices across the lights' influence volumes in this view.
-        const auto depths = clustered_light_depth_range(local_lights_, view);
+        const auto depths = clustered_light_depth_range(active_lights(), view);
         u.cluster_projection.z = depths.x;
         u.cluster_projection.w = depths.y;
-        const float interval = std::log2(depths.y / depths.x) / static_cast<float>(local_light_cluster_z);
-        u.cluster_log = {1.F / interval, -std::log2(depths.x) / interval, interval, 0.F};
+        u.cluster_log = cluster_depth_log(depths);
     }
     u.camera_view = view;
     u.cluster_projection.x = projection[0][0];
@@ -1355,7 +1480,7 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         1.0F / static_cast<float>(viewport_height));
     u.cluster_dimensions = glm::uvec4(
         local_light_cluster_x, local_light_cluster_y, local_light_cluster_z,
-        local_light_cluster_capacity);
+        local_light_inline_count);
     if (!lighting_settings_.dynamic) {
         if (bg_gi_enabled()) {
             wait_bg_gi_idle();
@@ -1662,8 +1787,8 @@ void VulkanRenderer::prepare_voxel_cascades(FrameContext &frame, glm::vec3 camer
     for (unsigned i = 0; i < levels; ++i) {
         const auto &grid = voxel_cascades_[i].grid;
         if (grid.w <= 0.0F) continue;
-        gi_min_y = std::min(gi_min_y, grid.y - 16.0F * grid.w);
-        gi_max_y = std::max(gi_max_y, grid.y + static_cast<float>(gi_radiance_resolution - 16U) * grid.w);
+        gi_min_y = std::min(gi_min_y, grid.y - gi_radiance_apron * grid.w);
+        gi_max_y = std::max(gi_max_y, grid.y + (gi_radiance_resolution - gi_radiance_apron) * grid.w);
     }
     const bool gi_cloud_black = gi_min_y <= gi_max_y && cloud_deck_blocks_range(u, gi_min_y, gi_max_y);
     const bool advected = !gi_cloud_black && u.cloud_wind_shadow.z > 0 && u.cloud_wind_shadow.w > 0 &&
@@ -1863,6 +1988,7 @@ void VulkanRenderer::record_cloud_cache(VkCommandBuffer command, FrameContext& f
 void VulkanRenderer::record_clustered_lights(
     const VkCommandBuffer command_buffer,
     FrameContext& frame) {
+    frame.froxel_volume_count = 0;
     frame.local_light_culling_was_updated =
         local_light_backend_actual() == LocalLightBackend::clustered;
     if (!frame.local_light_culling_was_updated) {
@@ -1874,7 +2000,7 @@ void VulkanRenderer::record_clustered_lights(
         local_light_cluster_header_bytes, 0U);
     vkCmdFillBuffer(
         command_buffer, frame.local_light_cluster_buffer.handle(),
-        local_light_cluster_statistics_offset, sizeof(LocalLightStatistics), 0U);
+        local_light_cluster_statistics_offset, cluster_counter_bytes, 0U);
     memory_barrier(
         command_buffer, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
         VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, storage_rw);
@@ -1884,14 +2010,44 @@ void VulkanRenderer::record_clustered_lights(
     vkCmdBindDescriptorSets(
         command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
         lighting_compute_layout_.get(), 0, 1, &frame.lighting_descriptor_set, 0, nullptr);
-    vkCmdDispatch(
-        command_buffer,
-        static_cast<std::uint32_t>(local_lights_.size()),
-        1U,
-        1U);
+    if (froxel_cull_.get() && froxel_resolve_pipeline_)
+        frame.froxel_volume_count = compact_scattering_count_;
+    // A legacy particle shader reads inline indices regardless of the
+    // selector. Keep those prefixes intact while that stage can run.
+    const bool inline_only = inline_precipitation_lists_ && snow_active();
+    const auto words = cluster_pool_words - (frame.froxel_volume_count ? froxel_list_words : 0U);
+    std::array build{inline_only ? 0U : words, 0U};
+    const auto groups = local_light_count();
+    vkCmdPushConstants(command_buffer, lighting_compute_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT,
+                       0, sizeof(build), build.data());
+    vkCmdDispatch(command_buffer, groups, 1U, 1U);
+    if (groups > local_light_inline_count) {
+        // Both passes use the same culling pipeline, so all intersection
+        // tests, including rounding at slice boundaries, are identical.
+        memory_barrier(command_buffer, compute, storage_rw, compute, storage_rw);
+        vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, cluster_allocate_pipeline_.get());
+        vkCmdDispatch(command_buffer, (local_light_cluster_count + 63U) / 64U, 1U, 1U);
+        if (!inline_only) {
+            memory_barrier(command_buffer, compute, storage_rw, compute, storage_rw);
+            build[1] = 1U;
+            vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, local_light_cluster_pipeline_.get());
+            vkCmdPushConstants(command_buffer, lighting_compute_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT,
+                               0, sizeof(build), build.data());
+            vkCmdDispatch(command_buffer, groups, 1U, 1U);
+        }
+    }
+    if (frame.froxel_volume_count) {
+        const auto end = lighting_uniforms_.local_light_counts.x - compact_point_count_ + compact_volume_count_;
+        const std::array interval{end - frame.froxel_volume_count, end};
+        memory_barrier(command_buffer, compute, storage_rw, compute, storage_rw);
+        vkCmdBindPipeline(command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, froxel_cull_.get());
+        vkCmdPushConstants(command_buffer, lighting_compute_layout_.get(), VK_SHADER_STAGE_COMPUTE_BIT,
+                           0, sizeof(interval), interval.data());
+        vkCmdDispatch(command_buffer, local_light_cluster_x, local_light_cluster_y, 1U);
+    }
     memory_barrier(
-        command_buffer, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
-        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+        command_buffer, compute | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+        VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
         VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
         VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT);
@@ -2487,21 +2643,32 @@ void VulkanRenderer::dispatch_bg_gi_if_ready(const FrameContext& frame) {
         bg_u.volume_origin_cell = voxel_cascades_[voxel_light_cascade_].grid;
     }
     bg_u.options.y = 1.0F;
-    bg_gi_.lighting_ubo.write(std::as_bytes(std::span{&bg_u, std::size_t{1}}));
-    if (bg_gi_.local_lights_revision != local_light_revision_ ||
-        bg_gi_.local_lights_night != frame.local_lights_night) {
-        if (!local_lights_.empty()) {
-            bg_gi_.local_lights_scratch.assign(local_lights_.begin(), local_lights_.end());
-            if (!frame.local_lights_night) {
-                for (auto& light : bg_gi_.local_lights_scratch) {
-                    if (light.spot_scale_offset.z > 0.5F) light.color_intensity.w = 0.0F;
-                }
+    // Only the radiance pass reads binding 7. Cull to the entire active
+    // grid in world space before thousands of groups walk the same list.
+    if (light_update && bg_u.local_light_counts.x) {
+        auto& indirect = bg_gi_.local_lights_scratch;
+        if (bg_gi_.local_lights_revision != local_light_revision_ ||
+            bg_gi_.local_lights_night != frame.local_lights_night ||
+            bg_gi_.local_lights_grid != bg_u.volume_origin_cell) {
+            const GiLightBounds bounds(bg_u.volume_origin_cell);
+            indirect.clear();
+            for (const auto& light : active_lights()) {
+                if (light.contributes_to_voxel_gi() &&
+                    (frame.local_lights_night || light.spot_scale_offset.z <= .5F) &&
+                    bounds.intersects(light.position_range))
+                    indirect.push_back(light);
             }
-            bg_gi_.local_lights.write(std::as_bytes(std::span{bg_gi_.local_lights_scratch}));
+            if (!indirect.empty()) bg_gi_.local_lights.write(std::as_bytes(std::span{indirect}));
+            bg_gi_.local_lights_grid = bg_u.volume_origin_cell;
+            bg_gi_.local_lights_revision = local_light_revision_;
+            bg_gi_.local_lights_night = frame.local_lights_night;
         }
-        bg_gi_.local_lights_revision = local_light_revision_;
-        bg_gi_.local_lights_night = frame.local_lights_night;
+        bg_u.local_light_counts.x = static_cast<std::uint32_t>(indirect.size());
+    } else {
+        bg_u.local_light_counts.x = 0;
     }
+    bg_u.local_light_counts.z = 0;
+    bg_gi_.lighting_ubo.write(std::as_bytes(std::span{&bg_u, std::size_t{1}}));
 
     const auto dev = context_->device();
     if (bg_cloud_supported() && bg_gi_.bound_cloud_shadow_slot != bg_cloud_.published_shadow_slot) {
@@ -2620,6 +2787,8 @@ void VulkanRenderer::destroy_lighting() noexcept {
     for (auto& frame : frames_) frame.spot_shadow.reset();
     cloud_density_bake_.reset();
     cloud_shadow_bake_.reset();
+    froxel_cull_.reset();
+    cluster_allocate_pipeline_.reset();
     local_light_cluster_pipeline_.reset();
     voxel_geometry_pipeline_.reset();
     voxel_mip_pipeline_.reset();
@@ -2632,6 +2801,8 @@ void VulkanRenderer::destroy_lighting() noexcept {
     for (auto& view : radiance_mips_) view.reset();
     voxel_storage_view_.reset();
     spot_fallback_view_.reset();
+    spot_fallback_cmp_sampler_.reset();
+    spot_fallback_atlas_ubo_.destroy();
     profile_footprint_.destroy();
     surface_map_paths_={};
     for (auto& map : snow_maps_) map.destroy();
@@ -2653,6 +2824,7 @@ void VulkanRenderer::destroy_lighting() noexcept {
         frame.voxel_job_buffer.destroy();
         frame.voxel_dirty_buffer.destroy();
         frame.local_light_buffer.destroy();
+        frame.spot_atlas_buffer.destroy();
         frame.surface_buffer.destroy();
         frame.entity_material_buffer.destroy();
         frame.entity_material_revision = 0;
@@ -2676,10 +2848,11 @@ void VulkanRenderer::destroy_lighting() noexcept {
     gi_scene_revision_ = 0;
     lighting_shadow_initialized_ = false;
     local_light_bindings_.clear();
-    local_lights_.clear();
+    local_light_storage_.clear();
+    authored_light_count_ = 0;
     runtime_light_count_ = 0;
     runtime_shadow_count_ = 0;
-    compact_point_count_ = compact_volume_count_ = 0;
+    compact_point_count_ = compact_volume_count_ = compact_scattering_count_ = 0;
     runtime_spots_ = authored_density_ = runtime_density_ = false;
     authored_cube_count_ = 0;
     runtime_emission_ = 0.F;

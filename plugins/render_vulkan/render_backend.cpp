@@ -130,6 +130,11 @@ bool Renderer::set_runtime_emitters(std::span<const RuntimeEmitter> lights, floa
     return state_->renderer.set_runtime_emitters(lights, scale);
 }
 
+bool Renderer::set_runtime_light_batch(
+    std::span<const RuntimeEmitter> emitters, std::span<const RuntimePointLight> points, float scale) noexcept {
+    return state_->renderer.set_runtime_light_batch(emitters, points, scale);
+}
+
 bool Renderer::set_runtime_lights(std::span<const RuntimePointLight> lights, float scale) noexcept {
     return state_->renderer.set_runtime_lights(lights, scale);
 }

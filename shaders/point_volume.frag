@@ -18,9 +18,13 @@ layout(set=0,binding=6,std430) readonly buffer Emitters { Emitter lights[]; };
 #define POINT_SHADOW_BINDING 7
 #include "point_visibility.glsl"
 layout(set=0,binding=18) uniform sampler2D sceneDepth;
-layout(location=0) flat in uint lightIndex;
 layout(location=0) out vec4 outColor;
+#ifdef NANE_FROXEL_VOLUME
+const uint reflector = 0u;
+#else
+layout(location=0) flat in uint lightIndex;
 layout(location=1) flat in vec4 profile;
+#endif
 
 float scattering(Emitter light, vec3 ray, vec3 lateral, float center, float d2,
                  float r, float receiver, bool authored, bool spot) {
@@ -118,10 +122,21 @@ float projectedBeam(Emitter light, vec3 ray, vec3 lateral, float receiver) {
         *smoothstep(.0,.12,projected2)/(.024*range+along);
 }
 
+#ifdef NANE_FROXEL_VOLUME
+#include "froxel_volume.glsl"
+#else
 void main() {
     Emitter light = lights[lightIndex];
+#ifdef NANE_VOLUME_HALF_RES
+    ivec2 fullExtent = ivec2(lighting.clusterViewport.xy);
+    ivec2 fullPixel = min(ivec2(gl_FragCoord.xy) * 2, fullExtent - ivec2(1));
+    float depth = texelFetch(sceneDepth, fullPixel, 0).r;
+    vec2 screenUv = (vec2(fullPixel) + 0.5) * lighting.clusterViewport.zw;
+    vec4 endpoint = frame.inverseVP * vec4(screenUv * 2.0 - 1.0, depth, 1);
+#else
     float depth = texelFetch(sceneDepth,ivec2(gl_FragCoord.xy),0).r;
     vec4 endpoint = frame.inverseVP * vec4(gl_FragCoord.xy * lighting.clusterViewport.zw * 2.0 - 1.0, depth, 1);
+#endif
     vec3 ray = endpoint.xyz - frame.eye.xyz * endpoint.w;
     float len = max(length(ray), 1e-6);
     ray /= len;
@@ -151,3 +166,4 @@ void main() {
     if (value<=0.) discard;
     outColor = vec4(light.energy.rgb*(light.energy.w*value),0.);
 }
+#endif

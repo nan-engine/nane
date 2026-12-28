@@ -1630,7 +1630,7 @@ bool load_scene_file(
                 *kind == SceneNodeKind::spot_light) {
                 ++local_light_count;
                 if (local_light_count > maximum_local_lights) {
-                    error = "Scene exceeds the bounded 4096 local-light capacity.";
+                    error = "Scene exceeds the bounded 65535 local-light capacity.";
                     return false;
                 }
             }

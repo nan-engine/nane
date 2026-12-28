@@ -1651,7 +1651,7 @@ bool instantiate_prefab_file(
     }
     if (scene.local_light_count() + prefab_local_lights >
         maximum_local_lights) {
-        error = "Instantiating prefab exceeds the 4096 local-light capacity.";
+        error = "Instantiating prefab exceeds the 65535 local-light capacity.";
         return false;
     }
 

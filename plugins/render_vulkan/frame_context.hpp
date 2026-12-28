@@ -30,7 +30,11 @@ struct FrameContext {
     std::array<std::uint64_t,2> snow_batch_revisions{};
     GpuBuffer lighting_uniform_buffer{}, voxel_job_buffer{}, voxel_dirty_buffer{};
     GpuBuffer local_light_buffer{};
+    GpuBuffer spot_atlas_buffer{};
     std::unique_ptr<SpotShadowFrame> spot_shadow;
+    bool point_shadow_queries_recorded = false;
+    bool point_volume_queries_recorded = false;
+    std::uint32_t froxel_volume_count = 0;
     GpuBuffer surface_buffer{};
     GpuBuffer entity_material_buffer{};
     std::uint64_t entity_material_revision = 0;

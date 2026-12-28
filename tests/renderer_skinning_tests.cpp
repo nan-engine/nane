@@ -1468,6 +1468,19 @@ void run() {
             require(renderer.set_runtime_emitters(batch) && renderer.local_light_count()==authored_count+7,
                     "spot and sampled area batch shares authored atlas");
             render_frames(3U);
+            auto compact = std::array{point.front(), plain};
+            compact[1].scattering = .003F;
+            require(renderer.set_runtime_light_batch(batch, compact) && renderer.local_light_count()==authored_count+9,
+                    "area, cone, compact shadow cube and low-density air share one submission");
+            render_frames(3U);
+            compact[1].scattering = 1.01F;
+            require(!renderer.set_runtime_light_batch(batch, compact) &&
+                    !renderer.set_runtime_light_batch(batch, mixed) &&
+                    renderer.local_light_count()==authored_count+9,
+                    "a bad compact suffix or excessive combined cube count preserves both lists");
+            render_frames(3U);
+            require(renderer.set_runtime_light_batch(batch, point, 0.F) &&
+                    renderer.local_light_count()==authored_count+2, "zero gain clears both lists");
             std::swap(batch[0],batch[1]);
             batch[1].light.outer_cone_degrees = 50;
             require(renderer.set_runtime_emitters(batch), "reorder mixed batch and edit cone");
@@ -1539,6 +1552,110 @@ void run() {
             render_frames(3);
             const auto lit = capture_frame();
             require(red_changes(lit) > 15, "water reflects the red point light");
+            if (kind == nane::SceneNodeKind::ocean && backend == nane::LocalLightBackend::clustered) {
+                // Only the final index emits red. The small black lights around the
+                // reflection exercise the spill path without changing its radiance.
+                auto dark = lamp.front();
+                dark.color = glm::vec3(0.F);
+                dark.range = .45F;
+                dark.position = {0.F, -1.F, 3.F};
+                std::vector<nane::RuntimePointLight> city(nane::maximum_local_lights, dark);
+                dark.position.z = -3.F;
+                std::fill_n(city.begin(), nane::local_light_inline_count + 1U, dark);
+                city.back() = lamp.front();
+                require(renderer.set_runtime_lights(city, 1.F) && renderer.local_light_count() == city.size(),
+                        "accept the entire local light range");
+                render_frames(4);
+                const auto dense = renderer.local_light_statistics();
+                require(dense.maximum_list_length > nane::local_light_inline_count && !dense.overflow_clusters && !dense.dropped_lights,
+                        "a long cluster has a compact list, without dropping lights");
+                require(red_changes(capture_frame()) == red_changes(lit),
+                        "a light at the last GPU index preserves the reflected highlight");
+
+                // Large overlapping spheres fill the shared pool. Affected
+                // cells must evaluate the complete list rather than truncate it.
+                dark.position = lamp.front().position;
+                dark.range = lamp.front().range;
+                city.assign(320, dark);
+                city.back() = lamp.front();
+                require(renderer.set_runtime_lights(city, 1.F), "submit overlapping volumes");
+                render_frames(4);
+                const auto saturated = renderer.local_light_statistics();
+                require(saturated.overflow_clusters > 0 && !saturated.dropped_lights,
+                        "pool saturation selects full evaluation");
+                require(red_changes(capture_frame()) == red_changes(lit),
+                        "saturated cells retain the reflected light");
+                if (renderer.fog_supported()) {
+                    // Match the individual draw to the depth-prefix variant
+                    // (NANE_FROXEL_VOLUMES=1), including an eye-straddling
+                    // source and an interval split over many depth slices.
+                    auto haze = lamp.front();
+                    haze.position = {0.F, .15F, -2.F};
+                    haze.range = 2.8F;
+                    haze.intensity_candela = 8.F;
+                    haze.scattering = .018F;
+                    std::array<nane::RuntimePointLight, 3> air{haze, haze, lamp.front()};
+                    air[1].position = {.8F, -.25F, -4.F};
+                    air[1].color = {0.F, .5F, 1.F};
+                    require(renderer.set_runtime_lights(air, 1.F), "submit overlapping point volumes");
+                    require(renderer.set_local_light_backend(nane::LocalLightBackend::forward),
+                            "choose independent volume draws");
+                    render_frames(4);
+                    const auto reference = capture_frame();
+                    air[0].scattering = air[1].scattering = 0.F;
+                    require(renderer.set_runtime_lights(air, 1.F), "turn off the medium only");
+                    render_frames(4);
+                    const auto clear = capture_frame();
+                    air[0].scattering = air[1].scattering = haze.scattering;
+                    require(renderer.set_runtime_lights(air, 1.F) &&
+                            renderer.set_local_light_backend(nane::LocalLightBackend::clustered),
+                            "choose clustered volume traversal");
+                    render_frames(4);
+                    const auto check_volume = [&](const char* message) {
+                        const auto volume = capture_frame();
+                        require(volume.rgba.size() == reference.rgba.size() &&
+                                clear.rgba.size() == reference.rgba.size(), "volume capture extents");
+                        std::uint64_t variation = 0, signal = 0;
+                        for (std::size_t i = 0; i < reference.rgba.size(); ++i) {
+                            variation += std::abs(int(reference.rgba[i]) - int(volume.rgba[i]));
+                            signal += std::abs(int(reference.rgba[i]) - int(clear.rgba[i]));
+                        }
+                        require(signal > reference.rgba.size() && variation * 100 < signal, message);
+                    };
+                    check_volume("volumes integrate each visible chord once up to scene depth");
+
+                    std::array<nane::RuntimeEmitter, 1> marker{};
+                    marker[0].light.cast_shadows = true;
+                    marker[0].light.intensity_candela = 0.F;
+                    require(renderer.set_runtime_light_batch(marker, air), "keep compact points with a shadowed prefix");
+                    render_frames(4);
+                    check_volume("a mixed prefix keeps compact point scattering at its original precision");
+
+                    // Black spheres keep the reference radiance constant. Behind
+                    // the eye they move the two emitting points to the last mask
+                    // word. In view they exercise the full-column fallback.
+                    auto blank = haze;
+                    blank.color = glm::vec3(0.F);
+                    blank.range = .18F;
+                    const auto check_column = [&](std::size_t count, float z, const char* message) {
+                        blank.position = {0.F, 0.F, z};
+                        city.assign(count - air.size(), blank);
+                        city.insert(city.end(), air.begin(), air.end());
+                        require(renderer.set_runtime_lights(city, 1.F), "submit dense column");
+                        render_frames(4);
+                        const auto stats = renderer.local_light_statistics();
+                        require(!stats.dropped_lights && !stats.overflow_clusters, "surface pool fits dense column");
+                        if (z < 0.F) require(stats.maximum_list_length > 1024U, "column exceeds froxel list");
+                        check_volume(message);
+                    };
+                    check_column(nane::maximum_local_lights, 3.F, "high volume indices preserve the visible chord");
+                    require(!renderer.set_runtime_light_batch(marker, city) &&
+                            renderer.local_light_count()==city.size(), "combined lists share the sample limit");
+                    check_column(1025U + air.size(), -2.F, "full columns preserve every visible chord");
+                }
+                require(renderer.set_runtime_lights(lamp, 1.F), "restore one reflected lamp");
+                render_frames(3);
+            }
             if (renderer.set_bloom_enabled(true)) {
                 render_frames(3);
                 require(red_changes(capture_frame()) > red_changes(lit), "bloom spreads the reflected highlight");

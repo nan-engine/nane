@@ -132,11 +132,16 @@ public:
     [[nodiscard]] bool set_runtime_light_gain(SceneNodeId id, float gain) noexcept;
     void reset_runtime_light_gains() noexcept;
     [[nodiscard]] bool set_runtime_emitters(std::span<const RuntimeEmitter> lights, float scale = 1.F) noexcept;
+    // Submit both lists atomically. Compact points retain their native
+    // radius and floating-point scattering coefficient.
+    [[nodiscard]] bool set_runtime_light_batch(std::span<const RuntimeEmitter> emitters,
+                                               std::span<const RuntimePointLight> points,
+                                               float scale = 1.F) noexcept;
     [[nodiscard]] bool set_surface_data(SurfaceData map) noexcept;
     [[nodiscard]] bool set_entity_materials(EntityMaterialBatch batch);
     [[nodiscard]] bool set_snow_tile(SnowTile tile) noexcept;
     [[nodiscard]] std::uint32_t local_light_count() const noexcept {
-        return static_cast<std::uint32_t>(local_lights_.size());
+        return authored_light_count_ + runtime_light_count_;
     }
     [[nodiscard]] bool set_local_light_backend(LocalLightBackend backend) noexcept {
         if (backend != LocalLightBackend::off && backend != LocalLightBackend::forward &&
@@ -155,10 +160,10 @@ public:
         return local_light_backend_;
     }
     [[nodiscard]] LocalLightBackend local_light_backend_actual() const noexcept {
-        if (local_light_backend_ == LocalLightBackend::off || local_lights_.empty())
+        if (local_light_backend_ == LocalLightBackend::off || local_light_count() == 0U)
             return LocalLightBackend::off;
         if (local_light_backend_ == LocalLightBackend::automatic)
-            return local_lights_.size() >= 64U
+            return local_light_count() >= 64U
                 ? LocalLightBackend::clustered
                 : LocalLightBackend::forward;
         return local_light_backend_;
@@ -1091,7 +1096,8 @@ private:
     void record_clustered_lights(VkCommandBuffer command_buffer, FrameContext& frame);
     void rebuild_swapchain();
     void recreate_swapchain(VkPresentModeKHR preferred_mode);
-    [[nodiscard]] ShaderModule load_shader(const std::filesystem::path& path) const;
+    [[nodiscard]] ShaderModule load_shader(const std::filesystem::path& path,
+                                           bool* inline_precipitation = nullptr) const;
 #if NANE_EDITOR_ENABLED
     void create_editor_viewport(VkExtent2D extent);
     void destroy_editor_viewport() noexcept;
@@ -1294,11 +1300,15 @@ private:
     DeviceObject<VkPipelineLayout> lighting_compute_layout_{};
     DeviceObject<VkPipeline> voxel_geometry_pipeline_{}, voxel_light_pipeline_{}, voxel_probe_pipeline_{};
     DeviceObject<VkPipeline> local_light_cluster_pipeline_{};
+    DeviceObject<VkPipeline> froxel_cull_{};
+    DeviceObject<VkPipeline> cluster_allocate_pipeline_{};
     DeviceObject<VkImageView> voxel_storage_view_{};
     std::array<DeviceObject<VkImageView>, 2> radiance_mips_{};
     DeviceObject<VkPipeline> voxel_mip_pipeline_{};
     VkDescriptorSet voxel_mip_set_ = VK_NULL_HANDLE;
     DeviceObject<VkImageView> spot_fallback_view_{};
+    DeviceObject<VkSampler> spot_fallback_cmp_sampler_{};
+    GpuBuffer spot_fallback_atlas_ubo_{};
     GraphicsPipeline* tonemap_pipeline_{}, *detail_tonemap_{};
     GraphicsPipeline* fog_pipeline_{};
     GraphicsPipeline* fog_trace_pipeline_{};
@@ -1341,6 +1351,7 @@ private:
         bool pending_geom_done = false;
         bool pending_light_done = false;
         bool work_probe_initialized = false;
+        glm::vec4 local_lights_grid{};
         std::uint64_t local_lights_revision = 0U;
         bool local_lights_night = false;
         std::uint64_t cloud_shadow_wait_frame = 0U;
@@ -1377,9 +1388,15 @@ private:
         float initial_gain;
     };
     std::vector<LocalLightBinding> local_light_bindings_{};
-    std::vector<GpuPunctualLight> local_lights_{};
+    // Both arrays have their final size before the first scene is loaded.
+    // Only the authored prefix and the committed runtime suffix are active.
+    std::vector<GpuPunctualLight> local_light_storage_{};
     std::vector<GpuPunctualLight> local_lights_upload_{};
+    std::uint32_t authored_light_count_ = 0;
     std::uint32_t runtime_light_count_ = 0;
+    [[nodiscard]] std::span<const GpuPunctualLight> active_lights() const noexcept {
+        return std::span{local_light_storage_}.first(local_light_count());
+    }
     bool gi_local_dirty_ = true;
     bool gi_local_night_ = false;
     std::uint32_t runtime_shadow_count_ = 0;
@@ -1387,6 +1404,7 @@ private:
     // batches use the scene layout and participate in the same spot selection.
     std::uint32_t compact_point_count_ = 0;
     std::uint32_t compact_volume_count_ = 0;
+    std::uint32_t compact_scattering_count_ = 0; // Unshadowed part of the volume prefix.
     bool runtime_spots_ = false;
     bool authored_density_ = false;
     bool runtime_density_ = false;
@@ -1469,6 +1487,8 @@ private:
     std::filesystem::path ocean_shader_directory_{};
     std::filesystem::path surface_shader_directory_{};
     ProjectShaderStages project_shaders_;
+    bool legacy_spot_mask_ = false;
+    bool inline_precipitation_lists_ = false;
     std::vector<std::uint16_t> material_programs_;
     std::filesystem::path shader_root_;
     struct WaterPipelines {
@@ -1595,6 +1615,11 @@ private:
     GraphicsPipeline* point_shadow_pipeline_{};
     GraphicsPipeline* point_cutout_spom_pipeline_{};
     GraphicsPipeline* point_volume_pipeline_{};
+    GraphicsPipeline* point_volume_half_pipeline_{};
+    GraphicsPipeline* point_volume_resolve_pipeline_{};
+    bool half_res_volumes_enabled_ = true;
+    bool froxel_volumes_enabled_ = false;
+    GraphicsPipeline* froxel_resolve_pipeline_{};
     bool spot_impostors_active_ = false;
     void record_point_shadows(VkCommandBuffer command, FrameContext& frame);
     // Same depth format and light-space grid as the live atlas. Only rigid

@@ -268,6 +268,12 @@ bool GameplayUpdateContext::set_runtime_emitters(
         renderer_bridge->set_runtime_emitters(renderer_bridge->context, lights, scale);
 }
 
+bool GameplayUpdateContext::set_runtime_light_batch(
+    std::span<const RuntimeEmitter> emitters, std::span<const RuntimePointLight> points, float scale) const noexcept {
+    return renderer_bridge && renderer_bridge->set_runtime_light_batch &&
+        renderer_bridge->set_runtime_light_batch(renderer_bridge->context, emitters, points, scale);
+}
+
 bool GameplayUpdateContext::set_runtime_lights(
     std::span<const RuntimePointLight> lights, float scale) const noexcept {
     return renderer_bridge && renderer_bridge->set_runtime_lights &&
