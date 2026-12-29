@@ -766,6 +766,38 @@ int main(int argc, char** argv) {
     settings.gi_update_hz = std::numeric_limits<float>::quiet_NaN();
     expect(!valid_lighting_settings(settings), "reject nonfinite update rate");
     {
+        VoxelGridMotion motion;
+        constexpr double step = 1.0 / 60.0;
+        constexpr double interval = 1.0 / 30.0;
+        glm::vec3 center{};
+        motion.advance({}, step, 1, interval);
+        bool predicted = false;
+        for (int frame = 1; frame <= 12; ++frame) {
+            const auto focus = glm::vec3(frame / 3.F, 0, 0);
+            motion.advance(focus, step, 1, interval);
+            center = motion.target(center, 1);
+            predicted |= center.x == 8 && focus.x < 5;
+            expect(glm::all(glm::lessThanEqual(glm::abs(focus - center), glm::vec3(5))),
+                   "prefetch keeps the trailing face available");
+            expect(motion.target({}, 2) == glm::vec3(0), "coarser grids retain independent snap distances");
+        }
+        expect(predicted, "motion starts the incoming slab before a cold scroll");
+        for (int frame = 0; frame < 60; ++frame) {
+            motion.advance({4, 0, 0}, step, 1, interval);
+            expect(motion.target(center, 1) == center, "stopping on a seam does not undo prefetch");
+        }
+        for (int frame = 1; frame <= 24; ++frame) {
+            motion.advance({4 - frame / 3.F, 0, frame / 3.F}, step, 1, interval);
+            center = motion.target(center, 1);
+        }
+        expect(center == glm::vec3(-8, 0, 8), "negative coordinates and simultaneous two-axis prefetch");
+        motion.advance({100, 3, -98}, step, 1, interval);
+        center = motion.target(center, 1);
+        expect(center == glm::vec3(104, 0, -96), "a cut snaps to the new view without extrapolation");
+        motion.advance({100.5F, 3, -98}, 0.0, 1, interval);
+        expect(motion.target(center, 1) == center, "a paused clock carries no previous velocity");
+    }
+    {
         DirtyVoxelBricks grid;
         grid.reset({0, 0, 0}, 0.5F);
         static_cast<void>(grid.take());
@@ -949,6 +981,39 @@ int main(int argc, char** argv) {
         small.runtime_driven = false;
         snapshot();
         expect(moving.surfaces()[0].contributes(1), "replacement does not inherit mobile state");
+    }
+    {
+        VoxelSceneTracker scene;
+        scene.reserve();
+        std::array<DirtyVoxelBricks, gi_cascade_count> levels{};
+        for (unsigned i = 0; i < levels.size(); ++i) {
+            levels[i].reset({}, static_cast<float>(1U << i));
+            static_cast<void>(levels[i].take());
+        }
+        auto surface = box;
+        const auto snapshot = [&] {
+            scene.begin_snapshot();
+            scene.append(surface);
+            scene.finish_snapshot(levels);
+        };
+        snapshot();
+        expect(!scene.inherits_geometry(0) && scene.inherits_geometry(gi_first_coarse_cascade),
+               "shared geometry permits reduction through all parents");
+        for (auto &level : levels) static_cast<void>(level.take());
+        surface.coarse_count = 2;
+        snapshot();
+        expect(scene.inherits_geometry(1) && !scene.inherits_geometry(gi_first_coarse_cascade) &&
+                   scene.inherits_geometry(gi_first_coarse_cascade + 1),
+               "only the boundary between different silhouettes needs independent rasterization");
+        auto &boundary = levels[gi_first_coarse_cascade];
+        expect(boundary.count() == gi_brick_count, "introducing a proxy retires the old overlap");
+        static_cast<void>(boundary.take());
+        snapshot();
+        expect(boundary.count() == 0, "the same proxy is stable across snapshots");
+        surface.coarse_count = 0;
+        snapshot();
+        expect(scene.inherits_geometry(gi_first_coarse_cascade) && boundary.count() == gi_brick_count,
+               "removing the last proxy safely restores child reduction");
     }
     const auto view = glm::lookAt(glm::vec3(13, 7, 21), glm::vec3(3, 2, -5), glm::vec3(0, 1, 0));
     const auto inverse = glm::inverse(view);

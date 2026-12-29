@@ -3,6 +3,7 @@
 #define NANE_VOXEL_SAMPLING
 #define LIGHTING_SET 1
 #include "lighting_common.glsl"
+#include "voxel_cascades.glsl"
 
 layout(set=0, binding=0) uniform sampler2D sceneColor;
 layout(set=0, binding=18) uniform sampler2D sceneDepth;
@@ -39,14 +40,9 @@ vec3 blockedLight(vec3 pos, vec3 n, vec3 positive, vec3 negative, float distance
     float remaining = 1.0;
     vec4 sum = vec4(0);
     for (int i = 0; i < int(lighting.giFocus.w); ++i) {
-        vec4 grid = lighting.giGrids[i];
-        if (grid.w <= 0.0 || radius >= 24.0 * grid.w) continue;
-        vec3 uv = (pos - grid.xyz) / (64.0 * grid.w);
-        vec3 edge = min(uv, 1.0 - uv);
-        float inset = min(edge.x, min(edge.y, edge.z));
-        if (inset <= 0.0) continue;
-        float weight = (1.0 - smoothstep(16.0, 24.0, radius / grid.w))
-                     * smoothstep(0.0, 2.0 / 64.0, inset);
+        vec3 uv;
+        float weight = voxelCascadeWeight(pos, radius, i, uv);
+        if (weight <= 0.0) continue;
         uv = clamp(uv + n / 64.0, halfTexel, 1.0 - halfTexel);
         uv.x /= 7.0;
         uv.z = (uv.z + float(i)) / float(lighting.giGrids.length());

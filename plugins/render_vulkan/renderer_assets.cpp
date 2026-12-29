@@ -267,7 +267,7 @@ void VulkanRenderer::preload_editor_models_batch(
             std::uint64_t model_gi_tris = 0U;
             if (gi_provisioned_) {
                 for (const CookedModelSubmesh &submesh : model.submeshes) {
-                    const std::uint64_t tris = submesh.index_count / 3U + gi_coarse_indices(model, submesh) / 3U;
+                    const std::uint64_t tris = submesh.index_count / 3U + gi_coarse_range(model, submesh).count / 3U;
                     if (tris == 0U) {
                         continue;
                     }

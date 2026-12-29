@@ -1009,7 +1009,7 @@ std::size_t VulkanRenderer::gi_model_upload_bytes(const PreparedModel &prepared)
     for (const auto &submesh : prepared.model->submeshes) {
         if (submesh.material_index >= prepared.model->materials.size() ||
             !prepared.model->materials[submesh.material_index].grass_wind.deforms_geometry())
-            triangles += submesh.index_count / 3 + gi_coarse_indices(*prepared.model, submesh) / 3;
+            triangles += submesh.index_count / 3 + gi_coarse_range(*prepared.model, submesh).count / 3;
     }
     // Every submesh is staged separately; its alignment gap also consumes the arena.
     const auto bytes = triangles * sizeof(GiTriangle) +
@@ -1023,7 +1023,8 @@ void VulkanRenderer::snapshot_voxel_scene() {
     voxel_scene_.begin_snapshot();
     const auto append = [&](std::uint32_t first, std::uint32_t count, std::uint32_t record,
                             glm::vec3 albedo = glm::vec3(1), float coverage = 1.0F,
-                            std::uint32_t coarse_count = 0) {
+                            std::uint32_t coarse_count = 0,
+                            const std::optional<Bounds>& geometry_bounds = {}) {
         if (!count || coverage <= 0.0F)
             return;
         const auto &metadata = scene_metadata_[record];
@@ -1032,7 +1033,11 @@ void VulkanRenderer::snapshot_voxel_scene() {
             metadata.id
                 ? runtime_transforms_.current(metadata.id)
                 : TransformRows{instance.model_row_0, instance.model_row_1, instance.model_row_2};
-        voxel_scene_.append({metadata.id, first, count, transform, metadata.local_bounds,
+        // The GI cache contains the mesh triangles in their rest pose. Animated
+        // culling bounds include joint travel and can turn a sub-probe moving
+        // surface into a large occluder, invalidating entire bricks every frame.
+        const auto bounds = geometry_bounds.value_or(metadata.local_bounds);
+        voxel_scene_.append({metadata.id, first, count, transform, bounds,
                              glm::vec4(glm::vec3(instance.material.base_color) * albedo *
                                            (1 - instance.material.metallic), coverage), coarse_count,
                              runtime_transforms_.runtime_driven(metadata.id)});
@@ -1054,7 +1059,7 @@ void VulkanRenderer::snapshot_voxel_scene() {
                 coverage = alpha > 0.0F ? submesh.gi_alpha.coverage(cutoff / alpha) : (cutoff == 0.0F ? 1.0F : 0.0F);
             }
             append(submesh.gi_first, submesh.gi_count, record, submesh.gi_albedo, coverage,
-                   submesh.gi_coarse_count);
+                   submesh.gi_coarse_count, submesh.geometry_bounds);
         }
     }
     if (editor_terrain_visible_)
@@ -1072,7 +1077,7 @@ void VulkanRenderer::start_voxel_job(unsigned cascade) {
     // Only one staging job exists, so this finer bank cannot be overwritten
     // between the candidate scan and the final reduction dispatch.
     voxel_job_overlap_ = {};
-    if (cascade > 0) {
+    if (voxel_scene_.inherits_geometry(cascade)) {
         const auto &child = voxel_cascades_[cascade - 1];
         voxel_job_overlap_ = voxel_overlap(dirty, child.grid, child.offset);
     }
@@ -1084,7 +1089,7 @@ void VulkanRenderer::start_voxel_job(unsigned cascade) {
             !voxel_job_overlap_.contains(bounds[index], dirty)) {
             const auto &surface = surfaces[index];
             if (!surface.contributes(dirty.cell())) continue;
-            const bool coarse = cascade != 0 && surface.coarse_count != 0;
+            const bool coarse = cascade >= gi_first_coarse_cascade && surface.coarse_count != 0;
             const auto first = coarse ? surface.first + surface.count : surface.first;
             const auto count = coarse ? surface.coarse_count : surface.count;
             voxel_jobs_.push_back({surface.transform, surface.color, {first, count, 0, 0}});
@@ -1708,6 +1713,8 @@ void VulkanRenderer::prepare_voxel_cascades(FrameContext &frame, glm::vec3 camer
         }
     }
     const double interval = 1.0 / lighting_settings_.gi_update_hz;
+    if (reset) voxel_motion_ = {};
+    voxel_motion_.advance(focus, dt, base_cell, interval);
     const auto now = std::chrono::steady_clock::now();
     for (unsigned i = 0; i < levels; ++i) {
         auto &cascade = voxel_cascades_[i];
@@ -1730,9 +1737,7 @@ void VulkanRenderer::prepare_voxel_cascades(FrameContext &frame, glm::vec3 camer
                 if (bg_gi_.has_pending_publish) bg_gi_.pending_grids[i] = {};
             }
         } else if (!building) {
-            // A one-cell dead band prevents oscillation across a brick seam.
-            const auto target = glm::mix(center, snapped,
-                glm::greaterThan(glm::abs(focus - center), glm::vec3(5 * cell)));
+            const auto target = voxel_motion_.target(center, cell);
             if (target != center) {
                 dirty.scroll(target - radius);
                 cascade.urgent = true;
@@ -1831,7 +1836,7 @@ void VulkanRenderer::prepare_voxel_cascades(FrameContext &frame, glm::vec3 camer
         // A parent can have reused the previous snapshot while edits were still
         // queued here. Carry those changed rows up even when the scene stops.
         const unsigned parent = voxel_job_cascade_ + 1;
-        if (parent < levels && voxel_cascades_[parent].grid.w > 0)
+        if (parent < levels && voxel_cascades_[parent].grid.w > 0 && voxel_scene_.inherits_geometry(parent))
             voxel_job_region_.propagate_to(voxel_dirty_[parent]);
         if (can_publish_probes) {
             voxel_light_due_ = true;

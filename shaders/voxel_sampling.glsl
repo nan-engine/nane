@@ -1,6 +1,7 @@
 #ifndef NANE_VOXEL_SAMPLING
 #define NANE_VOXEL_SAMPLING
 #include "lighting_common.glsl"
+#include "voxel_cascades.glsl"
 layout(constant_id=0) const bool voxelGiCompiled = true;
 layout(set=2, binding=16) uniform sampler3D voxelProbes;
 
@@ -38,14 +39,9 @@ vec4 sampleVoxelCascades(vec3 position, vec3 normal, bool leafBack) {
     // Fade in world space so a snapped scroll does not move the transition.
     // Normally only one level is fetched, or two inside an overlap.
     for (int i = 0; i < int(lighting.giFocus.w); ++i) {
-        vec4 grid = lighting.giGrids[i];
-        if (grid.w <= 0.0 || radius >= 24.0 * grid.w) continue;
-        vec3 uv = (position - grid.xyz) / (64.0 * grid.w);
-        vec3 edge = min(uv, 1.0 - uv);
-        float inset = min(edge.x, min(edge.y, edge.z));
-        if (inset <= 0.0) continue;
-        float weight = (1.0 - smoothstep(16.0, 24.0, radius / grid.w))
-                     * smoothstep(0.0, 2.0 / 64.0, inset);
+        vec3 uv;
+        float weight = voxelCascadeWeight(position, radius, i, uv);
+        if (weight <= 0.0) continue;
         sum += (remaining * weight) * sampleProbeGrid(uv, normal, i, leafBack);
         remaining *= 1.0 - weight;
         if (remaining <= 0.0) break;

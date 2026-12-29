@@ -343,9 +343,14 @@ PbrLightingComponents evaluateLitSurfaceWithCurvature(
     const float eyeMask = smoothstep(0.0, 0.12, dot(normal, viewDirection));
     // Only the direct lobe sees the sun shadow. The BRDF applies material AO
     // once to the indirect terms, after geometric sky visibility.
-    const float dryHorizon = smoothstep(0.0, 0.22, dot(geomNormal, reflected));
+    // The split-sum BRDF already integrates a grazing lobe on a flat surface.
+    // Attenuating it above the tangent plane paints a dark band at a fixed
+    // viewing angle. Mask only the portion tilted below it by the normal map.
+    const float slope = roughness * roughness;
+    const float dryHorizon = clamp(1.0 + dot(geomNormal, reflected) / slope, 0.0, 1.0);
+    const float dryFacing = smoothstep(-slope, 0.0, dot(normal, viewDirection));
     const float specularAccess = skyAccess * mix(mix(0.28, 1.0, horizon),
-        dryHorizon * eyeMask, dryDielectric);
+        dryHorizon * dryHorizon * dryFacing, dryDielectric);
     const vec3 environmentRadiance =
         sampleEnvironment(normal, viewDirection, roughness)
         * (frame.skyAmbient.a * specularAccess);

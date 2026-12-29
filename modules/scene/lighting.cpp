@@ -268,6 +268,37 @@ constexpr std::size_t brick_row(std::size_t y, std::size_t z) noexcept {
     return z * gi_bricks_axis + y;
 }
 } // namespace
+void VoxelGridMotion::advance(glm::vec3 focus, double dt, float base_cell, double update_interval) noexcept {
+    const auto delta = focus - focus_;
+    focus_ = focus;
+    // A cut or a discontinuous clock must start from the actual new view.
+    if (!initialized_ || !(dt > 0.0 && dt <= 0.25) ||
+        glm::any(glm::greaterThanEqual(glm::abs(delta), glm::vec3(0.5F * gi_brick_size * base_cell)))) {
+        initialized_ = true;
+        velocity_ = lead_ = {};
+        return;
+    }
+    // Filter camera jitter without dividing a position delta by a tiny dt.
+    // Discard the previous direction immediately on a reversal.
+    constexpr float response = 0.05F;
+    const auto prior = glm::mix(velocity_, glm::vec3(0), glm::lessThan(velocity_ * delta, glm::vec3(0)));
+    velocity_ = (response * prior + delta) / (response + static_cast<float>(dt));
+    const double horizon = std::min(0.125, update_interval + 2.0 * dt);
+    lead_ = velocity_ * static_cast<float>(horizon);
+}
+
+glm::vec3 VoxelGridMotion::target(glm::vec3 center, float cell) const noexcept {
+    const float brick = gi_brick_size * cell;
+    const float limit = 0.5F * brick + cell;
+    // Advance the trigger by at most the width of the two-cell hysteresis.
+    // After a step the opposite face still has the same five-cell guarantee.
+    const auto predicted = focus_ + glm::clamp(lead_, -2.F * cell, 2.F * cell);
+    const auto next = glm::floor(predicted / brick + 0.5F) * brick;
+    const auto early = glm::mix(center, next, glm::greaterThan(glm::abs(predicted - center), glm::vec3(limit)));
+    const auto nearest = glm::floor(focus_ / brick + 0.5F) * brick;
+    return glm::mix(early, nearest, glm::greaterThan(glm::abs(early - focus_), glm::vec3(limit)));
+}
+
 void DirtyVoxelBricks::scroll(glm::vec3 origin) noexcept {
     const glm::vec3 steps = (origin - origin_) / (gi_brick_size * cell_);
     const glm::vec3 rounded{std::round(steps.x), std::round(steps.y), std::round(steps.z)};
@@ -437,12 +468,18 @@ void VoxelSceneTracker::finish_snapshot(std::span<DirtyVoxelBricks> grids) {
     world_bounds_.clear();
     coverage_min_ = glm::vec3(std::numeric_limits<float>::max());
     coverage_max_ = -coverage_min_;
+    const bool used_coarse_geometry = has_coarse_geometry_;
+    has_coarse_geometry_ = false;
     for (const auto &surface : current_) {
+        has_coarse_geometry_ |= surface.coarse_count != 0;
         const Bounds b = surface.world_bounds();
         world_bounds_.push_back(b);
         coverage_min_ = glm::min(coverage_min_, b.center - b.extent);
         coverage_max_ = glm::max(coverage_max_, b.center + b.extent);
     }
+    // A streaming edit can introduce the first proxy or remove the last one.
+    if (used_coarse_geometry != has_coarse_geometry_ && grids.size() > gi_first_coarse_cascade)
+        grids[gi_first_coarse_cascade].mark_all();
 }
 glm::vec3 VoxelSceneTracker::grid_center(glm::vec3 eye, float cell) const noexcept {
     if (world_bounds_.empty()) return eye;

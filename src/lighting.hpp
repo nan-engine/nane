@@ -68,6 +68,8 @@ inline constexpr unsigned gi_geometry_resolution = 128, gi_radiance_resolution =
 inline constexpr unsigned gi_bricks_axis = gi_geometry_resolution / gi_brick_size;
 inline constexpr unsigned gi_brick_count = gi_bricks_axis * gi_bricks_axis * gi_bricks_axis;
 inline constexpr unsigned gi_probe_resolution = gi_resolution / 2;
+// Both grids contributing to the first blend use the detailed silhouette.
+inline constexpr unsigned gi_first_coarse_cascade = 2;
 // The radiance image starts before the probe grid. Include this apron
 // on every axis, including the side behind the camera (voxel_light.comp).
 inline constexpr float gi_radiance_apron = .5F * (gi_radiance_resolution - gi_resolution);
@@ -194,6 +196,18 @@ struct LightingStatistics {
     double oldest_geometry_ms = 0.0;
     std::uint64_t mesh_bytes = 0;
 };
+// Predict only the next storage scroll. The sampling focus stays at the
+// current eye, independent of frame rate, acceleration or camera rotation.
+class VoxelGridMotion {
+  public:
+    void advance(glm::vec3 focus, double dt, float base_cell, double update_interval) noexcept;
+    [[nodiscard]] glm::vec3 target(glm::vec3 center, float cell) const noexcept;
+
+  private:
+    glm::vec3 focus_{}, velocity_{}, lead_{};
+    bool initialized_ = false;
+};
+
 class DirtyVoxelBricks {
   public:
     void reset(glm::vec3 origin, float cell) noexcept;
@@ -256,6 +270,11 @@ class VoxelSceneTracker {
     void set_transform(SceneNodeId id, TransformRows transform, std::span<DirtyVoxelBricks> grids,
                        bool runtime_driven = false) noexcept;
     [[nodiscard]] float coverage_radius(glm::vec3 focus) const noexcept;
+    // A parent may reuse child voxels only when both rasterize the same
+    // source. Otherwise a scroll would replace geometry at a fixed world point.
+    [[nodiscard]] bool inherits_geometry(unsigned cascade) const noexcept {
+        return cascade > 0 && (cascade != gi_first_coarse_cascade || !has_coarse_geometry_);
+    }
     [[nodiscard]] std::span<const VoxelSurface> surfaces() const noexcept { return current_; }
     [[nodiscard]] std::span<const Bounds> world_bounds() const noexcept { return world_bounds_; }
     [[nodiscard]] glm::vec3 grid_center(glm::vec3 eye, float cell) const noexcept;
@@ -264,6 +283,7 @@ class VoxelSceneTracker {
         next_.clear();
         world_bounds_.clear();
         coverage_min_ = coverage_max_ = {};
+        has_coarse_geometry_ = false;
     }
 
   private:
@@ -271,6 +291,7 @@ class VoxelSceneTracker {
     // The candidate scan reads only these contiguous bounds, not full surface records.
     std::vector<Bounds> world_bounds_{};
     glm::vec3 coverage_min_{}, coverage_max_{};
+    bool has_coarse_geometry_ = false;
 };
 [[nodiscard]] std::array<glm::mat4, 4> shadow_cascades(const glm::mat4 &view, float aspect,
                                                        glm::vec3 light_direction,

@@ -10,6 +10,14 @@ layout(set=0, binding=17, rgba16f) uniform writeonly image3D probes;
 
 // RGB accumulates premultiplied bounce radiance. Alpha transmits the sky.
 vec4 traceCone(vec3 start, vec3 direction) {
+    float scale = float(1u << work.cascade);
+    // A horizontal cone grazing a floor starts to integrate the floor itself
+    // as the footprint grows. Tilt only those rays by the extra half-cell
+    // relative to the finest grid. Axial up/down and sloped rays stay fixed.
+    if (direction.y == 0.0) {
+        float lift = 0.5 * (1.0 - 1.0 / scale);
+        direction = normalize(direction + vec3(0, lift, 0));
+    }
     vec3 stepUv = direction / 96.0;
     vec4 result = vec4(0, 0, 0, 1);
     float distanceCells = 1.5;
@@ -19,6 +27,12 @@ vec4 traceCone(vec3 start, vec3 direction) {
     for (int i = 0; i < 6; ++i) {
         vec3 uv = start + distanceCells * stepUv;
         vec4 sampleValue = textureLod(radiance, uv, min(lod, 2.0));
+        // A distant partial footprint can cover a whole street on a coarse
+        // grid. Beyond the finest trace, fade that uncertainty over its halo.
+        // Preserve the contact tap, solid blockers and premultiplied radiance.
+        float farField = smoothstep(10.0, 16.0, distanceCells * scale)
+                       * smoothstep(1.5, 2.5, distanceCells);
+        sampleValue *= mix(1.0, smoothstep(0.5, 1.0, sampleValue.a), farField);
         result.rgb += result.a * sampleValue.rgb;
         result.a *= 1.0 - clamp(sampleValue.a, 0.0, 1.0);
         if (result.a <= 0.04) break;

@@ -4106,9 +4106,9 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         if (!morph.flags && !shell && gi_provisioned_ && (source.material_index >= model.materials.size() ||
             !model.materials[source.material_index].grass_wind.deforms_geometry())) {
             std::vector<GiTriangle> triangles;
-            const auto coarse_indices = gi_coarse_indices(model, source);
+            const auto coarse = gi_coarse_range(model, source);
             gi_count = static_cast<std::uint32_t>(source.index_count / 3);
-            gi_coarse_count = coarse_indices / 3;
+            gi_coarse_count = coarse.count / 3;
             triangles.reserve(static_cast<std::size_t>(gi_count) + gi_coarse_count);
             const auto append = [&](std::uint64_t first, std::uint64_t count) {
                 const auto position = [&](std::uint64_t index) {
@@ -4119,7 +4119,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                     triangles.push_back({position(i), position(i + 1), position(i + 2)});
             };
             append(source.first_index, source.index_count);
-            append(source.lod_first.back(), coarse_indices);
+            append(coarse.first, coarse.count);
             gi_first = append_gi_triangles(triangles);
         }
         // Compute once during upload, in the same V-flipped coordinates as the

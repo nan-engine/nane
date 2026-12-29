@@ -972,11 +972,20 @@ private:
     void start_voxel_job(unsigned cascade);
     void prepare_voxel_batch(FrameContext &frame);
     void prepare_voxel_cascades(FrameContext &frame, glm::vec3 camera, double dt);
-    [[nodiscard]] static std::uint32_t gi_coarse_indices(const CookedModelAsset &model,
-                                                         const CookedModelSubmesh &part) noexcept {
-        // Reuse the cooked canopy and trunk silhouettes when the voxel footprint grows.
-        const auto count = part.lod_count.back();
-        return model.vegetation && count <= part.index_count / 4 ? count : 0U;
+    struct GiIndexRange {
+        std::uint32_t first{}, count{};
+    };
+    [[nodiscard]] static GiIndexRange gi_coarse_range(const CookedModelAsset &model,
+                                                       const CookedModelSubmesh &part) noexcept {
+        // A final screen LOD can be a few disconnected cards. Keep the most
+        // detailed intermediate silhouette within the existing upload budget.
+        if (model.vegetation) {
+            for (std::size_t level = 1; level < part.lod_count.size(); ++level) {
+                const auto count = part.lod_count[level];
+                if (count && count <= part.index_count / 4) return {part.lod_first[level], count};
+            }
+        }
+        return {};
     }
     void snapshot_voxel_scene();
     [[nodiscard]] std::uint32_t append_gi_triangles(std::span<const GiTriangle> triangles);
@@ -1375,6 +1384,7 @@ private:
         std::chrono::steady_clock::time_point dirty_since{};
         bool initialized = false, urgent = false, relight = false, urgent_relight = false;
     };
+    VoxelGridMotion voxel_motion_{};
     std::array<VoxelCascade, gi_cascade_count> voxel_cascades_{};
     unsigned voxel_job_cascade_ = 0, voxel_light_cascade_ = 0;
     unsigned voxel_next_geometry_ = 0, voxel_next_light_ = 0;
