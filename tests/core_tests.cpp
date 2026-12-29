@@ -3369,8 +3369,8 @@ int main(int argc, char** argv) {
                 return a.model_row_0 == b.model_row_0 && a.model_row_1 == b.model_row_1 && a.model_row_2 == b.model_row_2;
             };
             const auto scene_file = layer_root / "meadow.json";
-            const nane::ObjectLod grass_lod{1.5F, .45F, 3};
-            const nane::ObjectLod picked_lod{2.F, 0.F, 1};
+            const nane::ObjectLod grass_lod{1.5F, .45F, 3, nane::LodFadePattern::bayer8, .35F};
+            const nane::ObjectLod picked_lod{2.F, 0.F, 1, nane::LodFadePattern::off};
             const auto picked = expected.back().placement;
             {
                 auto hierarchy = meadow;
@@ -3396,6 +3396,22 @@ int main(int argc, char** argv) {
                        build(saved).models.size() == expected.size()+1 && models.back().lod == nane::ObjectLod{} &&
                        models[expected.size()-1].lod == picked_lod && models.front().lod == grass_lod,
                        "explicit default and sparse placement overrides survive scene IO");
+                auto json = nlohmann::json::parse(std::ifstream(scene_file));
+                auto& lod = json["nodes"].back()["lod"];
+                expect(!lod.contains("fade") && !lod.contains("fade_seconds"),
+                       "inherited defaults retain the legacy JSON shape");
+                lod = {{"fade","inherit"}, {"fade_seconds",.05}};
+                { std::ofstream output(scene_file); output << json; }
+                expect(nane::load_scene_file(scene_file,saved,error) && build(saved).models.size()==expected.size()+1 &&
+                       !models.back().lod.fade && models.back().lod.fade_seconds == .05F,
+                       "explicit inheritance allows an independent duration");
+                for (const auto& bad : {nlohmann::json{{"fade","bayer16"}}, nlohmann::json{{"fade",false}},
+                                        nlohmann::json{{"fade_seconds",0}}, nlohmann::json{{"fade_seconds",2.01}},
+                                        nlohmann::json{{"fade_seconds","1"}}}) {
+                    lod = bad;
+                    { std::ofstream output(scene_file); output << json; }
+                    expect(!nane::load_scene_file(scene_file,saved,error), "invalid object fade is rejected");
+                }
                 hierarchy.node(model)->get().lod.reset();
                 hierarchy.node(branch)->get().lod.reset();
                 build(hierarchy);

@@ -254,7 +254,10 @@ static_assert(material_scale_offset == 15904); // std140 in surface_lighting_com
 constexpr auto motion_offset = material_scale_offset + sizeof(glm::vec4);
 static_assert(motion_offset == 15920);
 struct alignas(16) CameraReprojection { glm::mat4 previous_clip; glm::vec4 jitter; };
-constexpr auto frame_uniform_bytes = motion_offset + sizeof(CameraReprojection);
+constexpr auto morph_offset = motion_offset + sizeof(CameraReprojection);
+static_assert(morph_offset == 16000);
+using MorphFrame = std::array<std::array<float, 4>, 2>;
+constexpr auto frame_uniform_bytes = morph_offset + sizeof(MorphFrame);
 static_assert(frame_uniform_bytes <= 16384); // Vulkan minimum maxUniformBufferRange
 constexpr unsigned inland_grid_vertices = 6 * 16 * 64;
 static_assert(offsetof(FrameUniforms, surface_seconds) == 464);
@@ -1031,9 +1034,10 @@ GraphicsPipeline* VulkanRenderer::model_geometry_pipeline(
         return ordinary;
     const bool impostor_blend = submesh.impostor_sphere.w != 0.F && scene_impostors_fit_ &&
         visibility_settings_.impostor_type != ImpostorType::off && visibility_settings_.lod && lod_fade_pattern_ != LodFadePattern::off;
-    if (impostor_blend && lod_fade_actual() == LodFadePattern::off) {
-        // Cluster cuts do not use mesh-LOD temporal fades. Only participating
-        // trees need the dither-aware depth prepass during the spatial handoff.
+    const bool local_fade = draw.local_lod_fade && visibility_settings_.lod && !cluster_only_scene_;
+    if ((impostor_blend || local_fade) && lod_fade_actual() == LodFadePattern::off) {
+        // A mixed instanced draw needs complementary coverage in both passes.
+        // Other draw groups can still use the opaque fast path.
         if (ordinary == depth_geometry_.models) return lod_depth_model_;
         if (ordinary == depth_temporal_geometry_.models) return lod_depth_temporal_model_;
         for (std::size_t i = 0; i < depth_msaa_geometry_.size(); ++i)
@@ -1041,7 +1045,7 @@ GraphicsPipeline* VulkanRenderer::model_geometry_pipeline(
     }
     const auto coverage = foliage_draw_coverage(draw.coverage, visibility_settings_.foliage_alpha.mode);
     if (ordinary->opaque && !(coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask)) &&
-        (ordinary == model_shadow_pipeline_ || (lod_fade_actual() == LodFadePattern::off && !impostor_blend))) {
+        (ordinary == model_shadow_pipeline_ || (lod_fade_actual() == LodFadePattern::off && !impostor_blend && !local_fade))) {
         if (draw.opaque_surface == OpaqueSurface::standard && ordinary->standard) return ordinary->standard;
         if (draw.opaque_surface == OpaqueSurface::skin && ordinary->skin) return ordinary->skin;
         return ordinary->opaque;
@@ -1297,6 +1301,8 @@ void VulkanRenderer::initialize(VulkanContext &context, SDL_Window *window,
     shadow_wind_clock_.fill(0.);
     scene_wind_ = {};
     previous_wind_forcing_ = previous_wind_pixel_plane_ = {};
+    morph_weights_ = previous_morph_weights_ = {1,1,1,1};
+    active_morph_channels_ = 0;
     gpu_grass_wind_seconds_ = previous_gpu_grass_wind_seconds_ = 0.0F;
     gpu_grass_instances_ = 0;
     has_grass_waves_ = false;
@@ -1507,6 +1513,11 @@ void VulkanRenderer::create_frame_contexts() {
                 VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
                 0,
                 "editor scene instance buffer");
+            frame.morph_factors.create(*context_, scene_instance_capacity * sizeof(glm::vec2),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VMA_MEMORY_USAGE_AUTO,
+                VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT | VMA_ALLOCATION_CREATE_MAPPED_BIT,
+                "static morph factors");
+            frame.morph_factor_revision = 0;
             frame.scene_upload_buffer.create(
                 *context_,
                 static_cast<VkDeviceSize>(scene_upload_bytes),
@@ -1573,6 +1584,7 @@ void VulkanRenderer::destroy_frame_contexts() noexcept {
         frame.pick_depth.destroy();
         frame.pick_readback.destroy();
         frame.scene_upload_buffer.destroy();
+        frame.morph_factors.destroy();
         frame.scene_instance_buffer.destroy();
 #endif
         frame = {};
@@ -3645,6 +3657,12 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
     }
     const CookedModelAsset &model = *prepared.model;
     for (const auto& material : model.materials) {
+        if (material.morph.flags && (!material.morph.channel() || material.morph.channel() > morph_weights_.size() ||
+            model.is_skinned() || !model.impostors.empty() || model.spherical_impostor ||
+            material.grass_wind.enabled || material.tessellation.enabled())) {
+            error = "Static morph requires a rigid model without material wind, relief or impostors: " + material.name;
+            return std::nullopt;
+        }
         if (!has_material_program(material.shader_id)) {
             error = "Missing project shader " + std::to_string(material.shader_id) +
                     " for " + material.name + ". Compile project materials and reopen the project.";
@@ -3957,7 +3975,9 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                 if (slot) editor_texture_assets_[*slot].impostor = true;
         }
         auto wind = material ? project_wind(vegetation_, material->grass_wind) : GrassWindUniform{};
-        if (profile.w != 0.F) {
+        // The vegetation tag may be inferred from sibling foliage materials.
+        // A project-controlled rigid shell must not inherit their automatic wind.
+        if (profile.w != 0.F && !(material && material->morph.flags)) {
             wind.wave = profile;
         } else if (wind.wave.w != 0.F) {
             // Tagged scene vegetation follows the same heading as the clouds.
@@ -4062,6 +4082,8 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                 model.materials[source.material_index].tessellation;
             coverage = model.materials[source.material_index].coverage;
         }
+        const auto morph = source.material_index < model.materials.size()
+            ? model.materials[source.material_index].morph : StaticMorph{};
         glm::vec3 gi_albedo(1);
         TextureAlphaDistribution gi_alpha{};
         if (source.material_index < model.materials.size()) {
@@ -4081,7 +4103,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         }
         std::uint32_t gi_first = 0, gi_count = 0, gi_coarse_count = 0;
         // Moving blades receive indirect light, but cannot be static voxel occluders.
-        if (!shell && gi_provisioned_ && (source.material_index >= model.materials.size() ||
+        if (!morph.flags && !shell && gi_provisioned_ && (source.material_index >= model.materials.size() ||
             !model.materials[source.material_index].grass_wind.deforms_geometry())) {
             std::vector<GiTriangle> triangles;
             const auto coarse_indices = gi_coarse_indices(model, source);
@@ -4147,7 +4169,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         std::optional<Bounds> geometry_bounds;
         std::uint64_t weather_cells = ~std::uint64_t{};
         std::vector<JointBounds> joint_bounds;
-        if (!model.vegetation && material.model != MaterialModel::gpu_grass && !tessellation.enabled() &&
+        if ((!model.vegetation || morph.flags) && material.model != MaterialModel::gpu_grass && !tessellation.enabled() &&
             !(coverage & material_grass_wind_bit)) {
             struct Range {
                 glm::vec3 lo{std::numeric_limits<float>::max()}, hi{std::numeric_limits<float>::lowest()};
@@ -4163,6 +4185,19 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                     const auto& pos = model.vertices[index].position;
                     const glm::vec3 p(pos[0], pos[1], pos[2]);
                     part.add(p);
+                    if (morph.flags) {
+                        const auto& vertex = model.vertices[index];
+                        const float distance = vertex.texcoord[0];
+                        if (morph.flags & StaticMorph::along_tangent) {
+                            // Also cover SNORM quantization and normalization on packed uploads.
+                            const glm::vec3 direction(vertex.tangent[0], vertex.tangent[1], vertex.tangent[2]);
+                            const auto reach = glm::max(glm::abs(direction), glm::vec3(1)) * std::abs(distance);
+                            part.add(p - reach);
+                            part.add(p + reach);
+                        } else {
+                            part.add(p - glm::vec3(0, distance, 0));
+                        }
+                    }
                     if (!model.is_skinned()) continue;
                     const auto& skin = model.skin_vertices[index];
                     for (std::size_t k = 0; k < skin.weights.size(); ++k) {
@@ -4172,9 +4207,15 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                 }
             }
             if (part.lo.x <= part.hi.x) geometry_bounds = part.bounds();
+            if (morph.flags && geometry_bounds) {
+                const auto& b = *geometry_bounds;
+                gpu_asset.bounds.extent = glm::max(gpu_asset.bounds.extent,
+                    glm::abs(b.center - gpu_asset.bounds.center) + b.extent);
+                gpu_asset.occlusion_boxes.clear();
+            }
             // A mountain range can surround an empty valley. Build a sparse
-            // footprint once, without splitting the mesh or adding draws.
-            if (geometry_bounds && !model.is_skinned() && !shell &&
+            // footprint only where vertices cannot move into initially empty cells.
+            if (!morph.flags && geometry_bounds && !model.is_skinned() && !shell &&
                 std::max(geometry_bounds->extent.x, geometry_bounds->extent.z) > 64.F) {
                 const auto& b = *geometry_bounds;
                 const glm::vec2 origin{b.center.x, b.center.z};
@@ -4223,6 +4264,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
             .default_bindings = default_bindings[material_slot] != 0,
             .sampled_maps = sampled_maps[material_slot],
             .material_record = material_records[material_slot],
+            .morph = morph,
             .lod_sphere = lod_sphere,
             .impostor_sphere = glm::vec4(glm::vec3(impostor_sphere), shell ? -impostor_sphere.w : impostor_sphere.w),
             .impostor_type = proxy_type,
@@ -4239,7 +4281,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
             .lod_count = source.lod_count,
             .lod_error = lod_errors,
             .meshlet_lods = use_meshlets ? prepared.meshlets.submeshes[submesh_index] : MeshletLods{},
-            .clusters = prepared.clusters.empty() ? std::vector<ClusterLodNode>{} : prepared.clusters[submesh_index],
+            .clusters = morph.flags || prepared.clusters.empty() ? std::vector<ClusterLodNode>{} : prepared.clusters[submesh_index],
         });
         const bool legacy_blades = material.model == MaterialModel::gpu_grass &&
                                    !(coverage & material_grass_wind_bit);
@@ -4308,7 +4350,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
     if (!model.is_skinned()) {
         std::vector<std::uint64_t> edges;
         for (auto& part : gpu_asset.submeshes) {
-            if (part.index_count < 12 || part.index_count > 262144 || part.index_count % 3 ||
+            if (part.morph.flags || part.index_count < 12 || part.index_count > 262144 || part.index_count % 3 ||
                 part.coverage & (material_coverage_two_sided_bit | material_coverage_alpha_mask_bit |
                                  material_coverage_transparent_mask)) continue;
             const auto ids = std::span(model.indices).subspan(part.first_index, part.index_count);
@@ -4347,7 +4389,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
             (maximum_editor_model_gpu_bytes - editor_model_gpu_bytes_ - gpu_bytes) / 4});
         std::vector<std::uint32_t> scratch;
         for (auto& part : gpu_asset.submeshes) {
-            if (part.index_count < 2400 || part.index_count > 3000000 || part.impostor_sphere.w < 0 ||
+            if (part.morph.flags || part.index_count < 2400 || part.index_count > 3000000 || part.impostor_sphere.w < 0 ||
                 part.coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask) ||
                 part.material.model == MaterialModel::strand_hair || part.material.model == MaterialModel::gpu_grass)
                 continue;
@@ -4457,7 +4499,7 @@ bool VulkanRenderer::prepare_editor_model(
         return false;
     }
     const auto index = find_or_load_editor_model(
-        asset_root, relative_path, error);
+        asset_root, relative_path, error, async_assets_);
     if (!index) {
         return false;
     }
@@ -4600,20 +4642,31 @@ const CookedModelCollision* VulkanRenderer::editor_model_collision(
     return nullptr;
 }
 
+bool VulkanRenderer::load_play_scene(const SceneDocument& scene,const SceneRenderView& view,
+    const std::filesystem::path& root,std::string& error) {
+    // The streaming and blocking paths share one upload batch on this thread.
+    if (assets_pending()) {
+        error = "Cannot load a gameplay snapshot while model uploads are pending.";
+        return false;
+    }
+    return build_editor_scene(view,root,error,true,false,&scene);
+}
+
 bool VulkanRenderer::update_play_scene(const SceneDocument& scene,const SceneRenderView& view,
     const std::filesystem::path& root,std::string& error) {
-    return build_editor_scene(view,root,error,true,&scene);
+    return build_editor_scene(view,root,error,true,async_assets_,&scene);
 }
 
 bool VulkanRenderer::update_editor_scene(
     const SceneRenderView& view,
     const std::filesystem::path& asset_root,
     std::string& error) {
-    return build_editor_scene(view, asset_root, error, true);
+    return build_editor_scene(view, asset_root, error, true, async_assets_);
 }
 
 bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::filesystem::path& asset_root,
-                                      std::string& error, bool include_impostors,const SceneDocument* scene) {
+                                      std::string& error, bool include_impostors, bool stream_models,
+                                      const SceneDocument* scene) {
     error.clear();
     if (!authored_scene_enabled_ ||
         (view.revision != 0U && view.revision == editor_scene_revision_)) {
@@ -4703,6 +4756,12 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     selection_.visible = false;
     ++pick_generation_;
     scene_metadata_.clear();
+    morph_bindings_.clear();
+    morph_factors_.clear();
+    ++morph_factor_revision_;
+    morph_material_revision_ = 0;
+    settle_morph_history_ = false;
+    active_morph_channels_ = 0;
     (void)set_entity_materials({});
     authored_light_count_ = 0;
     gi_local_dirty_ = true;
@@ -4780,11 +4839,11 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         })) {
         texture_evictions_ += editor_texture_assets_.size();
         reset_editor_asset_cache();
-        return build_editor_scene(view, asset_root, error, include_impostors,scene);
+        return build_editor_scene(view, asset_root, error, include_impostors, stream_models, scene);
     }
     if (scene && detail_feedback_) select_cold_groups(*scene,view,asset_root);
     std::unordered_map<std::string, std::string> batch_load_errors;
-    if (!async_assets_ && !editor_model_sort_scratch_.empty()) {
+    if (!stream_models && !editor_model_sort_scratch_.empty()) {
         std::vector<std::string> missing_paths;
         std::string_view prev_path;
         for (const std::uint32_t model_idx : editor_model_sort_scratch_) {
@@ -4829,11 +4888,12 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         }
         if (!batch_failed) {
             asset_index = find_or_load_editor_model(
-                asset_root, asset_path, load_error);
+                asset_root, asset_path, load_error, stream_models);
         }
         if (!asset_index) {
             if (error.empty()) {
-                error = std::move(load_error);
+                if (!stream_models && load_error.empty()) load_error = "Model was not ready after synchronous upload.";
+                if (!load_error.empty()) error = std::string(asset_path) + ": " + load_error;
             }
             complete = false;
             group_begin = group_end;
@@ -4862,7 +4922,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         }
         if (parts && instance_count > (scene_draw_capacity_ - editor_scene_instances_.size()) / parts) {
             // Rebuild without optional shell records before dropping any authored model.
-            if (include_impostors) return build_editor_scene(view, asset_root, error, false,scene);
+            if (include_impostors) return build_editor_scene(view, asset_root, error, false, stream_models, scene);
             if (error.empty()) {
                 error =
                     "Imported model submeshes exceed the bounded "
@@ -4917,6 +4977,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
                     opaque_surface = OpaqueSurface::skin;
                 }
             }
+            if (submesh.morph.flags) active_morph_channels_ |= 1U << (submesh.morph.channel() - 1U);
             has_local_aa_draws_ |= local_aa;
             has_grass_waves_ |= (draw_coverage & material_grass_wind_bit) != 0;
             if (submesh.material.model == MaterialModel::gpu_grass)
@@ -4939,7 +5000,12 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
                 const auto bounds = !asset.is_skinned() && submesh.geometry_bounds
                     ? *submesh.geometry_bounds : asset.bounds;
                 scene_metadata_.push_back({model.id, bounds, false, model.layer_id, model.placement,
-                    model.lod.valid() ? model.lod : ObjectLod{}});
+                    model.lod.valid() ? model.lod : ObjectLod{}, submesh.morph});
+                if (model.id && submesh.morph.binding()) {
+                    morph_bindings_.push_back({model.id.index, submesh.morph.binding() - 1U, morph_factor_revision_});
+                    morph_factors_.emplace_back(1.F);
+                    scene_metadata_.back().morph_slot = static_cast<unsigned>(morph_bindings_.size());
+                }
             }
             const bool is_transparent_or_hair =
                 (submesh.coverage & material_coverage_transparent_mask) != 0U ||
@@ -5111,7 +5177,13 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         (view.terrain_visible ? terrain_triangle_count : 0U) + (snow_surface_.drawable() ? snow_surface_.triangle_count() : 0U) +
         (view.sky_visible ? sky_triangle_count : 0U) +
         (view.ocean_visible ? 1U : 0U) + inland_water_count_ * (inland_grid_vertices / 3);
-    for (const EditorModelDraw& draw : editor_model_draws_) {
+    local_lod_fades_ = false;
+    for (auto& draw : editor_model_draws_) {
+        const auto sources = std::span{scene_metadata_}.subspan(draw.first_instance, draw.instance_count);
+        draw.local_lod_fade = std::ranges::any_of(sources, [](const auto& source) {
+            return source.lod.fade.value_or(LodFadePattern::off) != LodFadePattern::off;
+        });
+        local_lod_fades_ |= draw.local_lod_fade;
         authored_scene_triangle_count_ +=
             static_cast<std::uint64_t>(draw.index_count / 3U) *
             draw.instance_count;
@@ -5139,6 +5211,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     instance_lods_.assign(scene_metadata_.size(), 0);
     if (has_skin_receiver && !model_occluders_.empty()) build_sky_occluders();
     instance_lod_fades_.assign(scene_metadata_.size(), {});
+    lod_fades_active_ = false;
     reset_lod_fades_ = true;
     instance_visibility_.resize(scene_metadata_.size());
     world_bounds_.resize(scene_metadata_.size());
@@ -5156,7 +5229,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
     packet_document_revision_ = 0;
     shadow_dirty_ = true;
     static_shadow_valid_ = static_shadow_seen_ = static_shadow_clean_live_mask_ = 0;
-    moving_shadow_casters_ = false;
+    moving_shadow_casters_ = active_morph_channels_ != 0;
     // Authored snapshots may add/remove geometry or change materials. Only
     // the runtime transform API can preserve temporal history across updates.
     invalidate_temporal_history();
@@ -5167,7 +5240,7 @@ bool VulkanRenderer::build_editor_scene(const SceneRenderView& view, const std::
         const auto& mesh = asset.submeshes[draw.submesh_index];
         // Tree trunks and cutouts share a canopy profile, independent of the
         // grass material flag. Their shadow vertices follow the wind as well.
-        draw.static_caster = !asset.is_skinned() && asset.wind.canopy == 0.F &&
+        draw.static_caster = !mesh.morph.flags && !asset.is_skinned() && asset.wind.canopy == 0.F &&
             !(draw.coverage & (material_coverage_transparent_mask | material_grass_wind_bit)) &&
             mesh.material.model != MaterialModel::gpu_grass && mesh.material.model != MaterialModel::strand_hair;
         if (!asset.is_skinned()) continue;
@@ -7004,7 +7077,7 @@ void VulkanRenderer::create_descriptors() {
         },
         VkDescriptorPoolSize{
             .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .descriptorCount = descriptor_set_count * (profile_mips_ ? 5U : 4U),
+            .descriptorCount = descriptor_set_count * (profile_mips_ ? 6U : 5U),
         },
         VkDescriptorPoolSize{
             .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -7221,6 +7294,16 @@ void VulkanRenderer::create_descriptors() {
             scene_writes.data(),
             0,
             nullptr);
+#if NANE_EDITOR_ENABLED
+        if (authored_scene_enabled_) {
+            const auto& factors = frames_[index].morph_factors;
+            const VkDescriptorBufferInfo info{factors.handle(), 0, factors.size()};
+            const VkWriteDescriptorSet bind{.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = scene_set, .dstBinding = 11, .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &info};
+            vkUpdateDescriptorSets(context_->device(), 1, &bind, 0, nullptr);
+        }
+#endif
         const auto &visible = frames_[index].visibility.visible ? frames_[index].visibility.visible
                                                                 : frames_[index].workload_buffer;
         const VkDescriptorBufferInfo visibility_info{visible.handle(), 0, visible.size()};
@@ -7737,8 +7820,8 @@ void VulkanRenderer::record_point_shadows(VkCommandBuffer command, FrameContext&
         // A skinned model in the editor can be in bind pose for thousands of
         // frames. Cube depths depend on actual transforms and poses, not the
         // camera or emission scale. Check for newly visible lights first.
-        const std::array<std::uint64_t, 3> revisions{
-            runtime_transforms_.revision(), skin_palette_revision_, skinned_draw_revision_};
+        const std::array<std::uint64_t, 4> revisions{
+            runtime_transforms_.revision(), skin_palette_revision_, skinned_draw_revision_, morph_revision_};
         const bool casters_changed = revisions != point_shadow_revisions_;
         if (!first && !casters_changed) {
             bool complete = true;
@@ -9545,6 +9628,7 @@ void VulkanRenderer::update_frame_uniform(
 #if NANE_EDITOR_ENABLED
     if (authored_scene_enabled_ && mode_ != RunMode::instancing) {
         const auto rotation = glm::transpose(glm::mat3(view_matrix));
+        prepare_morph_factors(frame);
         prepare_scene_packet(unjittered_view_projection, -(rotation * glm::vec3(view_matrix[3])),
                              extent);
     }
@@ -9592,6 +9676,9 @@ void VulkanRenderer::update_frame_uniform(
         static_cast<float>(extent.width) / static_cast<float>(display_extent.width),
         static_cast<float>(extent.height) / static_cast<float>(display_extent.height), 0.F, 0.F};
     frame.uniform_buffer.write(std::as_bytes(std::span{&material_scale, 1}), material_scale_offset);
+    const MorphFrame morph_frame{morph_weights_, temporal_history_valid_ ? previous_morph_weights_ : morph_weights_};
+    frame.uniform_buffer.write(std::as_bytes(std::span{morph_frame}), morph_offset);
+    previous_morph_weights_ = morph_weights_;
     const auto& clouds = weather_.clouds();
     const float heading = glm::radians(weather_.available() ? clouds.wind_direction : 33.6900675F);
     const float force = wind_force(weather_.available() ? clouds.wind_speed : 16.F);
@@ -9881,6 +9968,7 @@ void VulkanRenderer::create_pipeline() {
                                      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                                      .descriptorCount = 1,
                                      .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT},
+        VkDescriptorSetLayoutBinding{11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, model_stages, nullptr},
         VkDescriptorSetLayoutBinding{7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
         VkDescriptorSetLayoutBinding{8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
         VkDescriptorSetLayoutBinding{9, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_TASK_BIT_EXT, nullptr},
@@ -9888,7 +9976,7 @@ void VulkanRenderer::create_pipeline() {
     };
     unsigned binding_count=7;
 #if NANE_EDITOR_ENABLED
-    binding_count=use_tasks_ ? 10U : editor_output_enabled_ ? 9U : (overlay_picking ? 8U : 7U);
+    binding_count=use_tasks_ ? 11U : editor_output_enabled_ ? 10U : (overlay_picking ? 9U : 8U);
 #endif
     if (profile_mips_) bindings[binding_count++]=bindings.back();
     const VkDescriptorSetLayoutCreateInfo descriptor_info{
@@ -10663,6 +10751,7 @@ void VulkanRenderer::create_pipeline() {
                 ? static_cast<std::uint32_t>(offsetof(PackedModelVertex, texcoord))
                 : static_cast<std::uint32_t>(offsetof(CookedModelVertex, texcoord)),
         },
+        editor_model_vertex_attributes[3],
     };
     const VkPipelineVertexInputStateCreateInfo
         editor_model_depth_vertex_input{
@@ -12003,8 +12092,8 @@ void VulkanRenderer::create_pipeline() {
             samples.rasterizationSamples = count;
             mask.scene = make_mask("selection.vert.spv", "selection.frag.spv", vertex_input, 1);
             mask.terrain = make_mask("selection_terrain.vert.spv", "selection.frag.spv", terrain_vertex_input, 1);
-            mask.models = make_mask("selection_model.vert.spv", "selection_model.frag.spv", editor_model_depth_vertex_input, 2);
-            mask.models->grass = make_mask("selection_model.vert.spv", "selection_model.frag.spv", editor_model_depth_vertex_input, 2, true);
+            mask.models = make_mask("selection_model.vert.spv", "selection_model.frag.spv", editor_model_depth_vertex_input, 3);
+            mask.models->grass = make_mask("selection_model.vert.spv", "selection_model.frag.spv", editor_model_depth_vertex_input, 3, true);
             mask.models->card = make_mask("selection_card.vert.spv", "selection_card.frag.spv", editor_model_depth_vertex_input, 2);
             mask.spom_models = make_mask("selection_spom.vert.spv", "selection_spom.frag.spv", editor_model_vertex_input, 3);
         };
@@ -13452,6 +13541,9 @@ void VulkanRenderer::record_commands(
             glm::dot(glm::vec3(glm::row(hiz_view_projection_,3)),
                      glm::vec3(glm::row(frame.rendered_view_projection,3)))>=.70710678F) {
             history.view=surface_occlusion_;
+            history.scene_mask=scene_hiz_mask_;
+            history.scene_uniform=frame.visibility.uniform.handle();
+            history.scene_readers=hiz_readers();
             history.image={hiz_pyramid_.sampler(),hiz_pyramid_.view(),hiz_layout_};
             history.revision=hiz_stream_revision_;
             history.generation=hiz_generation_;
@@ -15253,10 +15345,13 @@ void VulkanRenderer::record_commands(
 #if NANE_EDITOR_ENABLED
         hiz_build_this_frame =
             should_use_hiz_occlusion() &&
-            (!hiz_valid_ || hiz_view_projection_ != frame.rendered_view_projection ||
+            // A changing silhouette can reveal occluded geometry even after
+            // the camera stops. Refresh through the last paired draw.
+            (!hiz_valid_ || lod_fades_active_ || hiz_view_projection_ != frame.rendered_view_projection ||
              hiz_source_extent_.width != current_render_extent_.width ||
              hiz_source_extent_.height != current_render_extent_.height ||
              hiz_runtime_revision_ != runtime_transforms_.revision() ||
+             hiz_skin_revision_ != skin_palette_revision_ ||
              hiz_surface_revision_ != snow_surface_.depth_revision() ||
              hiz_document_revision_ != editor_scene_revision_);
 #endif
@@ -16630,8 +16725,7 @@ void VulkanRenderer::invalidate_temporal_history() noexcept {
     smaa_t2x_phase_ = 0U;
     fsr3_upscaler_.request_reset();
 #if NANE_EDITOR_ENABLED
-    runtime_transforms_.snap_history();
-    prev_committed_runtime_revision_ = 0U;
+    snap_runtime_transforms();
     for (SkinnedNodeSlot& slot : skinned_node_slots_) {
         slot.initialized_prev_pool = false;
     }

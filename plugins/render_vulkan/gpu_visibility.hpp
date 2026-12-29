@@ -33,6 +33,8 @@ struct alignas(16) WeatherVisibility {
     glm::vec4 limits{}; // max range, min fog transmission, snow extinction, shelter width (-1 disables rejection)
     friend bool operator==(const WeatherVisibility&, const WeatherVisibility&) = default;
 };
+// One word per row of the 32x32 history mask shared with surface_visibility.glsl.
+using HizHistoryMask = std::array<std::uint32_t, 32>;
 struct alignas(16) VisibilityUniforms {
     glm::mat4 view_projection{1};
     glm::mat4 hiz_view_projection{1};
@@ -44,6 +46,9 @@ struct alignas(16) VisibilityUniforms {
     std::array<float, OcclusionGrid::width * OcclusionGrid::height> grid{};
     glm::vec4 cover_center{}, cover_extent{};
     WeatherVisibility weather{};
+    HizHistoryMask invalid_history{};
+    float frame_seconds{};
+    std::uint32_t object_fades{};
 };
 struct alignas(16) ShadowVisibilityUniforms {
     std::array<glm::vec4, 24> cascade_planes{};
@@ -53,6 +58,8 @@ struct alignas(16) ShadowVisibilityUniforms {
 };
 static_assert(sizeof(VisibilitySource) == 32 && offsetof(VisibilityGroup, lod_sphere) == 96 && offsetof(VisibilityGroup, impostor_sphere) == 112 && sizeof(VisibilityGroup) == 128);
 static_assert(offsetof(VisibilityUniforms, grid) == 288);
+static_assert(offsetof(VisibilityUniforms, invalid_history) == 2656 && sizeof(HizHistoryMask) == 8 * 16);
+static_assert(offsetof(VisibilityUniforms, frame_seconds) == 2784 && offsetof(VisibilityUniforms, object_fades) == 2788);
 static_assert(offsetof(VisibilityGroup, weather_cells) == 88 && sizeof(WeatherVisibility) == 32);
 static_assert(sizeof(ShadowVisibilityUniforms) == 432);
 struct GpuVisibilityFrame {

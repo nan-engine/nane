@@ -14,11 +14,32 @@ Select a folder, model, vegetation layer or planting preset. In **Inspector → 
 | --- | --- |
 | Detail scale | Multiplies projected geometric error before testing mesh and cluster thresholds. Values above 1 retain detail farther away. The renderer quantizes the scale to steps of 1/128. |
 | Last mesh LOD | Sets the coarsest level of an authored mesh chain, from LOD 0 through LOD 5. Cluster selection uses its own hierarchy. |
+| Mesh LOD fade | Inherit scene, off, bayer4 or bayer8. Applies to transitions between mesh levels. |
+| Fade seconds | Enable the override to set 0.05 through 2 seconds. Clear it to use the current renderer duration. |
 | Impostor scale | Multiplies the renderer switch diameter and the asset scale. Higher values switch sooner. Zero keeps the mesh. Renderer Off and missing bakes still take precedence. |
 
 For procedural vegetation, select a layer or preset in the hierarchy and **Alt-click** in the viewport to restrict picking to that group. Enable **Override picked instance**. The outline and focus shortcut follow that instance. A grass patch or intact stand is one instance. The individual blades or triangles inside the mesh share the setting.
 
-Scenes and prefabs save optional `lod` objects with `detail_scale`, `max_level` and `impostor_scale`. Sparse `placement_lods` entries identify the patch, original candidate and optional split stand member independently of draw order. Density edits can temporarily hide a candidate. Replacing or reordering source patches or changing the random seed can change which plant occupies the slot. Reset stale overrides in the Inspector. For editor automation, `editor.selection.set` accepts a group handle and optional `ray_origin` and `ray_direction` vectors in world space and reports the picked placement.
+Scenes and prefabs save optional `lod` objects with `detail_scale`, `max_level`, `impostor_scale`, `fade` and `fade_seconds`. Sparse `placement_lods` entries identify the patch, original candidate and optional split stand member independently of draw order. Density edits can temporarily hide a candidate. Replacing or reordering source patches or changing the random seed can change which plant occupies the slot. Reset stale overrides in the Inspector. For editor automation, `editor.selection.set` accepts a group handle and optional `ray_origin` and `ray_direction` vectors in world space and reports the picked placement.
+
+### Per-object mesh transitions
+
+With `"lod_fade": "off"` at the scene root, add the following fields to a model node to blend just that instance. Keep any other existing `lod` fields.
+
+```json
+{
+  "lod": {
+    "fade": "bayer8",
+    "fade_seconds": 0.35
+  }
+}
+```
+
+An absent `lod` inherits the nearest group policy. Inside an explicit policy, omitting `fade` or using `"inherit"` follows the scene pattern, including live changes through `render.set_lod_fade`. Explicit `"off"` keeps a hard switch even with a scene-wide fade. Omitting `fade_seconds` follows the renderer duration independently. Scene and prefab saves omit inherited fields. The same JSON applies to loose files and binary publication.
+
+For a live edit, pass the node handle as `id` and a partial `lod` object to `editor.scene.update_node`. The first edit starts from the inherited settings. For example, `"lod": {"fade_seconds": 0.5}` preserves the pattern and detail settings. Pass `"fade_seconds": null` in the patch to restore the renderer duration, or `"lod": null` to restore group inheritance. Inspect the authored policy with `editor.scene.get_node` and persist with `editor.scene.save`.
+
+CPU and GPU visibility use matching screen-space masks for color and depth. Only a transition emits both mesh levels. A section missing at one level fades to or from empty coverage. Reversing a transition preserves the current weights. A third target, camera cut or long pause can snap to the target. Shadow maps keep their light-space LOD and cache. Global LOD must be enabled. Cluster cuts and the spatial mesh-to-impostor handoff retain their existing controls.
 
 ## Impostors
 

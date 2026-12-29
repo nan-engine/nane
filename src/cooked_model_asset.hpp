@@ -86,6 +86,17 @@ struct MaterialTessellation {
 
 static_assert(sizeof(MaterialTessellation) == 36U);
 
+// Low three bits select a 1-based SurfaceData weight. The GPU instance
+// replaces the upper three binding bits with a per-scene table index.
+struct StaticMorph {
+    static constexpr unsigned channel_mask = 7, along_tangent = 8, hide_zero = 16;
+    static constexpr unsigned binding_shift = 5, max_binding = 255U >> binding_shift;
+    std::uint8_t flags{};
+    // Zero is unbound. Otherwise values[binding() - 1] scales the frame channel.
+    [[nodiscard]] constexpr unsigned binding() const noexcept { return flags >> binding_shift; }
+    [[nodiscard]] constexpr unsigned channel() const noexcept { return flags & channel_mask; }
+};
+
 struct CookedModelMaterial {
     std::filesystem::path relative_path{};
     std::string name{};
@@ -110,6 +121,7 @@ struct CookedModelMaterial {
     // Matches the per-draw fragment push constant without changing instance ABI.
     std::uint32_t coverage = 0U;
     std::uint8_t surface_layer{}; // Opaque project material tag. Zero bypasses the extension.
+    StaticMorph morph{};
     std::uint16_t shader_id{};
     float shader_parameter = 1.F;
 };

@@ -4303,14 +4303,7 @@ void EditorUi::build_inspector(
     const bool scatter_group = node.kind == SceneNodeKind::vegetation_layer || node.kind == SceneNodeKind::vegetation_preset;
     if (object_page && (node.kind == SceneNodeKind::folder || node.kind == SceneNodeKind::model || scatter_group)) {
         ui_kit_.section_header(EditorIcon::cube, "Level of detail");
-        ObjectLod parent_lod{};
-        for (auto id = scene.parent(selected_node_); id; id = scene.parent(id)) {
-            const auto ancestor = scene.node(id);
-            if (ancestor && ancestor->get().lod) {
-                parent_lod = *ancestor->get().lod;
-                break;
-            }
-        }
+        const auto parent_lod = inherited_object_lod(scene, selected_node_);
         const auto controls = [&](const char* label, std::optional<ObjectLod>& value, ObjectLod inherited) {
             ImGui::PushID(label);
             bool enabled = value.has_value();
@@ -4327,6 +4320,38 @@ void EditorUi::build_inspector(
                 edited |= ImGui::SliderInt("##Last", &level, 0, int(model_lod_count) - 1, "LOD %d", ImGuiSliderFlags_AlwaysClamp);
                 settings.max_level = static_cast<unsigned>(level);
                 ImGui::SetItemTooltip("Coarsest allowed mesh level. LOD 0 keeps full geometry until the impostor switch.");
+                ui_kit_.property_row("Mesh LOD fade");
+                const auto mode = settings.fade ? to_token(*settings.fade).data() : "Inherit scene";
+                if (ImGui::BeginCombo("##Fade", mode)) {
+                    if (ImGui::Selectable("Inherit scene", !settings.fade)) {
+                        settings.fade.reset();
+                        edited = true;
+                    }
+                    for (const auto pattern : {LodFadePattern::off, LodFadePattern::bayer4, LodFadePattern::bayer8}) {
+                        if (ImGui::Selectable(to_token(pattern).data(), settings.fade == pattern)) {
+                            settings.fade = pattern;
+                            edited = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                ui_kit_.property_row("Fade seconds");
+                bool custom_time = settings.fade_seconds.has_value();
+                if (ImGui::Checkbox("##CustomTime", &custom_time)) {
+                    if (custom_time) settings.fade_seconds = renderer.lod_fade_seconds();
+                    else settings.fade_seconds.reset();
+                    edited = true;
+                }
+                ImGui::SetItemTooltip("Override the scene duration for mesh LOD transitions.");
+                ImGui::SameLine();
+                ImGui::BeginDisabled(!custom_time);
+                ImGui::SetNextItemWidth(-1.F);
+                float seconds = settings.fade_seconds.value_or(renderer.lod_fade_seconds());
+                if (ImGui::DragFloat("##Seconds", &seconds, .01F, .05F, 2.F, "%.2f", ImGuiSliderFlags_AlwaysClamp)) {
+                    settings.fade_seconds = seconds;
+                    edited = true;
+                }
+                ImGui::EndDisabled();
                 ui_kit_.property_row("Impostor scale");
                 edited |= ImGui::SliderFloat("##Impostor", &settings.impostor_scale, 0.F, 4.F, "%.2fx", ImGuiSliderFlags_AlwaysClamp);
                 ImGui::SetItemTooltip("Multiplies the renderer and asset switch diameter. Higher switches closer. Zero disables impostors.");

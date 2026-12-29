@@ -1,5 +1,6 @@
 #include "game_module_loader.hpp"
 #include "asset_vfs.hpp"
+#include "dev_asset_tree.hpp"
 #include "prepared_collision.hpp"
 #include "frame_plugins.hpp"
 #include "fly_camera.hpp"
@@ -36,6 +37,10 @@ struct CollisionBank {
     }
 };
 int simulate(const nane::RuntimeAssetRoot& root, std::uint32_t ticks,std::shared_ptr<nane::AssetVfs> content) {
+    if (root.development && content && content->index().binary) {
+        const auto tree = nane::inspect_binary_asset_tree(root.path);
+        if (!tree.diagnostic.empty()) std::cerr << "Dev warning: " << tree.diagnostic << '\n';
+    }
     if (content) nane::publish_assets(root.path,content);
     else content=nane::mount_runtime_assets(root);
     auto startup=content ? std::make_unique<nane::ContentServices>(root.project_root,nullptr) : nullptr;

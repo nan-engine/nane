@@ -14,9 +14,11 @@ layout(set=0,binding=0,std140) uniform View {
     mat4 vp, hizVp;
     vec4 planes[6], cameraPixels, guardError, hizParams;
     uvec4 flags;
+    #include "visibility_view_tail.glsl"
 } view;
 layout(set=0,binding=7) uniform sampler2D hizPyramid;
 #define NANE_HIZ_INTERVAL
+#define NANE_HIZ_VIEW view
 #include "hiz_occlusion.glsl"
 #endif
 struct Instance { vec4 row0, row1, row2, material[6]; };

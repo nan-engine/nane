@@ -1,6 +1,6 @@
 #pragma once
 
-#include "model_lod_limits.hpp"
+#include "lod_transition.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -15,11 +15,16 @@ struct ObjectLod {
     float detail_scale = 1.F;
     float impostor_scale = 1.F;
     unsigned max_level = model_lod_count - 1U;
+    // These independently inherit the scene defaults when absent.
+    std::optional<LodFadePattern> fade{};
+    std::optional<float> fade_seconds{};
     friend bool operator==(const ObjectLod&, const ObjectLod&) = default;
 
     [[nodiscard]] constexpr bool valid() const noexcept {
         return detail_scale >= .125F && detail_scale <= 4.F &&
-               impostor_scale >= 0.F && impostor_scale <= 4.F && max_level < model_lod_count;
+               impostor_scale >= 0.F && impostor_scale <= 4.F && max_level < model_lod_count &&
+               (!fade || *fade <= LodFadePattern::bayer8) &&
+               (!fade_seconds || (*fade_seconds >= .05F && *fade_seconds <= 2.F));
     }
     [[nodiscard]] constexpr unsigned detail_units() const noexcept {
         return static_cast<unsigned>(detail_scale * 128.F + .5F);

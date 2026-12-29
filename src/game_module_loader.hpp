@@ -77,7 +77,9 @@ public:
     }
 
 private:
-    [[nodiscard]] bool open(const std::filesystem::path& dll_path, bool shadow_copy_dll, std::string& error, const std::filesystem::path& root);
+    enum class OpenResult { loaded, busy, failed };
+    [[nodiscard]] OpenResult open(const std::filesystem::path& dll_path, bool shadow_copy_dll,
+                                  std::string& error, const std::filesystem::path& root);
     const GameLightingPreview* preview_ = nullptr; // observer, valid until DLL unload
     const GameLightingPreviewV2* dynamic_preview_ = nullptr; // borrowed until DLL unload
     GameModuleInstanceId lighting_id_ = 0;

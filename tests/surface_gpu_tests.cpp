@@ -111,7 +111,7 @@ void run(const char* family,bool benchmark,bool compare,bool profile_topology,bo
         visibility.frustum=true;
         const auto enable=[&](bool active) {
             // Keep the same backend, frustum, scene objects and shading.
-            visibility.occlusion_threshold=active?1U:2U;
+            visibility.occlusion_threshold=active?1U:max_scene_draw_capacity;
             renderer.set_visibility_settings(visibility);
         };
         const auto camera=[](float x) {
@@ -134,7 +134,17 @@ void run(const char* family,bool benchmark,bool compare,bool profile_topology,bo
             occluder.model_row_2={0,0,1.F,5.F};
             auto fixture=scene;
             fixture.revision=wall?4:3;
-            fixture.cubes={&occluder,1};
+            // This point lies on the ray from the camera through the centre
+            // of the moving auxiliary patch used below, behind the patch.
+            SceneGpuInstance probe;
+            probe.model_row_0={.09F,0,0,7.2F};
+            probe.model_row_1={0,.09F,0,1.6F};
+            probe.model_row_2={0,0,.09F,5.2F};
+            probe.material.base_color={1,0,0,1};
+            const std::array cubes{occluder,probe};
+            fixture.cubes=std::span{cubes}.first(wall?2:1);
+            const SceneNodeId wall_id{0,1};
+            fixture.cube_ids={&wall_id,1};
             if (!renderer.update_editor_scene(fixture,std::filesystem::current_path(),error)) throw std::runtime_error(error);
             view=camera(0);
             enable(false);
@@ -185,6 +195,22 @@ void run(const char* family,bool benchmark,bool compare,bool profile_topology,bo
                 view=camera(0);
             }
             if (!wall || !control.empty()) continue;
+            const auto move_wall=[&](float x) {
+                auto row=occluder.model_row_0;
+                row.w=x;
+                check(renderer.set_runtime_transform(wall_id,{row,occluder.model_row_1,occluder.model_row_2}),
+                      "move surface occluder");
+            };
+            enable(false);
+            move_wall(200.F);
+            const auto exposed=capture();
+            check(different(exposed,baseline)>1000,"wall covers the test surface");
+            enable(true);
+            move_wall(0.F);
+            capture();
+            move_wall(200.F);
+            check(different(next_capture(),exposed)<10,"scene movement must reveal the surface immediately");
+            move_wall(0.F);
             // Compare the very first frame after disocclusion, before a new
             // pyramid can correct a bad result. Also cross the edge slowly.
             for (float x:{18.F,5.25F}) {
@@ -220,6 +246,7 @@ void run(const char* family,bool benchmark,bool compare,bool profile_topology,bo
             check(different(raised,baseline)>100,"dynamic occluders are visible");
             enable(true);
             capture();
+            check(renderer.visibility_statistics().occlusion_rejected==1,"surface patch hides the scene probe");
             for (unsigned i=0;i<8;++i) {
                 edit(i%2!=0);
                 render();

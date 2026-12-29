@@ -301,6 +301,11 @@ struct McpCommand {
     static constexpr std::uint32_t edit_spot_scattering = 1U << 21U;
     static constexpr std::uint32_t edit_light_cone = 1U << 22U;
     static constexpr std::uint32_t edit_light_night = 1U << 23U;
+    static constexpr std::uint32_t edit_lod = 1U << 24U;
+    struct LodPatch {
+        ObjectLod value{};
+        bool clear{}, detail{}, level{}, impostor{}, fade{}, duration{};
+    } lod_patch{};
     bool use_cone = false;
 
     std::uint64_t token = 0;

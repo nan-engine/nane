@@ -3,6 +3,7 @@
 #include "project_system.hpp"
 #include "project_bindings.hpp"
 #include "binary_store.hpp"
+#include "dev_asset_tree.hpp"
 #include "asset_importer.hpp"
 #include "content_manifest.hpp"
 #include "texture_compression.hpp"
@@ -48,6 +49,9 @@ void print_usage(const char* const program_name) {
               << "       " << program_name << " --encode-texture <asset-root> <texture.nanetexture.json> <new.nanetex> [alpha-cutoff]\n\n"
               << "       " << program_name << " --paint-material <asset-root> <recipe.json> <new-package>\n"
               << "       --migrate-storage <project> --dry-run|--apply|--resume|--binary|--verify|--rollback <id>\n"
+              << "       --check-asset-tree <project>   Read-only binary Dev scan, nonzero on loose assets\n"
+              << "       --prepare-storage <project> | --inspect-storage <project>\n"
+              << "       --migrate-storage <project> --verify-catalog   Migration only, allows pending originals\n"
               << "       --storage-report <project> [--inventory] | --compact-ddc <dev>\n"
               << "       --shader-slots <project>\n"
               << "       --apply-storage-patch <game> <update> <base-id> | --rollback-storage-patch <game> <id>\n"
@@ -191,6 +195,15 @@ void print_usage(const char* const program_name) {
     return true;
 }
 
+bool report_asset_tree(const nane::ProjectInspection& project, Json& report) {
+    const auto tree = nane::inspect_dev_asset_tree(project);
+    report["physical_assets"] = {{"checked",tree.checked},{"loose_count",tree.loose_count},
+                                  {"examples",tree.examples},{"diagnostic",tree.diagnostic}};
+    if (tree.diagnostic.empty()) return true;
+    std::cerr << tree.diagnostic << '\n';
+    return false;
+}
+
 [[nodiscard]] Json serialize_vec3(const glm::vec3& v) {
     return Json::array({v.x, v.y, v.z});
 }
@@ -203,6 +216,10 @@ void print_usage(const char* const program_name) {
 int encode_texture(int argc, char* argv[]) {
     if ((argc != 5 && argc != 6) || std::filesystem::path(argv[4]).extension() != ".nanetex") {
         print_usage(argv[0]);
+        return 1;
+    }
+    if (const auto error = nane::loose_asset_output_error(argv[4]); !error.empty()) {
+        std::cerr << error << '\n';
         return 1;
     }
     float cutoff = 0.0F;
@@ -300,6 +317,7 @@ int main(int argc, char* argv[]) {
                 const bool dev=inspection.manifest.storage==nane::StorageMode::dev;
                 const auto view=nane::AssetVfs::open(root,dev);
                 report=nane::storage_report(view->index());
+                report_asset_tree(inspection,report);
                 if (argc==4) {
                     auto& items=report["inventory"]=nlohmann::json::array();
                     for (const auto& [name,e]:view->index().assets)
@@ -319,7 +337,7 @@ int main(int argc, char* argv[]) {
             return 0;
         } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
     }
-    if (argc==3 && (std::string_view(argv[1])=="--inspect-storage" ||
+    if (argc==3 && (std::string_view(argv[1])=="--check-asset-tree" || std::string_view(argv[1])=="--inspect-storage" ||
                    std::string_view(argv[1])=="--bundle-dev" || std::string_view(argv[1])=="--compile-dev")) {
         try {
             const auto action=std::string_view(argv[1]);
@@ -329,7 +347,11 @@ int main(int argc, char* argv[]) {
                 throw std::runtime_error(inspect.diagnostic);
             std::string error;
             nlohmann::json result;
-            if (action=="--inspect-storage") {
+            if (action=="--check-asset-tree") {
+                const bool clean=report_asset_tree(inspect,result);
+                std::cout<<result.dump()<<'\n';
+                return clean ? 0 : 1;
+            } else if (action=="--inspect-storage") {
                 result={{"project_directory",inspect.project_directory},{"assets_directory",inspect.assets_directory},
                     {"executable_path",inspect.executable_path},{"engine_dll_path",inspect.engine_dll_path},
                     {"game_module_path",inspect.game_module_path},{"cmake_lists_path",inspect.cmake_lists_path},
@@ -337,6 +359,7 @@ int main(int argc, char* argv[]) {
                     {"startup_scene_exists",inspect.startup_scene_exists},{"runtime_bundled",inspect.runtime_bundled},
                     {"engine_dll_exists",inspect.engine_dll_exists},{"has_cpp_code",inspect.has_cpp_code},
                     {"game_module_built",inspect.game_module_built},{"icon_exists",inspect.icon_exists}};
+                report_asset_tree(inspect,result);
             } else if (inspect.manifest.storage!=nane::StorageMode::dev) {
                 throw std::runtime_error("Build Game requires a Dev project");
             } else if (action=="--bundle-dev") {
@@ -442,6 +465,10 @@ int main(int argc, char* argv[]) {
 
     std::error_code ec;
     const std::filesystem::path assets_root = options.cooked_dir / "assets";
+    if (const auto error = nane::loose_asset_output_error(assets_root); !error.empty()) {
+        std::cerr << error << '\n';
+        return 1;
+    }
     std::filesystem::create_directories(assets_root, ec);
     if (ec) {
         std::cerr << "Error: failed to create cooked assets directory "

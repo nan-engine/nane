@@ -56,6 +56,7 @@ struct Watch final : DevUpdates {
         alignas(FILE_NOTIFY_INFORMATION) std::array<std::byte,64*1024> buffer{};
         std::set<std::string> changes;
         bool published=false;
+        std::string last_warning;
         std::uint64_t last_prepared{};
         bool rescan=true; // close the gap between initial mount and first subscription
         HANDLE events[]={stop.get(),ready.get()};
@@ -86,7 +87,12 @@ struct Watch final : DevUpdates {
                         continue;
                     }
                     const std::vector<std::string> names(changes.begin(),changes.end());
-                    auto build=refresh_dev_catalog(root,rescan?std::span<const std::string>{}:std::span(names),false);
+                    std::string warning;
+                    auto build=refresh_watched_catalog(root,rescan?std::span<const std::string>{}:std::span(names),warning);
+                    if (warning!=last_warning) {
+                        if (!warning.empty()) std::cerr<<"Dev warning: "<<warning<<'\n';
+                        last_warning=std::move(warning);
+                    }
                     last_prepared=build.generation;
                     auto active=mounted_assets(root/"assets");
                     if (!active || active->index().generation!=build.generation) {
@@ -113,9 +119,10 @@ struct Watch final : DevUpdates {
                 const auto* item=reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(buffer.data()+at);
                 auto name=content_name(std::filesystem::path(std::wstring_view(item->FileName,item->FileNameLength/2)));
                 if (name=="assets/store.nane/catalog.naneidx") published=true;
-                else if (name.starts_with("assets/") && !name.starts_with("assets/store.nane/") && !name.starts_with("assets/saves/") &&
+                else if (name.starts_with("assets/") &&
+                    !(name.starts_with("assets/store.nane/") && name.ends_with(".nanedata")) &&
                     !name.ends_with(".tmp") && !name.ends_with(".writing") && !name.ends_with(".bak") &&
-                    !name.ends_with(".nanesave.json")) {
+                    !(name.starts_with("assets/saves/") && name.ends_with(".nanesave.json"))) {
                     if (changes.size()<4096) changes.insert(name.substr(7));
                     else rescan=true;
                 } else if (name=="pack_rules.json" || name=="ship_files.json" || name=="project.naneproject.json") rescan=true;

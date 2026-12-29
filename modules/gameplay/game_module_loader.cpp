@@ -4,6 +4,7 @@
 
 #include "gameplay_session.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -11,6 +12,8 @@
 #include <utility>
 
 #if defined(_WIN32)
+#include <chrono>
+#include <thread>
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
@@ -214,9 +217,33 @@ bool LoadedGameModule::load(
         error = "Game module host context is incomplete.";
         return false;
     }
-    if (!open(dll_path, shadow_copy_dll, error, host.asset_root->parent_path())) return false;
+    const auto root = host.asset_root->parent_path();
+    auto result = open(dll_path, shadow_copy_dll, error, root);
 #ifdef _WIN32
-    if (const auto view=mounted_assets(*host.asset_root); view && view->requires_vfs_module() &&
+    const auto view = mounted_assets(*host.asset_root);
+    if (result == OpenResult::busy && !shadow_copy_dll && view && view->index().development) {
+        // A publisher can acquire the DLL between unload and the next Dev scene.
+        // Revalidate the path on every attempt, before any game instance exists.
+        using namespace std::chrono_literals;
+        using Clock = std::chrono::steady_clock;
+        const auto deadline = Clock::now() + 1s;
+        auto delay = 10ms;
+        while (result == OpenResult::busy) {
+            const auto now = Clock::now();
+            if (now >= deadline) {
+                error += " The module was still busy after 1 s of Dev load retries.";
+                return false;
+            }
+            std::this_thread::sleep_until(std::min(deadline, now + delay));
+            delay = std::min(delay * 2, 100ms);
+            error.clear();
+            result = open(dll_path, false, error, root);
+        }
+    }
+#endif
+    if (result != OpenResult::loaded) return false;
+#ifdef _WIN32
+    if (view && view->requires_vfs_module() &&
         (!GetProcAddress(static_cast<HMODULE>(library_handle_),"nane_vfs_only_v1") ||
          !nane_service<NaneVfsV1>(host.services,"nane.vfs"))) {
         unload();
@@ -264,7 +291,7 @@ bool LoadedGameModule::load_editor_preview(const std::filesystem::path& dll_path
                                           std::string& error, bool materials, const std::filesystem::path& root) {
     unload();
     error.clear();
-    if (!open(dll_path, true, error, root)) return false;
+    if (open(dll_path, true, error, root) != OpenResult::loaded) return false;
     if (!materials) materials_ = nullptr;
     else if (!materials_) {
         unload();
@@ -309,11 +336,11 @@ bool LoadedGameModule::load_editor_preview(const std::filesystem::path& dll_path
     return true;
 }
 
-bool LoadedGameModule::open(
+LoadedGameModule::OpenResult LoadedGameModule::open(
     const std::filesystem::path& dll_path, const bool shadow_copy_dll, std::string& error, const std::filesystem::path& root) {
     if (dll_path.empty()) {
         error = "Project game module path is empty.";
-        return false;
+        return OpenResult::failed;
     }
 
     std::error_code ec;
@@ -322,7 +349,7 @@ bool LoadedGameModule::open(
         std::filesystem::is_symlink(status)) {
         error = "Project game module DLL does not exist or is a symbolic link: " +
                 path_to_utf8_local(dll_path);
-        return false;
+        return OpenResult::failed;
     }
 
     std::filesystem::path resolved_source =
@@ -336,7 +363,7 @@ bool LoadedGameModule::open(
     if (shadow_copy_dll) {
         ec.clear();
         const auto temp = local_path(root, ".nane/work/modules/shadow.dll", true, error);
-        if (temp.empty()) return false;
+        if (temp.empty()) return OpenResult::failed;
         const auto temp_root = temp.parent_path();
         const std::uint64_t serial =
             g_shadow_copy_serial.fetch_add(1U, std::memory_order_relaxed) + 1U;
@@ -355,7 +382,7 @@ bool LoadedGameModule::open(
             ec) {
             error = "Unable to create shadow copy of game module DLL: " +
                     ec.message();
-            return false;
+            return OpenResult::failed;
         }
         load_target = created_shadow;
     }
@@ -369,9 +396,9 @@ bool LoadedGameModule::open(
         : (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     ScopedNativeLibrary lib(
         LoadLibraryExW(load_target.c_str(), nullptr, flags));
+    const DWORD last_err = lib.get() ? ERROR_SUCCESS : GetLastError();
     dll_dir_cookie.reset();
     if (lib.get() == nullptr) {
-        const DWORD last_err = GetLastError();
         if (!created_shadow.empty()) {
             std::error_code rm_ec;
             std::filesystem::remove(created_shadow, rm_ec);
@@ -379,7 +406,8 @@ bool LoadedGameModule::open(
         error = "Failed to load project game module '" +
                 path_to_utf8_local(resolved_source) + "' (Win32 error " +
                 std::to_string(last_err) + ").";
-        return false;
+        return last_err == ERROR_SHARING_VIOLATION || last_err == ERROR_LOCK_VIOLATION
+            ? OpenResult::busy : OpenResult::failed;
     }
 
     const FARPROC raw_proc =
@@ -398,7 +426,7 @@ bool LoadedGameModule::open(
         error = "Failed to load project game module '" +
                 path_to_utf8_local(resolved_source) + "' (" +
                 (reason != nullptr ? reason : "dlopen failed") + ").";
-        return false;
+        return OpenResult::failed;
     }
 
     void* const raw_proc = ::dlsym(lib.get(), nane_game_module_entry_symbol);
@@ -411,7 +439,7 @@ bool LoadedGameModule::open(
         }
         error = "Project game module '" + path_to_utf8_local(resolved_source) +
                 "' does not export '" + nane_game_module_entry_symbol + "'.";
-        return false;
+        return OpenResult::failed;
     }
 
     const auto get_api = reinterpret_cast<NaneGetGameModuleApiFn>(raw_proc);
@@ -427,7 +455,7 @@ bool LoadedGameModule::open(
         error = "Project game module API version mismatch in '" +
                 path_to_utf8_local(resolved_source) +
                 "'. Rebuild the project's game module against the current engine SDK.";
-        return false;
+        return OpenResult::failed;
     }
     if (api->abi_stamp != nane_current_module_abi_stamp()) {
         lib.reset();
@@ -438,7 +466,7 @@ bool LoadedGameModule::open(
         error = "Project game module CRT/ABI mismatch in '" +
                 path_to_utf8_local(resolved_source) +
                 "'. Rebuild the project module with the current engine SDK and matching build configuration.";
-        return false;
+        return OpenResult::failed;
     }
 
 #if defined(_WIN32)
@@ -457,7 +485,7 @@ bool LoadedGameModule::open(
     module_name_ = api->module_name != nullptr ? api->module_name : "";
     source_path_ = std::move(resolved_source);
     shadow_copy_path_ = std::move(created_shadow);
-    return true;
+    return OpenResult::loaded;
 }
 
 void LoadedGameModule::unload(GameplaySession* const session) noexcept {

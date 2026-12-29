@@ -1,3 +1,15 @@
+#ifdef NANE_HIZ_VIEW
+#include "hiz_mask.glsl"
+#define NANE_HIZ_HISTORY_MASK
+bool invalidHistory(vec2 low,vec2 high) {
+    if ((NANE_HIZ_VIEW.flags.z&4u)==0u) return false;
+    uvec3 rows=maskRows(low,high);
+    for (uint y=rows.x;y<=rows.y;++y)
+        if ((NANE_HIZ_VIEW.invalidRows[y/4u][y%4u]&rows.z)!=0u) return true;
+    return false;
+}
+#endif
+
 bool occludedBounds(vec3 center, vec3 extent, mat4 projection, vec4 params, vec2 guard) {
     vec3 paddedExtent=extent+vec3(params.w*2.0);
 #ifdef NANE_HIZ_INTERVAL

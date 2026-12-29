@@ -56,7 +56,7 @@ struct SpotShadowFrame {
     unsigned tile_count = 0U;
     unsigned atlas_edge = 0U;
     SpotDepthCache depth_cache;
-    std::array<std::uint64_t, 4> versions{};
+    std::array<std::uint64_t, 5> versions{};
     std::uint64_t static_caster_revision = 0;
     bool recorded = false;
     bool depth_initialized = false;

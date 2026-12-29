@@ -300,8 +300,12 @@ struct SnowLayers {
 struct SurfaceData {
     static constexpr std::size_t capacity = 1024U * 1024U;
     std::span<const std::byte> header{}, tail{};
+    // One-based material channels morph_y / morph_xyz. Send the full snapshot
+    // even for header-only updates. Empty streams also support weights alone.
+    std::array<float, 4> morph_weights{1.F, 1.F, 1.F, 1.F};
     [[nodiscard]] bool valid() const noexcept {
-        return header.size() <= capacity && tail.size() <= capacity - header.size() &&
+        return std::ranges::all_of(morph_weights, [](float w) { return w >= 0.F && w <= 1.F; }) &&
+               header.size() <= capacity && tail.size() <= capacity - header.size() &&
                header.size() % 4 == 0 && (!header.empty() || tail.empty());
     }
 };

@@ -3,6 +3,7 @@
 #include "visibility_layout.glsl"
 #include "lod_fade.glsl"
 #include "grass_vertex.glsl"
+#include "static_morph.glsl"
 #include "spherical_impostor.glsl"
 
 layout(set = 0, binding = 0, std140) uniform FrameUniforms
@@ -12,6 +13,7 @@ layout(set = 0, binding = 0, std140) uniform FrameUniforms
     vec4 globalRotation;
     vec4 cameraPosition;
     NANE_WIND_FRAME
+    NANE_MORPH_FRAME
 } frame;
 struct EditorInstanceData
 {
@@ -31,6 +33,7 @@ layout(set = 0, binding = 5, std430) readonly buffer VisibilityBuffer
 };
 layout(location = 0) in vec3 inPosition;
 layout(location = 2) in vec2 inUv;
+layout(location = 3) in vec4 inTangent;
 #ifdef NANE_DEPTH_MATERIAL_COVERAGE
 layout(location = 1) out vec4 outBaseColor;
 layout(location = 4) out vec3 outWorldPosition;
@@ -50,7 +53,7 @@ void main()
     if (!selectedInstance(lodSource(token))) return;
 #endif
     const EditorInstanceData instance = instances[lodSource(token)];
-    vec3 sourcePosition = inPosition;
+    vec3 sourcePosition = staticMorph(inPosition, inUv.x, inTangent.xyz, instance.subsurfaceProfile, frame.morphWeights, false);
     vec2 surfaceUv = vec2(inUv.x, 1.0 - inUv.y);
     vec4 impostorDepthRay;
     if (grassWind.impostorCenter.w != 0.0)

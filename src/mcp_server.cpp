@@ -4,6 +4,7 @@
 #endif
 #include "material_spom_json.hpp"
 #include "model_lod_limits.hpp"
+#include "object_lod_fields_json.hpp"
 #include "weather_json.hpp"
 #include "water_json.hpp"
 #include "vegetation_layer.hpp"
@@ -1313,9 +1314,19 @@ void append_performance_tools(Json& tools) {
         false, false, false));
     tools.push_back(tool_definition(
         "editor.scene.update_node", "Update scene node",
-        "Patch authored node identity, visibility, transform, model asset reference, or cube/ground material factors.",
+        "Patch node identity, visibility, transform, model asset, LOD, light or cube/ground material. "
+        "lod merges fields with the current policy. Set lod to null to restore parent "
+        "inheritance, fade to inherit for the scene pattern, or fade_seconds to null for the scene duration.",
         object_schema(Json{
             {"id", handle_schema},
+            {"lod", {{"type", {"object","null"}}, {"additionalProperties", false}, {"minProperties", 1},
+                     {"properties", {
+                         {"fade", {{"type","string"},{"enum",{"inherit","off","bayer4","bayer8"}}}},
+                         {"fade_seconds", {{"type",{"number","null"}},{"minimum",.05},{"maximum",2}}},
+                         {"max_level", {{"type","integer"},{"minimum",0},{"maximum",model_lod_count-1}}},
+                         {"detail_scale", {{"type","number"},{"minimum",.125},{"maximum",4}}},
+                         {"impostor_scale", {{"type","number"},{"minimum",0},{"maximum",4}}}
+                     }}}},
             {"name", Json{{"type", "string"}, {"minLength", 1},
                            {"maxLength", max_scene_node_name_bytes}}},
             {"asset_path", Json{{"type", "string"},
@@ -5007,7 +5018,7 @@ void append_performance_tools(Json& tools) {
     }
     if (name == "editor.scene.update_node") {
         if (!only_keys(arguments, {
-                "id", "name", "asset_path", "visible", "translation",
+                "id", "name", "asset_path", "lod", "visible", "translation",
                 "rotation_degrees", "scale", "base_color", "metallic",
                 "roughness", "ambient_occlusion", "ior", "model",
                 "subsurface_profile", "subsurface_strength",
@@ -5019,6 +5030,29 @@ void append_performance_tools(Json& tools) {
             return false;
         }
         command.type = McpCommandType::editor_update_node;
+        if (const auto it = arguments.find("lod"); it != arguments.end()) {
+            auto& patch = command.lod_patch;
+            patch.clear = it->is_null();
+            if (!patch.clear) {
+                auto fields = *it;
+                if (!fields.is_object() || fields.empty() ||
+                    !only_keys(fields, {"detail_scale","max_level","impostor_scale","fade","fade_seconds"})) {
+                    error = "lod requires known LOD fields or null";
+                    return false;
+                }
+                patch.detail = fields.contains("detail_scale");
+                patch.level = fields.contains("max_level");
+                patch.impostor = fields.contains("impostor_scale");
+                patch.fade = fields.contains("fade");
+                patch.duration = fields.contains("fade_seconds");
+                if (patch.duration && fields.at("fade_seconds").is_null()) fields.erase("fade_seconds");
+                if (!decode_object_lod(fields, patch.value)) {
+                    error = "invalid object LOD settings";
+                    return false;
+                }
+            }
+            command.edit_mask |= McpCommand::edit_lod;
+        }
         if (arguments.contains("name")) {
             const auto value = get_string(arguments, "name");
             if (!value || value->empty() ||

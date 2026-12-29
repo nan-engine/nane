@@ -10,11 +10,14 @@
 #include "input_actions.hpp"
 #include "game_module_loader.hpp"
 #include "scene_document.hpp"
+#include "asset_vfs.hpp"
 
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <share.h>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 using namespace nane;
@@ -22,6 +25,59 @@ using namespace nane::plugins;
 void require(bool ok) {
     if (!ok) throw std::runtime_error("Plugin integration check failed");
 }
+
+void test_module_publication(const GameModuleHostContext& host, const fs::path& source,
+                             const fs::path& non_module) {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    const auto dll = *host.project_root / "publication.dll";
+    fs::copy_file(source, dll);
+    LoadedGameModule module;
+    std::string error;
+    auto load = [&] { return module.load(dll, host, false, error); };
+    const auto dev = AssetVfs::preview_dev(*host.project_root, encode_index(AssetIndex{}));
+    {
+        std::ifstream lock(dll, std::ios::binary, _SH_DENYRW);
+        require(lock.is_open());
+        // Without a Dev mount a sharing violation must still fail immediately.
+        const auto start = Clock::now();
+        require(!load() && !module.is_loaded() && error.contains("Win32 error 32"));
+        require(Clock::now() - start < 500ms);
+        publish_assets(*host.asset_root, dev);
+        const auto blocked = Clock::now();
+        require(!load() && !module.is_loaded() && error.contains("Win32 error 32") &&
+                error.contains("publication.dll") && error.contains("still busy"));
+        const auto elapsed = Clock::now() - blocked;
+        std::cout << "Dev module lock timeout " << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()
+                  << " ms: " << error << std::endl;
+        require(elapsed >= 500ms && elapsed < 3s);
+    }
+    require(load() && module.is_loaded() && error.empty());
+    module.unload();
+    const auto publish = [&](const fs::path& replacement) {
+        std::ifstream input(replacement, std::ios::binary);
+        std::ofstream output(dll, std::ios::binary, _SH_DENYRW);
+        output << input.rdbuf();
+        require(output.good());
+        return std::jthread([file = std::move(output)]() mutable {
+            std::this_thread::sleep_for(120ms);
+            file.close();
+        });
+    };
+    {
+        auto publisher = publish(source);
+        require(load() && module.is_loaded() && error.empty());
+        require(module.module_name() == "behavior-test");
+        module.unload();
+    }
+    // A real failure after the lock clears must replace the transient diagnostic.
+    auto publisher = publish(non_module);
+    const auto start = Clock::now();
+    require(!load() && !module.is_loaded() && error.contains("does not export") &&
+            !error.contains("Win32 error 32"));
+    require(Clock::now() - start < 800ms);
+}
+
 void test_simulation(NaneServices services) {
     const auto expect = [](bool ok, const char* why) { if (!ok) throw std::runtime_error(why); };
     const auto length = [](NaneVector3 v) { return glm::length(glm::vec3(v.x,v.y,v.z)); };
@@ -194,6 +250,8 @@ int main(int argc, char** argv) try {
         require(fs::file_size(fixture.root/"saved/settings/game-probe.bin")==4);
         LoadedGameModule moved(std::move(module));
         moved.unload();
+        require(registry.find("host.entry") && !registry.find("project.entry"));
+        if (argc == 3) test_module_publication(host, argv[2], argv[1]);
         require(registry.find("host.entry") && !registry.find("project.entry"));
     }
     auto rejected = [&] {

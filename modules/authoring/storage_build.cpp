@@ -1,6 +1,7 @@
 #include "gameplay_framework.hpp"
 #include "storage_build.hpp"
 #include "binary_store.hpp"
+#include "dev_asset_tree.hpp"
 #include "project_shaders.hpp"
 #include <stb_image.h>
 #include <spanstream>
@@ -1132,14 +1133,51 @@ bool erase_document(const fs::path& file,std::string& error) {
     return edit_document(file,{},true,error);
 }
 
-bool import_binary_assets(const fs::path& project,const fs::path& staging_assets,std::string& error) {
+std::string binary_package_revision(const AssetVfs& view,std::string_view entry) {
+    const auto rules=Json::from_msgpack(view.index().rules);
+    if (!rules.contains("_packages") || !rules.at("_packages").contains(entry)) return {};
+    return rules.at("_packages").at(entry).at("revision").get<std::string>();
+}
+
+namespace {
+void replace_package(AssetIndex& index,Json& rules,const AssetIndex& incoming,const BinaryPackageUpdate& update) {
+    check(incoming.assets.contains(update.entry) && parse_scene_uuid(update.revision) &&
+          update.revision!=update.previous,"Invalid package entry or revision: "+update.entry);
+    auto& packages=rules["_packages"];
+    if (packages.contains(update.entry)) {
+        const auto& prior=packages.at(update.entry);
+        check(prior.at("revision")==update.previous,"Package changed. Reopen "+update.entry);
+        const auto& members=prior.at("members");
+        check(members.is_object() && members.contains(update.entry),"Missing package inventory");
+        for (const auto& [name,hash]:members.items()) {
+            auto old=index.assets.find(name);
+            check(old!=index.assets.end() && hash==old->second.hash,"Package asset changed: "+name);
+            if (auto next=incoming.assets.find(name); next!=incoming.assets.end())
+                check(next->second.kind==old->second.kind,"Cannot change asset type: "+name);
+            index.assets.erase(old);
+            for (const auto* key:{"_outputs","_cutoffs","_texture_views","_render_bounds","_author_only"})
+                if (rules.contains(key)) rules.at(key).erase(name);
+        }
+        for (const auto& [name,e]:index.assets)
+            for (const auto& dep:e.dependencies)
+                if (members.contains(dep) && !incoming.assets.contains(dep))
+                    throw std::runtime_error("Package asset is still referenced: "+name+" -> "+dep);
+    } else check(update.previous.empty(),"Missing previous package: "+update.entry);
+    Json members=Json::object();
+    for (const auto& [name,e]:incoming.assets) members[name]=e.hash;
+    packages[update.entry]={{"revision",update.revision},{"members",std::move(members)}};
+}
+
+bool import_assets(const fs::path& project,const fs::path& staging_assets,
+                   const BinaryPackageUpdate* update,std::string& error) {
     try {
         const auto root=fs::absolute(project).lexically_normal();
         const auto staging=fs::absolute(staging_assets).lexically_normal();
         const auto work=staging.parent_path();
         check(binary_store(root) && staging.filename()=="assets" && work.parent_path()==root/".nane/work" &&
               content_name(work.filename()).starts_with("import-") && !linked(work) && !linked(staging) &&
-              !linked(root/"assets/store.nane"),"Invalid binary import workspace");
+              !linked(root/"assets/store.nane"),"Invalid binary import workspace: "+content_name(staging)+
+              ". Use a private .nane/work/import-<id>/assets directory for typed Dev V2 publication.");
         const auto inspection=inspect_project_directory(root);
         check(inspection.state==ProjectDiskState::ready && inspection.manifest.storage==StorageMode::dev,
               "Import requires a writable binary project");
@@ -1154,12 +1192,13 @@ bool import_binary_assets(const fs::path& project,const fs::path& staging_assets
         WriterLock lock(root,".nane/work/ddc.lock");
         const auto view=AssetVfs::open(root,true);
         auto index=view->index();
+        auto rules=Json::from_msgpack(index.rules);
+        if (update) replace_package(index,rules,incoming->index(),*update);
         for (const auto& [name,e]:incoming->index().assets) {
             check(!index.assets.contains(name),"Asset already exists: "+name);
             check(e.kind!="file" || (!name.ends_with(".json") && !name.ends_with(".png")),
                   "Unsupported raw import: "+name);
         }
-        auto rules=Json::from_msgpack(index.rules);
         const auto metadata=Json::from_msgpack(incoming->index().rules);
         for (const auto* key:{"_outputs","_cutoffs","_texture_views","_render_bounds"})
             if (metadata.contains(key)) rules[key].update(metadata.at(key));
@@ -1186,7 +1225,20 @@ bool import_binary_assets(const fs::path& project,const fs::path& staging_assets
     } catch (const std::exception& ex) {error=ex.what();return false;}
 }
 
-BuildSummary refresh_dev_catalog(const fs::path& root,std::span<const std::string> changes,bool strict) {
+} // namespace
+
+bool import_binary_assets(const fs::path& project,const fs::path& staging_assets,std::string& error) {
+    return import_assets(project,staging_assets,nullptr,error);
+}
+
+bool publish_binary_package(const fs::path& project,const fs::path& staging_assets,
+                            const BinaryPackageUpdate& update,std::string& error) {
+    return import_assets(project,staging_assets,&update,error);
+}
+
+namespace {
+BuildSummary refresh_catalog(const fs::path& root,std::span<const std::string> changes,bool strict,
+                             std::string* watch_warning) {
     AuthoringReads source_scope;
     WriterLock lock(root,".nane/work/ddc.lock");
     const auto project=inspect_project_directory(root);
@@ -1194,6 +1246,10 @@ BuildSummary refresh_dev_catalog(const fs::path& root,std::span<const std::strin
         "Invalid authoring project: "+project.diagnostic);
     BuildSummary stats;
     if (binary_store(root)) {
+        // Keep observing valid catalog edits while the user repairs the tree.
+        auto tree=inspect_dev_asset_tree(project);
+        if (watch_warning) *watch_warning=std::move(tree.diagnostic);
+        else check(tree.diagnostic.empty(),tree.diagnostic);
         auto view=AssetVfs::open(root,true);
         if (strict) view->verify();
         auto index=view->index();
@@ -1225,6 +1281,14 @@ BuildSummary refresh_dev_catalog(const fs::path& root,std::span<const std::strin
     result.individual_probes=stats.individual_probes;
     result.registry_bytes=stats.registry_bytes;
     return result;
+}
+} // namespace
+BuildSummary refresh_dev_catalog(const fs::path& root,std::span<const std::string> changes,bool strict) {
+    return refresh_catalog(root,changes,strict,nullptr);
+}
+BuildSummary refresh_watched_catalog(const fs::path& root,std::span<const std::string> changes,std::string& warning) {
+    warning.clear();
+    return refresh_catalog(root,changes,false,&warning);
 }
 BuildSummary build_dev_catalog(const fs::path& root) {
     return refresh_dev_catalog(root,{},false);
@@ -1322,6 +1386,7 @@ std::size_t ship_catalog(const fs::path& root,const fs::path& target) {
     AssetIndex index;
     auto rules=Json::from_msgpack(source->index().rules);
     rules.erase("_segment_epoch");
+    rules.erase("_packages");
     rules.erase("_texture_views");
     rules.erase("_cutoffs");
     rules.erase("_outputs");
@@ -1929,11 +1994,21 @@ bool manage_storage(const fs::path& project,std::string_view action,std::string_
         const auto base=root/".nane/migrations";
         if (binary_store(root)) {
             check(storage==StorageMode::dev && (action=="--binary" || action=="--verify" || action=="--dry-run" ||
-                  action=="--apply" || action=="--resume"),"Cannot roll back a live binary store as a loose project");
+                  action=="--apply" || action=="--resume" || action=="--verify-catalog"),
+                  "Cannot roll back a live binary store as a loose project");
+            bool catalog_only=action=="--verify-catalog";
+            if (!catalog_only) {
+                const auto tree=inspect_dev_asset_tree(inspection);
+                check(action!="--verify" || tree.diagnostic.empty(),tree.diagnostic);
+                if (!tree.diagnostic.empty()) {
+                    catalog_only=true;
+                    std::cerr<<"Dev warning: "<<tree.diagnostic<<'\n';
+                }
+            }
             auto view=AssetVfs::open(root,true);
             view->verify();
             report=Json{{"mode","binary"},{"entries",view->index().assets.size()},
-                        {"generation",view->index().generation},{"state","verified"}}.dump();
+                        {"generation",view->index().generation},{"state",catalog_only ? "catalog_verified" : "verified"}}.dump();
             return true;
         }
         if (action=="--binary") {

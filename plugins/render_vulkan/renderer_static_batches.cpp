@@ -74,7 +74,8 @@ void VulkanRenderer::build_static_batches() {
         const auto start = i++;
         while (i < order.size() && i - start < std::min(64U, batch_capacity - batch_entries_)) {
             const auto& next = editor_model_draws_[order[i]];
-            if (next.coverage != head.coverage || next.opaque_surface != head.opaque_surface || !compatible(next)) break;
+            if (next.coverage != head.coverage || next.opaque_surface != head.opaque_surface ||
+                next.local_lod_fade != head.local_lod_fade || !compatible(next)) break;
             ++i;
         }
         if (i - start < 4) continue;

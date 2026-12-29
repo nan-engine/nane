@@ -11,7 +11,8 @@ namespace nane {
 namespace {
 constexpr VkDeviceSize metadata_offset = 0;
 constexpr VkDeviceSize group_staging_offset(std::uint32_t source_capacity) {
-    return VkDeviceSize{source_capacity} * sizeof(VisibilitySource);
+    // Optional camera-only policy words follow the packed source array.
+    return VkDeviceSize{source_capacity} * (sizeof(VisibilitySource) + sizeof(std::uint32_t));
 }
 constexpr VkDeviceSize command_staging_offset(std::uint32_t source_capacity) {
     return group_staging_offset(source_capacity) + (VkDeviceSize{source_capacity} + 1U) * sizeof(VisibilityGroup);
@@ -32,6 +33,38 @@ static_assert(max_binned_commands == 4096ULL * 6ULL,
               "Update kMaxBinnedCommands in shaders/visibility_bins_common.glsl");
 static_assert(visibility_depth_bins == 16ULL,
               "Update kDepthBins in shaders/visibility_bins_common.glsl");
+
+// Enclose the old silhouette in the image that supplied the depth samples.
+// Use homogeneous intervals so even a box straddling the eye plane is safe.
+void invalidate_hiz_bounds(HizHistoryMask& rows, const glm::mat4& projection,
+                           const Bounds& bounds, glm::vec2 guard) noexcept {
+    const auto extent = bounds.extent + glm::vec3(.001F);
+    const auto clip = projection * glm::vec4(bounds.center, 1.F);
+    const auto radius = glm::abs(projection[0]) * extent.x + glm::abs(projection[1]) * extent.y +
+                        glm::abs(projection[2]) * extent.z;
+    const auto a = clip - radius, b = clip + radius;
+    const auto finite = [](glm::vec4 v) noexcept {
+        return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w);
+    };
+    if (!finite(a) || !finite(b)) {
+        rows.fill(UINT32_MAX);
+        return;
+    }
+    if (b.w <= 0.F) return;
+    // When w crosses zero, each side facing the eye can extend to the
+    // corresponding image edge. Never divide by a non-positive w.
+    const glm::vec2 lo = a.w > 0.F ? glm::min(glm::vec2(a) / a.w, glm::vec2(a) / b.w)
+        : glm::mix(glm::vec2(a) / b.w, glm::vec2(-1), glm::lessThan(glm::vec2(a), glm::vec2(0)));
+    const glm::vec2 hi = a.w > 0.F ? glm::max(glm::vec2(b) / a.w, glm::vec2(b) / b.w)
+        : glm::mix(glm::vec2(b) / b.w, glm::vec2(1), glm::greaterThan(glm::vec2(b), glm::vec2(0)));
+    const auto low = lo * .5F + .5F - guard, high = hi * .5F + .5F + guard;
+    if (glm::any(glm::lessThan(high, glm::vec2(0))) || glm::any(glm::greaterThan(low, glm::vec2(1)))) return;
+    const auto cell = [](glm::vec2 uv) { return glm::uvec2(glm::clamp(uv * 32.F, 0.F, 31.F)); };
+    const auto first = cell(low), last = cell(high);
+    assert(first.x < 32 && last.x < 32 && last.y < rows.size());
+    const auto bits = (UINT32_MAX << first.x) & (UINT32_MAX >> (31U - last.x));
+    for (unsigned y = first.y; y <= last.y; ++y) rows[y] |= bits;
+}
 
 VisibilityGroup model_visibility_group(
     const std::array<std::uint32_t, model_lod_count>& counts,
@@ -116,7 +149,7 @@ void VulkanRenderer::draw_meshlets(VkCommandBuffer command, const GpuVisibilityF
     static_assert(offsetof(MeshPush, counts) == 64 && sizeof(MeshPush) <= 112 && model_lod_count == 6);
     push.single_sided = !(draw.coverage & material_coverage_two_sided_bit);
     for (unsigned i = 0; i < model_lod_count; ++i) push.counts[i] = part.meshlet_lods[i].count;
-    if (visibility_settings_.frustum && !(draw.coverage & material_grass_wind_bit) &&
+    if (visibility_settings_.frustum && !part.morph.flags && !(draw.coverage & material_grass_wind_bit) &&
         part.material.model != MaterialModel::gpu_grass && part.material.model != MaterialModel::strand_hair)
         push.frustum = frame.mesh_view_address;
     for (std::size_t lod = 0; lod < model_lod_count; ++lod)
@@ -171,6 +204,7 @@ void VulkanRenderer::create_gpu_visibility() {
         return;
     }
     visibility_sources_.reserve(source_capacity);
+    visibility_fades_.reserve(source_capacity);
     visibility_groups_.reserve(group_capacity);
     visibility_commands_.reserve(group_capacity * model_lod_count);
     record_copies_.reserve(source_capacity);
@@ -420,7 +454,8 @@ void VulkanRenderer::create_gpu_visibility() {
         device_buffer(f.groups, group_capacity * sizeof(VisibilityGroup), storage,
                       "GPU visibility draw groups");
         const VkBufferUsageFlags address_usage = mesh_commands_pipeline_.get() ? VkBufferUsageFlags{VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT} : 0U;
-        mapped_buffer(f.uniform, sizeof(VisibilityUniforms), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | address_usage,
+        mapped_buffer(f.uniform, sizeof(VisibilityUniforms),
+                      VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | address_usage,
                       "GPU visibility uniforms");
         if (address_usage) {
             const VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, f.uniform.handle()};
@@ -899,6 +934,7 @@ void VulkanRenderer::record_hiz_pyramid(VkCommandBuffer command, FrameContext &f
     hiz_camera_ = frame.rendered_camera_position;
     hiz_source_extent_ = source_extent;
     hiz_runtime_revision_ = runtime_transforms_.revision();
+    hiz_skin_revision_ = skin_palette_revision_;
     hiz_document_revision_ = editor_scene_revision_;
     hiz_surface_revision_ = snow_surface_.depth_revision();
     hiz_surface_topology_ = snow_surface_.streamed()?snow_surface_.stream().topology():0;
@@ -1032,6 +1068,19 @@ void VulkanRenderer::build_gpu_visibility_scene(std::uint32_t plane_count, std::
         return;
     }
     visibility_sources_.resize(scene_metadata_.size());
+    visibility_fades_.clear();
+    if (std::ranges::any_of(scene_metadata_, [](const auto& source) {
+            return source.lod.fade || source.lod.fade_seconds;
+        })) {
+        for (const auto& source : scene_metadata_) {
+            const auto& policy = source.lod;
+            // Seconds / 4 is zero or a normal float below one. Its two
+            // high bits are free for the pattern (3 inherits the scene).
+            const auto pattern = policy.fade ? unsigned(*policy.fade) : 3U;
+            const auto time = std::bit_cast<std::uint32_t>(policy.fade_seconds.value_or(0.F) * .25F);
+            visibility_fades_.push_back((pattern << 30U) | time);
+        }
+    }
     visibility_groups_.clear();
     visibility_commands_.clear();
     const auto count = static_cast<std::uint32_t>(scene_metadata_.size());
@@ -1166,64 +1215,46 @@ void VulkanRenderer::sync_gpu_visibility_skinned_draws() noexcept {
 
 void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 camera, VkExtent2D extent,
                                                bool weather_changed) {
-    const bool fade_enabled = lod_fade_actual() != LodFadePattern::off &&
-                              !editor_model_draws_.empty();
+    const bool fade_enabled = !editor_model_draws_.empty() && !cluster_only_scene_ && visibility_settings_.lod &&
+                              (local_lod_fades_ || lod_fade_actual() != LodFadePattern::off);
     const float camera_step = hiz_valid_ ? glm::length(camera - hiz_camera_) : 0.0F;
-    bool dynamic_discontinuity = !hiz_valid_;
-    float dynamic_step = 0.0F;
-    if (hiz_valid_) {
-        if (hiz_runtime_revision_ == runtime_transforms_.revision()) {
-            dynamic_discontinuity = false;
-            dynamic_step = 0.0F;
-        } else if (hiz_runtime_revision_ == prev_committed_runtime_revision_ &&
-                   gpu_packet_revision_ == gpu_scene_revision_) {
-            dynamic_discontinuity = false;
-            for (const std::uint32_t node : runtime_transforms_.dirty_indices()) {
-                if (node >= node_record_heads_.size()) {
-                    continue;
-                }
-                for (std::uint32_t i = node_record_heads_[node]; i != UINT32_MAX;
-                     i = node_record_next_[i]) {
-                    const auto group = visibility_sources_[i].group_lod & VisibilitySource::group_mask;
-                    if (group >= 2U && group - 2U < editor_model_draws_.size() &&
-                        (editor_model_draws_[group - 2U].coverage & material_coverage_transparent_mask) != 0U) {
-                        continue;
-                    }
-                    const SceneNodeId id = scene_metadata_[i].id;
-                    if (!runtime_transforms_.contains(id)) {
-                        continue;
-                    }
-                    const TransformRows prev_t = runtime_transforms_.previous(id);
-                    const TransformRows curr_t = runtime_transforms_.current(id);
-                    const Bounds prev_bounds = transform_bounds(
-                        scene_metadata_[i].local_bounds, prev_t.x, prev_t.y, prev_t.z);
-                    const Bounds curr_bounds = transform_bounds(
-                        scene_metadata_[i].local_bounds, curr_t.x, curr_t.y, curr_t.z);
-                    const float step =
-                        glm::length(curr_bounds.center - prev_bounds.center) +
-                        glm::length(glm::max(prev_bounds.extent - curr_bounds.extent,
-                                             glm::vec3(0.0F)));
-                    if (!std::isfinite(step) || step > 1.5F) {
-                        dynamic_discontinuity = true;
-                        break;
-                    }
-                    dynamic_step = std::max(dynamic_step, step);
-                }
-                if (dynamic_discontinuity) {
-                    break;
-                }
+    const bool runtime_changed = hiz_runtime_revision_ != runtime_transforms_.revision();
+    const bool hiz_ready = should_use_hiz_occlusion() && hiz_valid_ && hiz_mip_count_ > 0U &&
+        hiz_document_revision_ == editor_scene_revision_ && gpu_packet_revision_ == gpu_scene_revision_ &&
+        hiz_source_extent_.width == extent.width && hiz_source_extent_.height == extent.height &&
+        std::isfinite(camera_step) && camera_step <= 5.F &&
+        (!runtime_changed || hiz_runtime_revision_ == prev_committed_runtime_revision_) &&
+        (hiz_skin_revision_ == skin_palette_revision_ || hiz_skin_revision_ == packet_skin_palette_revision_);
+    const auto guard = glm::vec2(2) / glm::vec2(extent.width, extent.height);
+    scene_hiz_mask_.fill(0);
+    // Before editing either array, both still describe the last submitted
+    // frame. A moved instance bypasses Hi-Z at its destination. Only its old
+    // pixels can falsely occlude another object, even on a teleport.
+    const auto invalidate_record = [&](std::uint32_t i) {
+        assert(i < visibility_sources_.size() && i < scene_packet_.size());
+        const auto& source = visibility_sources_[i];
+        const auto group = source.group_lod & VisibilitySource::group_mask;
+        // Blended draws do not write depth. Alpha-tested foliage does.
+        if (group >= 2U && group - 2U < editor_model_draws_.size() &&
+            (editor_model_draws_[group - 2U].coverage & material_coverage_transparent_mask)) return;
+        const auto& old = scene_packet_[i].current;
+        const auto bounds = transform_bounds({source.center, glm::vec3(source.extent)},
+            old.model_row_0, old.model_row_1, old.model_row_2);
+        invalidate_hiz_bounds(scene_hiz_mask_, hiz_view_projection_, bounds, guard);
+    };
+    if (hiz_ready && runtime_changed) {
+        for (const auto node : runtime_transforms_.dirty_indices()) {
+            assert(node < node_record_heads_.size());
+            for (auto i = node_record_heads_[node]; i != UINT32_MAX; i = node_record_next_[i]) {
+                const auto id = scene_metadata_[i].id;
+                // commit() also dirties settled motion vectors for one frame.
+                if (runtime_transforms_.current(id) != runtime_transforms_.previous(id))
+                    invalidate_record(i);
             }
-        } else {
-            dynamic_discontinuity = true;
         }
     }
-    const float effective_hiz_step = std::max(camera_step, dynamic_step);
-    const bool hiz_ready =
-        should_use_hiz_occlusion() && hiz_valid_ && hiz_mip_count_ > 0U &&
-        !dynamic_discontinuity && hiz_document_revision_ == editor_scene_revision_ &&
-        std::isfinite(camera_step) && effective_hiz_step <= 5.0F;
-    // Optional fading advances without a camera change. It never requires
-    // synchronous readback of the active-transition count.
+    // Both frame slots reclassify after an input change. Their existing
+    // fence-delayed counters keep a stationary transition advancing.
     const bool scene_reset = gpu_packet_revision_ != gpu_scene_revision_;
     const bool skin_draws_changed = packet_skinned_draw_revision_ != skinned_draw_revision_;
     const bool skin_changed = packet_skin_palette_revision_ != skin_palette_revision_;
@@ -1247,6 +1278,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
             }
             const Bounds local = posed_submesh_bounds(draw);
             for (auto i = draw.first_instance; i < draw.first_instance + draw.instance_count; ++i) {
+                if (hiz_ready && skin_changed) invalidate_record(i);
                 auto& source = visibility_sources_[i];
                 source.center = local.center;
                 source.extent = glm::vec4(local.extent, source.extent.w);
@@ -1258,7 +1290,11 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
         packet_skin_palette_revision_ = skin_palette_revision_;
         packet_skinned_draw_revision_ = skinned_draw_revision_;
     }
-    const bool changed = weather_changed || skin_changed || skin_draws_changed || fade_enabled || reset_lod_history_ ||
+    const auto depth_revision = snow_surface_.depth_revision();
+    const bool surface_changed = hiz_ready && hiz_surface_revision_ != depth_revision;
+    const bool changed = weather_changed || skin_changed || skin_draws_changed || reset_lod_history_ ||
+                         (fade_enabled && lod_fades_active_) ||
+                         surface_changed || (hiz_ready && packet_hiz_generation_ != hiz_generation_) ||
                          (hiz_ready != packet_used_hiz_) ||
                          scene_reset ||
                          packet_document_revision_ != editor_scene_revision_ ||
@@ -1269,10 +1305,6 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
         ++gpu_visibility_revision_;
     }
     if (!changed && frames_[frame_index_].visibility.view_revision == gpu_visibility_revision_) {
-        // Even on a scene packet cache hit the pyramid can have rotated
-        // since that packet was written. Match the image sampled this frame.
-        surface_occlusion_.previous_view=hiz_view_projection_;
-        surface_occlusion_.params.w=effective_hiz_step;
         return;
     }
     const auto update_record = [&](std::uint32_t i) {
@@ -1286,7 +1318,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
             current.model_row_1 = transform.y;
             current.model_row_2 = transform.z;
         }
-        current.material.reserved = material_instance_key(id, i);
+        scene_metadata_[i].pack_material(current.material, i);
         scene_packet_[i] = {current, previous};
         for (auto &frame : frames_) {
             auto &f = frame.visibility;
@@ -1296,7 +1328,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
             }
         }
     };
-    if (gpu_packet_revision_ != gpu_scene_revision_) {
+    if (scene_reset) {
         scene_packet_.resize(scene_metadata_.size());
         for (auto &frame : frames_) {
             frame.scene_revision = 0;
@@ -1314,7 +1346,6 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
         }
         ++packet_revision_;
     }
-    const auto guard = glm::vec2(2) / glm::vec2(extent.width, extent.height);
     auto padded = vp;
     for (int c = 0; c < 4; ++c) {
         padded[c][0] *= 1 - guard.x;
@@ -1409,15 +1440,23 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
             ++active_max_mip;
         }
     }
+    // Removed surfaces and replaced layouts may have no usable list of old
+    // bounds. Start fully protected until the surface pass supplies that list.
+    bool surface_guard = false;
+    if (surface_changed) {
+        for (std::size_t i = 0; i < depth_revision.size(); ++i)
+            surface_guard |= hiz_surface_revision_[i] && hiz_surface_revision_[i] != depth_revision[i];
+    }
+    const bool masked = surface_guard || scene_hiz_mask_ != HizHistoryMask{};
     const std::uint32_t occlusion_flags =
-        (grid_occlusion_enabled ? 1U : 0U) | (use_hiz ? 2U : 0U);
+        (grid_occlusion_enabled ? 1U : 0U) | (use_hiz ? 2U : 0U) | (masked ? 4U : 0U);
     const bool binned =
         visibility_settings_.coarse_front_to_back &&
         !scene_metadata_.empty() && !visibility_commands_.empty() &&
         visibility_groups_.size() <= max_shadow_draw_groups;
     const auto command_count = static_cast<unsigned>(visibility_commands_.size());
     const auto covered = frustum.covered_region();
-    const VisibilityUniforms uniform{
+    VisibilityUniforms uniform{
         padded,
         use_hiz ? hiz_view_projection_ : glm::mat4{1.0F},
         frustum.planes(),
@@ -1426,7 +1465,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
          fade_enabled ? std::clamp(fsr_frame_time_ms_ * 0.001F / lod_fade_seconds_, 0.0F, 1.0F)
                       : 0.0F},
         {static_cast<float>(active_mip0_w), static_cast<float>(active_mip0_h),
-         static_cast<float>(active_max_mip), use_hiz ? effective_hiz_step : 0.0F},
+         static_cast<float>(active_max_mip), use_hiz ? camera_step : 0.0F},
         {static_cast<unsigned>(scene_metadata_.size()), visibility_settings_.frustum ? 1U : 0U,
          occlusion_flags,
          unsigned(visibility_settings_.lod) |
@@ -1437,7 +1476,10 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
         {covered ? covered->extent : glm::vec3(0),
          scene_impostors_fit_ && visibility_settings_.impostor_type != ImpostorType::off && visibility_settings_.lod
              ? (lod_fade_pattern_ == LodFadePattern::off ? -visibility_settings_.impostor_diameter_pixels : visibility_settings_.impostor_diameter_pixels)
-             : 0.F}, packet_weather_};
+             : 0.F}, packet_weather_, scene_hiz_mask_};
+    uniform.frame_seconds = fsr_frame_time_ms_ * .001F;
+    uniform.object_fades = fade_enabled && !visibility_fades_.empty();
+    if (surface_guard) uniform.invalid_history.fill(UINT32_MAX);
     surface_occlusion_={uniform.hiz_view_projection,uniform.hiz_params,uniform.guard_error};
     if (!gpu_visibility_bypassed_) {
         frames_[frame_index_].visibility.uniform.write(std::as_bytes(std::span{&uniform, 1}));
@@ -1454,6 +1496,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
     packet_runtime_revision_ = runtime_transforms_.revision();
     packet_document_revision_ = editor_scene_revision_;
     packet_used_hiz_ = use_hiz;
+    packet_hiz_generation_ = hiz_generation_;
 }
 
 void VulkanRenderer::upload_gpu_scene_records(VkCommandBuffer command, FrameContext &frame) {
@@ -1510,14 +1553,16 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
     const auto commands_offset = command_staging_offset(scene_draw_capacity_);
     if (f.scene_revision != gpu_scene_revision_) {
         if (cluster_stride_words_) upload_cluster_scene(f);
-        f.staging.write(std::as_bytes(std::span{visibility_sources_}), metadata_offset);
+        const auto sources = std::as_bytes(std::span{visibility_sources_});
+        const auto fades = std::as_bytes(std::span{visibility_fades_});
+        f.staging.write(sources, metadata_offset);
+        if (!fades.empty()) f.staging.write(fades, metadata_offset + sources.size());
         f.staging.write(std::as_bytes(std::span{visibility_groups_}), groups_offset);
         const auto indexed = std::as_bytes(std::span{visibility_commands_});
         f.staging.write(indexed, commands_offset);
         if (!mesh_commands_.empty())
             f.staging.write(std::as_bytes(std::span(mesh_commands_)), commands_offset + indexed.size());
-        const VkBufferCopy metadata{metadata_offset, 0,
-                                    visibility_sources_.size() * sizeof(VisibilitySource)};
+        const VkBufferCopy metadata{metadata_offset, 0, sources.size() + fades.size()};
         const VkBufferCopy groups{groups_offset, 0,
                                   visibility_groups_.size() * sizeof(VisibilityGroup)};
         if (metadata.size) {
@@ -1793,6 +1838,11 @@ void VulkanRenderer::read_gpu_visibility(FrameContext &frame) {
     assert(stats.visible + stats.occlusion_rejected <= stats.submitted);
     stats.frustum_rejected = stats.submitted - stats.visible - stats.occlusion_rejected;
     std::copy_n(counters.begin() + 4, model_lod_count, stats.lod_instances.begin());
+    // Visible counts sources once, while the histogram counts both roles,
+    // including an authored empty section. No extra readback or GPU wait.
+    std::uint32_t emitted = 0;
+    for (const auto count : stats.lod_instances) emitted += count;
+    lod_fades_active_ = emitted > stats.visible;
     stats.triangles = counters[3];
     stats.model_groups = f.statistics_groups - 2;
     stats.cluster_groups = cluster_stride_words_ ? cluster_group_count_ : 0;

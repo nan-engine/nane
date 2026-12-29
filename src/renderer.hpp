@@ -323,6 +323,10 @@ public:
     [[nodiscard]] std::uint32_t tessellated_material_count() const noexcept;
     [[nodiscard]] bool spom_supported() const noexcept;
     [[nodiscard]] std::uint32_t spom_material_count() const noexcept;
+    // Session boundary only, with no outstanding streaming requests. Collision
+    // and draw resources must be ready before gameplay samples the scene.
+    [[nodiscard]] bool load_play_scene(const SceneDocument&,const SceneRenderView&,
+        const std::filesystem::path&,std::string&);
     [[nodiscard]] bool update_play_scene(const SceneDocument&,const SceneRenderView&,
         const std::filesystem::path&,std::string&);
     [[nodiscard]] bool update_editor_scene(

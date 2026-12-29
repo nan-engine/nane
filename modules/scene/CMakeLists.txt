@@ -7,6 +7,7 @@ target_sources(nane_engine PRIVATE
     bounds_hierarchy.cpp
     cinematic_camera.cpp
     cli_options.cpp
+    dev_asset_tree.cpp
     fly_camera.cpp
     lighting.cpp
     light_emitter.cpp

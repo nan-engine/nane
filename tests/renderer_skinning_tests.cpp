@@ -567,6 +567,357 @@ void write_skinned_hero_asset(
     return total;
 }
 
+// Compare the live instanced draw (including its cached shadows) against
+// independently baked reference positions with the same ordinary material.
+void run_static_morph(bool mesh, bool temporal, bool cpu, bool object_fade = false) {
+    using namespace nane;
+    TemporaryDirectory temp;
+    require(!temp.path().empty(), "morph fixture directory");
+    const auto fixture = [&](const std::string& name, float w, bool live) {
+        const auto path = temp.path() / name;
+        std::filesystem::create_directory(path);
+        std::vector<TestVertex> vertices;
+        std::vector<unsigned> indices;
+        std::vector<TestSubmesh> parts;
+        Json materials = Json::array(), submeshes = Json::array();
+        for (unsigned i = 0; i < 3; ++i) {
+            const auto file = std::to_string(i) + ".nanematerial.json";
+            Json material{{"schema","nane.asset"},{"version",1},{"kind","material"},{"name",name+std::to_string(i)},
+                {"double_sided",true},{"textures",Json::object()},
+                {"pbr",{{"base_color",{.95F,.035F,.02F,1.F}},{"metallic",0},{"roughness",.8F},
+                         {"ambient_occlusion",1.F}}}};
+            if (live && i < 2) {
+                material[i ? "morph_xyz" : "morph_y"] = i ? 4 : 1;
+                material["morph_hide_zero"] = true;
+                material["morph_value"] = i ? 6 : 0;
+            }
+            require(write_json(path / file, material), "morph material");
+            materials.push_back(file);
+            parts.push_back({indices.size(),6,i});
+            submeshes.push_back({{"name",file},{"first_index",indices.size()},{"index_count",6},
+                                 {"material_index",i},{"material",file}});
+            const auto first = static_cast<unsigned>(vertices.size());
+            for (unsigned k=0; k<4; ++k) {
+                const float u = float(k&1U), v = float(k>>1U);
+                const float x = -1.45F + float(i) + .8F*u;
+                const float y = 1.6F*v;
+                // The second panel expands horizontally. The third never moves.
+                vertices.push_back({{x - (i==1 ? .8F*u*(1-w) : 0.F), i==0 ? y*w : y, 0.F},
+                    {0,0,1}, {i==1 ? .8F*u : y,v}, {1,0,0,1}});
+            }
+            for (unsigned j : {0U,1U,2U,2U,1U,3U}) indices.push_back(first+j);
+        }
+        require(write_bytes(path/"test.nanemesh", make_mesh_bytes(vertices,indices,parts)), "morph mesh");
+        Json metadata{{"schema","nane.asset"},{"version",1},
+            {"kind","model"},{"name",name},{"vegetation",live && !mesh},{"mesh","test.nanemesh"},{"materials",materials},{"submeshes",submeshes},
+            {"geometry",{{"vertex_count",vertices.size()},{"index_count",indices.size()},
+                         {"index_type","uint32"},{"primitive","triangles"},{"vertex_stride",cooked_mesh_vertex_stride}}}};
+        require(write_json(path/"test.naneasset.json", metadata), "morph metadata");
+        if (live && object_fade) {
+            // Keep two morphed sections and drop the third in all five coarse
+            // levels. Its silhouette directly measures complementary coverage.
+            metadata["vegetation"] = false;
+            auto coarse = metadata;
+            coarse["mesh"] = "coarse.nanemesh";
+            coarse["geometry"]["index_count"] = 12;
+            coarse["geometry"]["vertex_count"] = 8;
+            coarse["submeshes"].erase(2);
+            coarse["materials"].erase(2);
+            require(write_bytes(path/"coarse.nanemesh", make_mesh_bytes(std::span(vertices).first(8),
+                std::span(indices).first(12),std::span(parts).first(2))),"coarse mesh");
+            for (unsigned level=1; level<model_lod_count; ++level) {
+                const auto file = "lod"+std::to_string(level)+".naneasset.json";
+                require(write_json(path/file,coarse),"coarse level");
+                metadata["lods"].push_back({{"model","live/"+file},{"geometric_error",level==1 ? .024F : .1F*level}});
+            }
+            require(write_json(path/"fade.naneasset.json",metadata),"six authored levels");
+        } else if (live) {
+            // Identical geometry in independent index ranges isolates the
+            // instance mapping from any change in the authored silhouette.
+            require(write_json(path/"low.naneasset.json",metadata),"morph LOD");
+            metadata["lods"] = Json::array({
+                {{"model","live/test.naneasset.json"},{"geometric_error",.01}},
+                {{"model","live/low.naneasset.json"},{"geometric_error",.02}}});
+            require(write_json(path/"grid.naneasset.json",metadata),"morph LOD chain");
+        }
+    };
+    fixture("live",1,true);
+    fixture("half",.5F,false);
+    fixture("full",1,false);
+    fixture("zero",0,false);
+    SdlLifetime sdl;
+    std::unique_ptr<SDL_Window,WindowDeleter> window(SDL_CreateWindow("Static morph",480,320,
+        Renderer::window_flags()|SDL_WINDOW_HIDDEN));
+    require(bool(window), SDL_GetError());
+    Renderer renderer;
+    renderer.initialize(window.get(), true, PresentPreference::immediate, RunMode::scene,64,64,
+        {.method=temporal ? AntiAliasingMethod::smaa : AntiAliasingMethod::off, .smaa_mode=SmaaMode::t2x},
+        true,false,true,{.dynamic=true,.voxel_gi=false,.cycle=false,.cascade_cache=true,.hour=15.0},
+        RenderFixture::none,mesh ? ModelVertexFormat::packed : ModelVertexFormat::float32,{},false,
+        default_scene_draw_capacity,mesh ? MeshShaderMode::on : MeshShaderMode::off);
+    renderer.set_visibility_settings({.backend=cpu ? VisibilitySettings::Backend::cpu : VisibilitySettings::Backend::gpu});
+    require(renderer.set_depth_prepass(DepthPrepass::full),"full depth prepass");
+    renderer.set_lighting_paused(true);
+    const auto view = glm::lookAt(glm::vec3(0,3,6),glm::vec3(0,.6F,0),glm::vec3(0,1,0));
+    std::array<SceneModelInstance,2> models{};
+    std::array<ScenePunctualLight,2> lights{};
+    for (unsigned i=0; i<lights.size(); ++i) {
+        lights[i].id={i+3,1};
+        const glm::vec3 source(i ? 2.F : -2.F, 3.F, -2.F);
+        const auto transform=glm::inverse(glm::lookAt(source,glm::vec3(source.x,0,0),glm::vec3(0,1,0)));
+        require(make_gpu_punctual_light({.intensity_candela=220.F,.range=9.F,.inner_cone_degrees=35.F,
+            .outer_cone_degrees=55.F,.cast_shadows=true,.scattering_percent=0},
+            i ? PunctualLightType::spot : PunctualLightType::point,transform,lights[i].gpu),"shadow light");
+    }
+    SceneRenderView scene{.models=models,.local_lights=lights,.revision=5,.has_ground=true,.sky_visible=true,.sun_visible=true,.diagnostic_hud=false};
+    scene.ground.model_row_0.x = scene.ground.model_row_2.z = 30.F;
+    scene.ground.material.base_color = glm::vec4(.6F,.6F,.6F,1.F);
+    const auto load = [&](std::string_view path, std::string_view right = {}) {
+        for (unsigned i=0; i<models.size(); ++i) {
+            models[i].asset_path=i && !right.empty() ? right : path;
+            models[i].id={i+1,1};
+            models[i].model_row_0.w=i ? 1.6F : -1.6F;
+        }
+        ++scene.revision;
+        std::string error;
+        if (!renderer.update_editor_scene(scene,temp.path(),error)) throw std::runtime_error(error);
+    };
+    const auto capture = [&](float weight) {
+        require(renderer.set_surface_data({.morph_weights={weight,1,1,weight}}),"submit morph");
+        for (unsigned n=0; n<20; ++n) {
+            SDL_PumpEvents();
+            if (n==8) require(renderer.request_screenshot(),"morph capture request");
+            FrameTimings timing{};
+            if (!renderer.draw_frame(timing,view,nullptr)) continue;
+            if (auto shot=renderer.take_completed_screenshot()) {
+                require(bool(*shot),shot->error);
+                // Compare the same SMAA T2x jitter phase even when the readback
+                // becomes available after an odd number of frames.
+                if (temporal && (n % 2 == 0))
+                    require(renderer.draw_frame(timing,view,nullptr),"align temporal phase");
+                return std::move(shot->rgba);
+            }
+        }
+        throw std::runtime_error("morph capture timed out");
+    };
+    const auto difference = [](const auto& a, const auto& b) {
+        require(!a.empty() && a.size()==b.size(),"image sizes");
+        unsigned count=0;
+        for (std::size_t i=0; i<a.size(); i+=4)
+            if (std::abs(int(a[i])-int(b[i]))>8 || std::abs(int(a[i+1])-int(b[i+1]))>8 ||
+                std::abs(int(a[i+2])-int(b[i+2]))>8) ++count;
+        return count;
+    };
+    if (object_fade) {
+        using Clock = std::chrono::steady_clock;
+        const auto camera = [](float z) {
+            return glm::lookAt(glm::vec3(0,.8F,z),glm::vec3(0,.8F,0),glm::vec3(0,1,0));
+        };
+        const auto close = camera(5.F), distant = camera(18.F);
+        const auto frame = [&](const auto& at) {
+            SDL_PumpEvents();
+            FrameTimings t{};
+            require(renderer.draw_frame(t,at,nullptr),"LOD frame");
+        };
+        const auto render = [&](const auto& at, double seconds) {
+            const auto start = Clock::now();
+            for (int i=0; i<6 || std::chrono::duration<double>(Clock::now()-start).count()<seconds; ++i)
+                frame(at);
+        };
+        const auto coverage = [&](const auto& at) {
+            require(renderer.request_screenshot(),"LOD screenshot");
+            for (int i=0; i<10; ++i) {
+                frame(at);
+                if (auto shot=renderer.take_completed_screenshot()) {
+                    require(bool(*shot),shot->error);
+                    std::array<unsigned,2> pixels{};
+                    for (std::size_t p=0; p<shot->rgba.size(); p+=4)
+                        if (shot->rgba[p]>shot->rgba[p+1]+35 && shot->rgba[p]>shot->rgba[p+2]+35)
+                            ++pixels[(p/4)%480>=240];
+                    return pixels;
+                }
+            }
+            throw std::runtime_error("LOD capture timeout");
+        };
+        const auto verify = [&](unsigned fine, unsigned coarse, unsigned triangles) {
+            const auto stats=renderer.visibility_statistics();
+            std::cout<<"LOD0/1 "<<stats.lod_instances[0]<<"/"<<stats.lod_instances[1]
+                     <<" triangles "<<stats.triangles<<" visible "<<stats.visible<<std::endl;
+            require(stats.visible==6 && stats.lod_instances[0]==fine && stats.lod_instances[1]==coarse &&
+                    stats.triangles==triangles,"unique sources, paired LODs and empty section counts");
+        };
+        scene.has_ground=false;
+        scene.local_lights={};
+        scene.sky_visible=false;
+        for (unsigned pass=0; pass<4; ++pass) {
+            const bool local=pass<2;
+            const bool both=pass==3;
+            auto settings=renderer.visibility_settings();
+            settings.occlusion_threshold=1;
+            settings.coarse_front_to_back=pass%2!=0;
+            renderer.set_visibility_settings(settings);
+            const auto global = pass==1 || both ? LodFadePattern::bayer8 : LodFadePattern::off;
+            require(renderer.set_lod_fade(global,both ? .4F : .05F),"scene fade");
+            models[0].lod=local ? ObjectLod{.fade=pass ? LodFadePattern::bayer4 : LodFadePattern::bayer8,
+                                            .fade_seconds=.4F} : ObjectLod{};
+            models[1].lod=pass==1 ? ObjectLod{.fade=LodFadePattern::off} : ObjectLod{};
+            load("live/fade.naneasset.json");
+            require(renderer.set_surface_data({.morph_weights={.75F,1,1,.8F}}),"fade morph weights");
+            render(close,0);
+            require(renderer.gpu_visibility_active()!=cpu,"requested LOD backend");
+            verify(6,0,12);
+            const auto full=coverage(close);
+            render(distant,.16);
+            const auto out=coverage(distant);
+            if (!cpu && (local || both))
+                require(renderer.mesh_shader_stats().hiz_dispatches>0,"refresh Hi-Z during fade");
+            verify(local ? 3 : both ? 6 : 0,6,local ? 14 : both ? 20 : 8);
+            const auto shadows=renderer.lighting_statistics().shadow_passes;
+            render(distant,.32);
+            const auto far_pixels=coverage(distant);
+            verify(0,6,8);
+            require(renderer.lighting_statistics().shadow_passes==shadows,"fade reuses settled shadow maps");
+            if (!cpu) require(!renderer.mesh_shader_stats().hiz_dispatches,"reuse settled Hi-Z");
+            render(close,.16);
+            const auto back=coverage(close);
+            verify(6,local ? 3 : both ? 6 : 0,local ? 16 : both ? 20 : 12);
+            render(close,.32);
+            verify(6,0,12);
+            std::cout<<"red pixels left/right at distance "<<out[0]<<"/"<<out[1]<<" settled "
+                     <<far_pixels[0]<<"/"<<far_pixels[1]<<" returning "<<back[0]<<"/"<<back[1]
+                     <<" settled "<<full[0]<<"/"<<full[1]<<std::endl;
+            if (local) {
+                require(out[0]>far_pixels[0]+30 && out[1]==far_pixels[1],"only left panel fades out");
+                require(back[0]+200<full[0] && back[1]==full[1],"only left panel fades back in");
+            }
+            require(coverage(close)==full,"stable color and depth after round trip");
+        }
+        require(renderer.wait_idle(),"LOD completion");
+        return;
+    }
+    load("live/test.naneasset.json");
+    require(!renderer.set_surface_data({.morph_weights={-1,1,1,1}}),"reject invalid weight");
+    const auto full=capture(1);
+    const auto before=renderer.lighting_statistics().shadow_passes;
+    const auto zero=capture(0), half=capture(.5F), again=capture(1);
+    require(renderer.lighting_statistics().shadow_passes>=before+3,"shadow refresh on each morph change");
+    const auto stable=renderer.lighting_statistics().shadow_passes;
+    (void)capture(1);
+    require(renderer.lighting_statistics().shadow_passes==stable,"unchanged morph reuses cascades");
+    const auto stats=renderer.mesh_shader_stats();
+    std::cout<<"Morph GPU "<<renderer.device_info().name<<" validation "<<renderer.device_info().validation
+             <<" mesh enabled "<<stats.enabled<<" mesh draws "<<stats.draw_commands<<" tasks "<<stats.tasks<<" temporal "<<temporal
+             <<" depth "<<to_token(renderer.depth_prepass_actual())<<" changed "<<difference(full,half)
+             <<" / "<<difference(half,zero)<<" repeat "<<difference(full,again)<<std::endl;
+    require(!stats.enabled || stats.draw_commands>0,"mesh pipeline exercised when supported");
+    require(difference(full,half)>1000 && difference(half,zero)>1000,"continuous morph changes coverage");
+    require(renderer.depth_prepass_actual()==DepthPrepass::full,"depth prepass active");
+    // Same model, channel weights and draw. Bind both ends of the index
+    // range and keep unrelated material values independent of geometry.
+    std::array<float,7> left{.5F,0,0,0,0,0,.5F}, right{-1.F,0,0,0,0,0,0};
+    std::array<EntityMaterialParameters,2> entries{{
+        {.entity=models[0].id,.values=left}, {.entity=models[1].id,.values=right}}};
+    require(renderer.set_entity_materials({entries,1}),"add morph multipliers");
+    const auto split=capture(1);
+    const auto unchanged=renderer.lighting_statistics().shadow_passes;
+    require(unchanged>stable,"factor-only update refreshes shadows");
+    left[1]=.25F;
+    std::swap(entries[0],entries[1]);
+    require(renderer.set_entity_materials({entries,2}),"reorder and change unrelated parameter");
+    const auto reordered=capture(1);
+    require(renderer.lighting_statistics().shadow_passes==unchanged,"reuse shadows after unrelated update");
+    left[0]=left[6]=3.F;
+    right[0]=right[6]=1.F;
+    require(renderer.set_entity_materials({entries,3}),"change both factors");
+    const auto saturated=capture(.5F);
+    require(renderer.set_entity_materials({std::span{entries}.first(1),4}),"remove left entry");
+    const auto removed=capture(.5F);
+    right[0]=right[6]=0.F;
+    require(renderer.set_entity_materials({entries,5}),"re-add and hide");
+    const auto hidden=capture(.5F);
+    require(renderer.set_entity_materials({}),"clear morph factors");
+    const auto cleared=capture(.5F);
+    entries[0].entity.generation++;
+    entries[1].values={};
+    require(renderer.set_entity_materials({entries,6}),"short array and stale generation");
+    const auto fallback=capture(.5F);
+    load("half/test.naneasset.json","zero/test.naneasset.json");
+    const auto split_error=difference(split,capture(1));
+    load("full/test.naneasset.json","half/test.naneasset.json");
+    const auto saturated_error=difference(saturated,capture(1));
+    load("full/test.naneasset.json","zero/test.naneasset.json");
+    const auto hidden_error=difference(hidden,capture(1));
+    load("full/test.naneasset.json");
+    const auto full_error=difference(full,capture(0));
+    load("half/test.naneasset.json");
+    const auto half_error=difference(half,capture(1));
+    load("zero/test.naneasset.json");
+    const auto zero_error=difference(zero,capture(1));
+    std::cout<<"Baked reference pixel differences "<<zero_error<<" / "<<half_error<<" / "<<full_error<<std::endl;
+    const unsigned tolerance=temporal ? 300U : 30U;
+    const auto reset_error=std::max({difference(removed,half),difference(cleared,half),difference(fallback,half)});
+    std::cout<<"Instance differences split "<<split_error<<" saturated "<<saturated_error
+             <<" hidden "<<hidden_error<<" reset "<<reset_error<<" reordered "<<difference(split,reordered)<<std::endl;
+    require(std::max({split_error,saturated_error,hidden_error,reset_error,difference(split,reordered)})<tolerance,
+            "per-entity morphs and resets match baked references");
+    require(std::max({full_error,half_error,zero_error,difference(full,again)})<tolerance,
+            "morph color, depth and shadows match baked references");
+    if (!mesh && !temporal && !cpu) {
+        constexpr unsigned count = 20000;
+        std::vector<SceneModelInstance> grid(count);
+        std::vector<EntityMaterialParameters> overrides(count);
+        std::vector<std::array<float,7>> factors(count);
+        for (unsigned i=0; i<count; ++i) {
+            auto& model = grid[i];
+            model.id = {i, 1};
+            model.asset_path = "live/grid.naneasset.json";
+            model.model_row_0 = {.012F,0,0,(float(i%200)-99.5F)*.039F};
+            model.model_row_1 = {0,.018F,0,(float(i/200)-49.5F)*.035F+.6F};
+            factors[i][0] = factors[i][6] = float(i%17)/16.F;
+            overrides[i] = {.entity=model.id,.values=factors[i]};
+        }
+        scene.models = grid;
+        scene.local_lights = {};
+        scene.has_ground = false;
+        ++scene.revision;
+        std::string error;
+        if (!renderer.update_editor_scene(scene,temp.path(),error)) throw std::runtime_error(error);
+        require(renderer.set_entity_materials({overrides,1}),"large morph snapshot");
+        const auto modulated = capture(1);
+        const auto vis = renderer.visibility_statistics();
+        std::cout<<"Morph grid "<<count<<" nodes, "<<vis.visible<<" visible parts, "
+                 <<vis.model_groups<<" groups, "<<vis.lod_instances[0]<<" in LOD0"<<std::endl;
+        require(vis.lod_instances[0] < vis.visible,"grid exercises coarse LODs");
+        require(vis.visible == count*3,"all instanced submeshes visible");
+        require(renderer.set_entity_materials({}),"clear large morph snapshot");
+        require(difference(modulated,capture(1))>1000,"large snapshot changes coverage");
+        scene.models = models;
+        scene.local_lights = lights;
+        scene.has_ground = true;
+    }
+    // A restarted module may submit the very same revision and node handles.
+    // Exercise cache retirement with async streaming enabled and both slots in use.
+    load("live/test.naneasset.json");
+    left[0]=left[6]=.5F;
+    entries[0]={.entity=models[0].id,.base_color={.1F,1.F,1.F},.values=left};
+    entries[1]={.entity=models[1].id,.values=right};
+    require(renderer.set_entity_materials({entries,7}),"pre-reload overrides");
+    const auto tinted=capture(1);
+    require(difference(split,tinted)>100,"material tint changes visible pixels");
+    renderer.enable_async_assets();
+    renderer.reset_editor_asset_cache();
+    SceneDocument document;
+    std::string reload_error;
+    if (!renderer.load_play_scene(document,scene,temp.path(),reload_error)) throw std::runtime_error(reload_error);
+    require(!renderer.assets_pending(),"session reload returns with resident models");
+    require(renderer.set_entity_materials({entries,7}),"reapply overrides after reload");
+    const auto shadows=renderer.lighting_statistics().shadow_passes;
+    const auto restored=capture(1);
+    require(renderer.lighting_statistics().shadow_passes>shadows,"reloaded scene refreshes shadows");
+    require(difference(tinted,restored)<tolerance,"reloaded materials, morphs and shadows match");
+    require(renderer.wait_idle(),"morph completion");
+}
+
 void run() {
     TemporaryDirectory temp_assets;
     require(!temp_assets.path().empty(), "temporary asset directory created");
@@ -1753,8 +2104,17 @@ void run() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc>1 && std::string_view(argv[1])=="--object-lod") {
+            run_static_morph(false,false,argc>2 && std::string_view(argv[2])=="cpu",true);
+            return 0;
+        }
+        if (argc>1 && std::string_view(argv[1])=="--static-morph") {
+            const auto mode = argc>2 ? std::string_view(argv[2]) : "indexed";
+            run_static_morph(mode=="mesh",argc>3,mode=="cpu");
+            return 0;
+        }
         run();
         return 0;
     } catch (const std::exception& error) {

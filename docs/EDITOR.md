@@ -89,7 +89,9 @@ The Inspector shows the selection count and edits the active node's transform, r
 
 ## Import and place assets
 
-In Edit mode, open **File → Import assets** (**Ctrl+I**), or drag files into Assets. The editor imports FBX, OBJ, glTF, GLB, DAE, PLY, STL and 3DS models, PNG, JPEG, TGA, HDR, BMP, DDS and EXR images, and WAV, OGG, FLAC and MP3 audio. Import into a writable source project. Each file in a batch publishes to its own directory under `assets/`. Give the import a fresh name when the destination exists.
+In a binary Dev project, run `nane_content_cooker --check-asset-tree <project>` to check for accidental physical exports without changing the project. A nonzero exit and `NANE_DEV_LOOSE_ASSETS` identify loose files that the VFS ignores. Build Game and Ship reject these projects. Keep authoring sources archived, publish through the importer and verify the result before moving any originals. See [Dev storage checks](ASSET_STORAGE_ARCHITECTURE.md#dev-store).
+
+In Edit mode, open **File → Import assets** (**Ctrl+I**), or drag files into Assets. The editor imports FBX, OBJ, glTF, GLB, DAE, PLY, STL and 3DS models, PNG, JPEG, TGA, HDR, BMP, DDS and EXR images, and WAV, OGG, FLAC and MP3 audio. Import into a writable source project. Each file in a batch publishes to its own logical directory under `assets/`. In binary Dev the records live in `assets/store.nane/`. Give the import a fresh name when the destination exists.
 
 A model package contains a `.naneasset.json` manifest, a `.nanemesh` file, submesh ranges, separate material manifests and referenced textures. The static import path bakes source transforms. Use the character and animation pipeline for skinned content. The content guide specifies axes, units, socket names, layout and animation manifests. [Content pipeline](CONTENT_PIPELINE_CONTRACT.md)
 

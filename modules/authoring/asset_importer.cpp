@@ -1,6 +1,7 @@
 #include "asset_importer.hpp"
 
 #include "binary_store.hpp"
+#include "dev_asset_tree.hpp"
 #include "cooked_audio_asset.hpp"
 #include "cooked_texture_asset.hpp"
 #include "local_storage.hpp"
@@ -2965,8 +2966,12 @@ import_asset(const std::filesystem::path& source, const ImportAssetOptions& opti
     try {
         auto root = options.asset_root.lexically_normal();
         if (root.filename().empty() && root.has_relative_path()) root = root.parent_path();
-        if (root.filename() != "assets" || !binary_store(root.parent_path()))
+        if (root.filename() != "assets" || !binary_store(root.parent_path())) {
+            if (auto error = loose_asset_output_error(root); !error.empty())
+                return make_unexpected_asset_import_error(make_error(
+                    AssetImportErrorCode::invalid_destination, std::move(error), root));
             return import_to_directory(source, options);
+        }
 
         const auto package = (options.destination_directory /
                               sanitize_imported_asset_slug(path_to_utf8(source.stem()))).lexically_normal();

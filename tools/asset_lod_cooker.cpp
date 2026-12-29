@@ -1,4 +1,5 @@
 #include "cooked_model_asset.hpp"
+#include "dev_asset_tree.hpp"
 #include "model_lod.hpp"
 #include "png_encoder.hpp"
 #include "octahedral_impostor_baker.hpp"
@@ -316,6 +317,8 @@ int main(int argc,char **argv) {
                 inspect(root, path);
                 continue;
             }
+            if (const auto error = nane::loose_asset_output_error(root / path); !error.empty())
+                throw std::runtime_error(error);
             auto model = load(root, path);
             if (command == "cook-impostor") {
                 if (nane::is_card(options.type)) cook_card(root,path,model,options);

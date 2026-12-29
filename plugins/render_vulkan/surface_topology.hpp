@@ -17,6 +17,9 @@ struct SurfaceHistory {
     SurfaceOcclusion view{};
     VkDescriptorImageInfo image{};
     VkDescriptorBufferInfo patches{};
+    HizHistoryMask scene_mask{};
+    VkBuffer scene_uniform{}; // Observer, owned by the same in-flight frame.
+    VkPipelineStageFlags2 scene_readers{};
     unsigned fixed{},moving{},patch_start{};
     std::uint64_t revision{},generation{};
 };
@@ -25,7 +28,7 @@ struct SurfaceHistory {
 // replaces changed ranges after earlier draws have consumed them. Uploads,
 // descriptors, commands and deferred buffer retirement belong to a frame.
 class SurfaceTopology {
-    static constexpr unsigned passes=5, counters=3, header=counters+passes+32;
+    static constexpr unsigned passes=5, counters=3, mask_start=counters+passes, header=mask_start+32;
     using Planes=std::array<std::array<glm::vec4,6>,passes>;
     struct View { Planes planes; SurfaceOcclusion occlusion; };
     static_assert(sizeof(View)==36*16 && offsetof(View,occlusion)==30*16);
@@ -278,7 +281,8 @@ public:
         // A slot's command buffer survives its frame fence. The image handle
         // alone cannot identify a depth history because Hi-Z ping-pongs.
         const auto generation=f.hiz?history.generation:0;
-        if (!shadow_mask && f.cached && f.cached_generation==generation && f.cached_frustum==cull &&
+        const bool masked=f.hiz && history.scene_mask!=HizHistoryMask{};
+        if (!masked && !shadow_mask && f.cached && f.cached_generation==generation && f.cached_frustum==cull &&
             f.topology==stream.topology() && f.revision==stream.revision() && f.cached_camera==camera &&
             !history.fixed && !history.moving) {
             f.ready=true;
@@ -342,7 +346,11 @@ public:
             ++pass_count;
         }
         f.visibility.write(std::as_bytes(std::span{&view,1}));
-        vkCmdFillBuffer(cmd,f.commands.handle(),0,header*sizeof(unsigned),0);
+        // Seed the same bitmap that the surface guard extends with atomic ORs.
+        // Update and fill write disjoint ranges before the transfer barrier.
+        vkCmdFillBuffer(cmd,f.commands.handle(),0,(masked?mask_start:header)*sizeof(unsigned),0);
+        if (masked) vkCmdUpdateBuffer(cmd,f.commands.handle(),mask_start*sizeof(unsigned),
+                                      sizeof(history.scene_mask),history.scene_mask.data());
         const bool protect=f.hiz && (changed || history.fixed || history.moving);
         const bool patches=protect && (history.fixed || history.moving);
         // Previous patch vertices are device local, owned by the graphics
@@ -355,7 +363,7 @@ public:
         }
         vkCmdBindPipeline(cmd,VK_PIPELINE_BIND_POINT_COMPUTE,f.hiz?occlude_.get():cull_.get());
         f.compact=context.indirect_count() && f.count<=batch_;
-        const std::array args{f.count,(cull?1U:0U)|(f.compact?2U:0U)|(job?0U:4U)|(protect?8U:0U),pass_ids};
+        const std::array args{f.count,(cull?1U:0U)|(f.compact?2U:0U)|(job?0U:4U)|((protect||masked)?8U:0U),pass_ids};
         vkCmdPushConstants(cmd,layout_.get(),VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(args),args.data());
         vkCmdDispatch(cmd,(f.count+63)/64,pass_count,1);
         barrier(cmd,compute|clear,write|VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -363,10 +371,19 @@ public:
                 VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT|VK_ACCESS_2_TRANSFER_READ_BIT);
         const VkBufferCopy counter{0,0,counters*sizeof(unsigned)};
         vkCmdCopyBuffer(cmd,f.commands.handle(),f.stats.handle(),1,&counter);
+        if (protect && history.scene_uniform) {
+            // The old patch vertices only exist on the GPU. Share their mask
+            // with scene, cluster and task shaders without a CPU round trip.
+            const VkBufferCopy mask{mask_start*sizeof(unsigned),offsetof(VisibilityUniforms,invalid_history),
+                                    sizeof(HizHistoryMask)};
+            vkCmdCopyBuffer(cmd,f.commands.handle(),history.scene_uniform,1,&mask);
+            barrier(cmd,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                    history.scene_readers,VK_ACCESS_2_UNIFORM_READ_BIT|read);
+        }
         barrier(cmd,VK_PIPELINE_STAGE_2_COPY_BIT,VK_ACCESS_2_TRANSFER_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_HOST_BIT,VK_ACCESS_2_HOST_READ_BIT);
         f.pending=f.ready=true;
-        f.cached=!protect && (!f.hiz || history.view.params.w==0.F);
+        f.cached=!masked && !protect && (!f.hiz || history.view.params.w==0.F);
         f.cached_frustum=cull;
         f.cached_generation=f.hiz?generation:0;
         f.cached_camera=camera;

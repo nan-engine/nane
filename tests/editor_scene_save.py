@@ -19,8 +19,12 @@ def run(editor, cooker, project):
     info = dict(format="nane_project", version=1, name="Save test")
     manifest.write_text(json.dumps(info))
     with host(editor, project, shared=False) as app:
-        app.tool("editor.scene.create_node", {
-            "kind": "model", "name": "Resident", "asset_path": "fixture/triangles.naneasset.json"})
+        resident = app.tool("editor.scene.create_node", {
+            "kind": "model", "name": "Resident", "asset_path": "fixture/triangles.naneasset.json"})["node"]
+        patch = "editor.scene.update_node"
+        args = {"id": resident["id"], "lod": {"detail_scale": 1.5, "fade": "bayer4", "fade_seconds": .5}}
+        assert app.tool(patch, args)["changed"]
+        assert not app.tool(patch, args)["changed"]
         app.tool("editor.scene.save")
     info.update(version=2, storage={"mode": "dev"}, startup_scene="scenes/editor_scene.json")
     manifest.write_text(json.dumps(info))
@@ -32,6 +36,16 @@ def run(editor, cooker, project):
         while app.tool("editor.get_state")["assets_pending"]:
             assert time.monotonic() < deadline
             time.sleep(.05)
+        model = app.tool("editor.scene.find_by_uuid", {"uuid": resident["uuid"]})["node"]
+        assert model["lod"]["fade"] == "bayer4" and model["lod"]["fade_seconds"] == .5
+        def edit(fields):
+            return app.tool(patch, {"id": model["id"], "lod": fields})["node"]
+        assert "fade_seconds" not in edit({"fade_seconds": None})["lod"]
+        assert "fade" not in edit({"fade": "inherit"})["lod"]
+        assert "lod" not in edit(None)
+        edit({"detail_scale": 1.5, "max_level": 3, "fade": "off"})
+        final = edit({"fade": "bayer8", "fade_seconds": .25})["lod"]
+        assert final == dict(detail_scale=1.5, impostor_scale=1, max_level=3, fade="bayer8", fade_seconds=.25)
         for name in ["First", "Second"]:
             node = app.tool("editor.scene.create_node", {"kind": "folder", "name": name})["node"]
             app.tool("editor.selection.set", {"id": node["id"]})
@@ -54,6 +68,7 @@ def run(editor, cooker, project):
                 assert time.monotonic() < deadline, current
                 time.sleep(.01)
     with host(editor, project, shared=False) as app:
+        assert app.tool("editor.scene.find_by_uuid", {"uuid": resident["uuid"]})["node"]["lod"] == final
         saved = app.tool("editor.scene.find_by_uuid", {"uuid": node["uuid"]})["node"]
         assert saved["name"] == "Second" and app.tool("editor.get_state")["selection"] == saved["id"]
         control = "editor.sequencer.control"

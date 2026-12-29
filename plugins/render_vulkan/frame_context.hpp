@@ -90,6 +90,8 @@ struct FrameContext {
     std::uint64_t pick_generation = 0;
     GpuBuffer scene_instance_buffer{};
     GpuBuffer scene_upload_buffer{};
+    GpuBuffer morph_factors{};
+    std::uint64_t morph_factor_revision = 0;
     std::uint64_t scene_revision = 0U;
     bool ocean_bathymetry_dirty = true;
     std::uint64_t scene_source_revision = 0U;

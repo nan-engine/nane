@@ -1,5 +1,6 @@
 #include "storage_build.hpp"
 #include "binary_store.hpp"
+#include "dev_asset_tree.hpp"
 #include "prepared_collision.hpp"
 #include "prepared_topology.hpp"
 #include "project_system.hpp"
@@ -1372,6 +1373,8 @@ bool ship_project(
             error = "Ship requires a valid project with an existing startup scene.";
             return false;
         }
+        error = inspect_dev_asset_tree(inspection).diagnostic;
+        if (!error.empty()) return false;
         if (output_directory.empty()) {
             error = "Select a shipping output directory.";
             return false;

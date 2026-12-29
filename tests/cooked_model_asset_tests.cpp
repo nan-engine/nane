@@ -335,6 +335,30 @@ int main() {
                loaded->materials[0].factors.subsurface_strength == 0.0F,
            "legacy cooked materials preserve default optical and subsurface values");
     {
+        auto fixture = create_fixture(asset_root, "bound_morph");
+        const auto load = [&] {
+            expect(write_json(fixture.material_absolute, fixture.material), "write morph material");
+            return nane::load_cooked_model_asset(asset_root, fixture.metadata_relative);
+        };
+        fixture.material["morph_value"] = 0;
+        expect(has_error(load(), CookedModelLoadErrorCode::invalid_material), "binding requires a morph channel");
+        fixture.material["morph_xyz"] = 4;
+        fixture.material["morph_hide_zero"] = true;
+        for (const auto& index : Json::array({-1, 7, 1.5, true, "1", nullptr})) {
+            fixture.material["morph_value"] = index;
+            expect(has_error(load(), CookedModelLoadErrorCode::invalid_material), "reject invalid morph value index");
+        }
+        for (unsigned index = 0; index < 7; ++index) {
+            fixture.material["morph_value"] = index;
+            const auto model = load();
+            expect(model && model->materials[0].morph.binding() == index + 1 &&
+                   model->materials[0].morph.channel() == 4, "morph binding preserves channel");
+        }
+        fixture.material.erase("morph_value");
+        const auto unbound = load();
+        expect(unbound && !unbound->materials[0].morph.binding(), "legacy morph has no binding");
+    }
+    {
         auto other = create_fixture(asset_root,"replacement");
         nane::ProjectBindings bindings;
         std::string message;

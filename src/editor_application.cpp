@@ -19,6 +19,7 @@
 #include "renderer_gameplay_bridge.hpp"
 #include "runtime_assets.hpp"
 #include "scene_component_json.hpp"
+#include "object_lod_fields_json.hpp"
 #include "scene_io.hpp"
 #include "fatal.hpp"
 #include "window_icon_sdl.hpp"
@@ -163,6 +164,7 @@ bool only_scene_documents_changed(const AssetIndex& before, const AssetIndex& af
             {"outer_cone_degrees", value.light.outer_cone_degrees},
         }},
     };
+    if (value.lod) result["lod"] = encode_object_lod(*value.lod);
     if (const auto collider = scene.collider(id)) {
         const ColliderComponent& c = collider->get();
         result["collider"] = Json{
@@ -1953,7 +1955,7 @@ void EditorApplication::execute_mcp_command(
         case McpCommandType::engine_commit_quit: break;
         case McpCommandType::editor_update_node: {
             constexpr auto inherited = McpCommand::edit_visible | McpCommand::edit_translation |
-                McpCommand::edit_rotation | McpCommand::edit_scale;
+                McpCommand::edit_rotation | McpCommand::edit_scale | McpCommand::edit_lod;
             if (!ui_.agent_reserved(scene_, command.node_id, (command.edit_mask & inherited) != 0) &&
                 !ui_.agent_edit_in_progress()) break;
             fail("Node is reserved or a human edit is in progress.");
@@ -3905,6 +3907,24 @@ void EditorApplication::execute_mcp_command(
         }
 
         const SceneNode& current = node->get();
+        auto lod = current.lod;
+        if (command.edit_mask & McpCommand::edit_lod) {
+            if (!uses_model_asset(kind) && kind != SceneNodeKind::folder && kind != SceneNodeKind::vegetation_preset) {
+                fail("lod requires a model or LOD group");
+                return;
+            }
+            const auto& patch = command.lod_patch;
+            if (patch.clear) {
+                lod.reset();
+            } else {
+                if (!lod) lod = inherited_object_lod(scene_, command.node_id);
+                if (patch.detail) lod->detail_scale = patch.value.detail_scale;
+                if (patch.level) lod->max_level = patch.value.max_level;
+                if (patch.impostor) lod->impostor_scale = patch.value.impostor_scale;
+                if (patch.fade) lod->fade = patch.value.fade;
+                if (patch.duration) lod->fade_seconds = patch.value.fade_seconds;
+            }
+        }
         const bool name_changed =
             (command.edit_mask & McpCommand::edit_name) != 0U &&
             current.name != command.name.data();
@@ -3943,7 +3963,7 @@ void EditorApplication::execute_mcp_command(
              current.material.subsurface_profile != command.material.subsurface_profile) ||
             ((command.edit_mask & McpCommand::edit_subsurface_strength) != 0U &&
              current.material.subsurface_strength != command.material.subsurface_strength) ||
-            light_changed;
+            lod != current.lod || light_changed;
         if (!name_changed && !content_changed) {
             succeed(
                 "scene node already matches the requested patch",
@@ -3959,6 +3979,7 @@ void EditorApplication::execute_mcp_command(
             return;
         }
         SceneNode& value = node->get();
+        value.lod = lod;
         if ((command.edit_mask & McpCommand::edit_visible) != 0U) {
             value.visible = command.enabled;
         }

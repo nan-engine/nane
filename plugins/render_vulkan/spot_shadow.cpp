@@ -1,5 +1,7 @@
 #include "vulkan_renderer.hpp"
 #include "spot_shadow.hpp"
+#include "packed_model_vertex.hpp"
+#include <bit>
 #include "image_barrier.hpp"
 #include <SDL3/SDL_stdinc.h>
 #include <algorithm>
@@ -10,9 +12,10 @@ namespace nane {
 
 struct SpotProjection {
     glm::vec4 lamp_inv_slope, axis;
-    explicit SpotProjection(const SpotShadowSet::Light& light, bool indirect = false) noexcept
+    std::array<float,4> morph_weights;
+    explicit SpotProjection(const SpotShadowSet::Light& light, const std::array<float,4>& weights, bool indirect = false) noexcept
         : lamp_inv_slope(glm::vec3(light.position_range), 1.F / light.slope),
-          axis(light.axis, indirect ? 1.F : 0.F) {}
+          axis(light.axis, indirect ? 1.F : 0.F), morph_weights(weights) {}
 
     void bind(VkCommandBuffer cmd, VkPipelineLayout layout) const noexcept {
         // A grazing receiver can span metres of axial depth in one texel.
@@ -187,10 +190,11 @@ void VulkanRenderer::create_spot_depth_pipeline() {
     context_->set_debug_name(VK_OBJECT_TYPE_SAMPLER, handle_value(p.cmp_sampler.get()),
                              "Spot shadow comparison sampler");
 
-    // Depth pipeline descriptor set: binding 0 = instances SSBO, binding 1 = compacted visible indices SSBO.
+    // Keep the same morph slots for direct and GPU-compacted draws.
     const std::array depth_bindings{
         VkDescriptorSetLayoutBinding{0U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
         VkDescriptorSetLayoutBinding{1U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
+        VkDescriptorSetLayoutBinding{2U, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1U, VK_SHADER_STAGE_VERTEX_BIT, nullptr},
     };
     const VkDescriptorSetLayoutCreateInfo depth_set_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
@@ -199,7 +203,7 @@ void VulkanRenderer::create_spot_depth_pipeline() {
     };
     VK_CHECK(vkCreateDescriptorSetLayout(device, &depth_set_info, nullptr,
         p.depth_set_layout.put(device, vkDestroyDescriptorSetLayout)));
-    const VkDescriptorPoolSize depth_pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2U * max_frames_in_flight};
+    const VkDescriptorPoolSize depth_pool_size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3U * max_frames_in_flight};
     const VkDescriptorPoolCreateInfo depth_pool_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = max_frames_in_flight,
@@ -219,9 +223,15 @@ void VulkanRenderer::create_spot_depth_pipeline() {
     const VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr,
         0, VK_SHADER_STAGE_VERTEX_BIT, shader.get(), "main", nullptr};
     const VkVertexInputBindingDescription binding{0U, model_vertex_stride_, VK_VERTEX_INPUT_RATE_VERTEX};
-    const VkVertexInputAttributeDescription attribute{0U, 0U, VK_FORMAT_R32G32B32_SFLOAT, 0U};
+    const bool packed = model_vertex_format_actual_ == ModelVertexFormat::packed;
+    const VkVertexInputAttributeDescription attributes[]{
+        {0U, 0U, VK_FORMAT_R32G32B32_SFLOAT, 0U},
+        {2U, 0U, VK_FORMAT_R32G32_SFLOAT, static_cast<unsigned>(packed ?
+            offsetof(PackedModelVertex, texcoord) : offsetof(CookedModelVertex, texcoord))},
+        {3U, 0U, packed ? VK_FORMAT_A2B10G10R10_SNORM_PACK32 : VK_FORMAT_R32G32B32A32_SFLOAT,
+            static_cast<unsigned>(packed ? offsetof(PackedModelVertex, tangent) : offsetof(CookedModelVertex, tangent))}};
     const VkPipelineVertexInputStateCreateInfo vertices{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
-        nullptr, 0, 1U, &binding, 1U, &attribute};
+        nullptr, 0, 1U, &binding, 3U, attributes};
     const VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
         nullptr, 0, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE};
     const VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
@@ -494,6 +504,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
         f.bound_instance_buffer != frame.scene_instance_buffer.handle()) {
         const VkDescriptorBufferInfo inst_info{
             frame.scene_instance_buffer.handle(), 0U, frame.scene_instance_buffer.size()};
+        const VkDescriptorBufferInfo morph_info{frame.morph_factors.handle(), 0, frame.morph_factors.size()};
         const VkDescriptorBufferInfo vis_info{
             f.cull_visible.handle(), 0U, f.cull_visible.size()};
         const std::array writes{
@@ -513,6 +524,14 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                 .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 .pBufferInfo = &vis_info,
             },
+            VkWriteDescriptorSet{
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = f.depth_set,
+                .dstBinding = 2U,
+                .descriptorCount = 1U,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .pBufferInfo = &morph_info,
+            },
         };
         vkUpdateDescriptorSets(context_->device(), static_cast<std::uint32_t>(writes.size()),
                                writes.data(), 0U, nullptr);
@@ -520,9 +539,9 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
         f.bound_source_buffer = VK_NULL_HANDLE;
     }
 
-    const std::array<std::uint64_t, 4> versions{
+    const std::array<std::uint64_t, 5> versions{
         caster_revision_, runtime_transforms_.revision(),
-        skin_palette_revision_, skinned_draw_revision_};
+        skin_palette_revision_, skinned_draw_revision_, morph_revision_};
     const bool split = p.static_cache_ready && p.restore_pipeline.get() != VK_NULL_HANDLE &&
                        p.static_depth.image() != VK_NULL_HANDLE &&
                        p.static_depth.width() == atlas_edge && p.static_depth.format() == p.depth_format;
@@ -826,7 +845,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
         unsigned first = 0, count = 0;
         select_lod_range(draw, mesh, first, count);
         if (!count || (VkDeviceSize(first) + count) * 4 > asset.index_buffer.size()) continue;
-        const std::uint64_t pose = pose_revision_for(draw);
+        const auto draw_pose = mesh.morph.flags ? 0U : pose_revision_for(draw);
         for (auto src = draw.first_instance; src < draw.first_instance + draw.instance_count; ++src) {
             const auto& inst = editor_scene_instances_[src];
             const auto id = scene_metadata_[src].id;
@@ -837,6 +856,11 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                 : scene_metadata_[src].local_bounds;
             const Bounds caster = transform_bounds(bounds, m.x, m.y, m.z);
             if (!f.overlaps(caster)) continue;
+            const auto slot = scene_metadata_[src].morph_slot;
+            const auto pose = mesh.morph.flags
+                ? std::bit_cast<std::uint32_t>(std::clamp(morph_weights_[mesh.morph.channel()-1U] *
+                    (slot ? morph_factors_[slot-1U].x : 1.F), 0.F, 1.F))
+                : draw_pose;
             p.casters.push_back({entry.order, src, entry.draw_index, first, count, draw.vertex_offset,
                                  pose, caster, {m.x, m.y, m.z}});
             p.raster_draws.push_back({vertices.handle(), asset.index_buffer.handle(), first, count,
@@ -979,7 +1003,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                 const VkViewport vp{float(tile.x), float(tile.y), float(tile.size), float(tile.size), 0.F, 1.F};
                 vkCmdSetViewport(cmd, 0U, 1U, &vp);
                 vkCmdSetScissor(cmd, 0U, 1U, &tile_rect);
-                SpotProjection(lamp, use_gpu_cull).bind(cmd, p.depth_layout.get());
+                SpotProjection(lamp, morph_weights_, use_gpu_cull).bind(cmd, p.depth_layout.get());
                 if (use_gpu_cull) {
                     draw_indirect_for_tile(lamp, p.receivers[slot], b);
                 } else {
@@ -1134,7 +1158,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                     vkCmdClearAttachments(cmd, 1U, &clear, 1U, &clear_rect);
                 }
                 vkCmdSetScissor(cmd, 0U, 1U, &tile_rect);
-                SpotProjection(lamp, use_gpu_cull).bind(cmd, p.depth_layout.get());
+                SpotProjection(lamp, morph_weights_, use_gpu_cull).bind(cmd, p.depth_layout.get());
                 if (use_gpu_cull) draw_indirect_for_tile(lamp, p.receivers[slot], b);
                 else draw_static(lamp, p.receivers[slot]);
             }
@@ -1148,7 +1172,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                 if (dirty.intersects(region)) p.layer_dynamic_draws.push_back({d, region});
             }
             if (!p.layer_dynamic_draws.empty()) {
-                SpotProjection(lamp).bind(cmd, p.depth_layout.get());
+                SpotProjection(lamp, morph_weights_).bind(cmd, p.depth_layout.get());
                 VkBuffer last_v{}, last_i{};
                 for (unsigned r = 0U; r < dirty.count; ++r) {
                     const auto rect = dirty.rects[r];

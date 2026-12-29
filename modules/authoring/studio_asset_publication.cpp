@@ -1,5 +1,6 @@
 #include "studio_asset_publication.hpp"
 #include "binary_store.hpp"
+#include "dev_asset_tree.hpp"
 #include "local_storage.hpp"
 #include "native_asset_path.hpp"
 #include "scene_uuid.hpp"
@@ -223,6 +224,21 @@ StudioAssetPublication::~StudioAssetPublication() noexcept {
     }
 }
 
+bool StudioAssetPublication::begin_editable(const fs::path& asset_root, const fs::path& package,
+                                             std::string previous, std::string& error) {
+    if (!workspace_.empty() || runtime_) { error = "An export workspace is already active."; return false; }
+    auto assets = fs::absolute(asset_root).lexically_normal();
+    if (assets.filename().empty() && assets.has_relative_path()) assets = assets.parent_path();
+    if (assets.filename() == "assets" && binary_store(assets.parent_path())) {
+        runtime_ = std::make_unique<StudioAssetPublication>();
+        if (!runtime_->begin(assets,package,error) || !runtime_->binary()) return false;
+        entry_ = content_name(package);
+        previous_ = std::move(previous);
+        revision_ = format_scene_uuid(generate_scene_uuid());
+    }
+    return begin(asset_root,package,error);
+}
+
 bool StudioAssetPublication::begin(const fs::path& asset_root, const fs::path& package, std::string& error) {
     error.clear();
     if (!workspace_.empty() || lock_) {
@@ -234,7 +250,7 @@ bool StudioAssetPublication::begin(const fs::path& asset_root, const fs::path& p
     if (ec) return file_error("Cannot resolve asset root", asset_root, ec, error);
     root_ = root_.lexically_normal();
     if (root_.filename().empty() && root_.has_relative_path()) root_ = root_.parent_path();
-    if (root_.filename() == "assets" && binary_store(root_.parent_path())) {
+    if (!runtime_ && root_.filename() == "assets" && binary_store(root_.parent_path())) {
         binary_ = true;
         if (!check_location(root_.parent_path(), root_.filename(), error) ||
             !check_location(root_, package, error)) return false;
@@ -258,6 +274,10 @@ bool StudioAssetPublication::begin(const fs::path& asset_root, const fs::path& p
         if (fs::create_directory(staging_, ec)) return true;
         error = "Cannot create import asset tree: " + display_path(staging_);
         return false;
+    }
+    if (!runtime_) {
+        error = loose_asset_output_error(root_);
+        if (!error.empty()) return false;
     }
     if (!ec) root_ = weakly_canonical_asset_path(extended_windows_path(root_.lexically_normal()), ec);
     if (ec) return file_error("Cannot resolve asset root", asset_root, ec, error);
@@ -312,7 +332,9 @@ bool StudioAssetPublication::begin(const fs::path& asset_root, const fs::path& p
         if (ec) return file_error("Cannot inspect export journal", journal, ec, error);
         if (pending) {
             std::ifstream in(journal, std::ios::binary);
-            const auto plan = nlohmann::json::parse(in, nullptr, false);
+            const auto record = nlohmann::json::parse(in, nullptr, false);
+            const bool paired = record.is_object() && record.contains("entries");
+            const auto& plan = paired ? record.at("entries") : record;
             if (!plan.is_array() || plan.empty()) {
                 error = "Cannot recover the studio export journal: " + display_path(journal);
                 return false;
@@ -324,7 +346,18 @@ bool StudioAssetPublication::begin(const fs::path& asset_root, const fs::path& p
                 if (!check_location(root_, entries.back(), error)) return false;
             }
             in.close();
-            if (!rollback(entries, error)) return false;
+            // A crash after the atomic catalog switch must keep the matching
+            // local revision, even if the journal was not retired yet.
+            bool committed = false;
+            if (paired) {
+                if (!runtime_ || record.value("entry","") != entry_ || !parse_scene_uuid(record.value("revision",""))) {
+                    error = "Cannot recover an editable package without its binary store.";
+                    return false;
+                }
+                auto view = AssetVfs::open(runtime_->root_.parent_path(),true);
+                committed = binary_package_revision(*view,entry_) == record.at("revision").get<std::string>();
+            }
+            if (!committed && !rollback(entries, error)) return false;
         }
         discard_workspace(workspace_, ec);
         if (ec) return file_error("Cannot clean previous export", workspace_, ec, error);
@@ -375,6 +408,14 @@ bool StudioAssetPublication::commit(std::span<const fs::path> entries, std::stri
         }
         return import_binary_assets(root_.parent_path(), staging_, error);
     }
+    if (runtime_) {
+        // A local entry can replace a whole directory. Validate every staged
+        // descendant before creating live parents or writing the journal.
+        for (const auto& rel : entries)
+            if (!check_location(staging_, rel, error)) return false;
+        error = staged_asset_output_error(staging_, entries);
+        if (!error.empty()) return false;
+    }
     for (auto rel : entries) {
         rel.make_preferred();
         if (!check_location(root_, rel, error)) return false;
@@ -395,7 +436,9 @@ bool StudioAssetPublication::commit(std::span<const fs::path> entries, std::stri
     const auto journal = workspace_ / journal_name;
     const auto temporary = workspace_ / "pending.tmp";
     std::ofstream out(temporary, std::ios::binary);
-    out << nlohmann::json(entries).dump();
+    nlohmann::json record(entries);
+    if (runtime_) record = {{"entry",entry_},{"revision",revision_},{"entries",entries}};
+    out << record.dump();
     out.close();
     if (!out) { error = "Cannot write studio export journal."; return false; }
     if (!move_entry(temporary, journal, error)) return false;
@@ -408,7 +451,15 @@ bool StudioAssetPublication::commit(std::span<const fs::path> entries, std::stri
         if (exists && !move_entry(dst, workspace_ / "previous" / rel, error)) break;
         if (!move_entry(staging_ / rel, dst, error)) break;
     }
-    if (error.empty()) {
+    if (error.empty() && runtime_) {
+        if (publish_binary_package(runtime_->root_.parent_path(),runtime_->staging_root(),
+                                   {entry_,previous_,revision_},error)) {
+            // The catalog is the commit point. Recovery handles a locked journal.
+            fs::remove(journal, ec);
+            discard_workspace_ = !ec;
+            return true;
+        }
+    } else if (error.empty()) {
         fs::remove(journal, ec);
         if (ec) file_error("Cannot retire export journal", journal, ec, error);
     }

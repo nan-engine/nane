@@ -29,7 +29,8 @@ inline constexpr const char* nane_game_module_entry_symbol =
 
 [[nodiscard]] constexpr std::uint32_t nane_current_module_abi_stamp() noexcept {
     // Public scene, animation clip and gameplay runtime layouts are part of the C++ module ABI.
-    std::uint32_t stamp = 30U << 24U;
+    // ObjectLod changed the stride of SceneModelInstance passed to preview callbacks.
+    std::uint32_t stamp = 32U << 24U;
 #if defined(_DEBUG)
     stamp |= 1U << 0U;
 #endif

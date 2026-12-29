@@ -2,6 +2,7 @@
 #include "asset_vfs.hpp"
 #include "audio_engine.hpp"
 #include "binary_store.hpp"
+#include "dev_asset_tree.hpp"
 #include "content_services.hpp"
 #include "cooked_audio_asset.hpp"
 #include "cooked_texture_asset.hpp"
@@ -13,6 +14,7 @@
 #include "scene_io.hpp"
 #include "scene_uuid.hpp"
 #include "storage_build.hpp"
+#include "studio_asset_publication.hpp"
 #include "prepared_collision.hpp"
 #include "sublevel_streaming.hpp"
 
@@ -483,12 +485,76 @@ void binary_authoring() {
     const auto root=source.create_node("Group",SceneNodeKind::folder);
     const auto child=source.create_node("Box",SceneNodeKind::cube,root);
     require(root && child && source.set_collider(child,ColliderComponent{}),"Create authoring fixture");
+    const ObjectLod initial{.fade=LodFadePattern::bayer4,.fade_seconds=.4F};
+    const ObjectLod edited{.fade=LodFadePattern::bayer8,.fade_seconds=.6F};
+    source.lod_fade=LodFadePattern::off;
+    source.node(root)->get().lod=initial;
     source.node(child)->get().transform.translation={2.F,3.F,4.F};
     const auto id=*source.uuid(child);
     require(save_scene_file(source,startup,error),error);
     build_dev_catalog(project);
     require(manage_storage(project,"--binary",{},report),report);
     require(binary_store(project),"Migration did not publish an editable store");
+    require(manage_storage(project,"--verify-catalog",{},report),report);
+    require(!manage_storage(project,"--verify",{},report) && report.contains("NANE_DEV_LOOSE_ASSETS") &&
+            report.contains("assets/"+manifest.startup_scene) && report.contains("import_binary_assets"),
+            "Verification silently accepted originals pending retirement");
+    require(inspect_project_directory(project).state==ProjectDiskState::ready,
+            "Cannot open a binary project for repair");
+    ShipProjectResult blocked;
+    require(!ship_project(project,temp.root/"blocked",blocked,error) && error.contains("NANE_DEV_LOOSE_ASSETS") &&
+            !fs::exists(temp.root/"blocked"),"Ship did not reject physical exports before staging");
+    {
+        StudioAssetPublication misplaced;
+        require(!misplaced.begin(assets/"nested","package",error) && error.contains("NANE_DEV_LOOSE_ASSETS"),
+                "A nested root bypassed binary publication");
+        const auto generation=AssetVfs::open(project,true)->index().generation;
+        StudioAssetPublication edit;
+        require(edit.begin_editable(assets,"bundles/test.json",{},error),error);
+        const std::array<fs::path,1> entries{"bundles"};
+        const auto nested=edit.staging_root()/"bundles"/"private";
+        fs::create_directories(nested);
+        std::ofstream(nested/"item.JSON")<<"{}";
+        fs::create_directories(edit.runtime_root()/"bundles");
+        std::ofstream(edit.runtime_root()/"bundles/test.json")<<"{}";
+        require(!edit.commit(entries,error) && error.contains("assets/bundles/private/item.JSON") &&
+                error.contains("runtime_root()") && !fs::exists(assets/"bundles") &&
+                AssetVfs::open(project,true)->index().generation==generation,
+                "A paired edit leaked loose JSON or updated the catalog despite rejection");
+    }
+    {
+        constexpr auto entry="bundles/test.json";
+        const auto publish=[&](std::string previous,int version,bool success) {
+            StudioAssetPublication edit;
+            require(edit.begin_editable(assets,entry,std::move(previous),error),error);
+            const std::array<fs::path,1> files{fs::path("bundles")/"source.nanestudio"};
+            fs::create_directories(edit.staging_root()/"bundles");
+            fs::create_directories(edit.runtime_root()/"bundles");
+            std::ofstream(edit.staging_root()/files.front())<<version;
+            std::ofstream(edit.runtime_root()/entry)<<Json{{"version",version}};
+            if (version==1) wave(edit.runtime_root()/"bundles/first.wav",480);
+            if (version==4) wave(edit.runtime_root()/"bundles/other.wav",480);
+            const bool committed=edit.commit(files,error);
+            require(committed==success,"Unexpected package publication result "+std::to_string(version)+": "+error);
+            return edit.revision();
+        };
+        const auto first=publish({},1,true);
+        const auto old=AssetVfs::open(project,true);
+        require(old->lookup("bundles/first.wav") && !old->lookup("bundles/source.nanestudio"),
+                "Runtime dependencies or private source isolation failed");
+        const auto second=publish(first,2,true);
+        publish(first,3,false);
+        publish({},4,false);
+        const auto live=AssetVfs::open(project,true);
+        int local{};
+        std::ifstream(assets/"bundles"/"source.nanestudio")>>local;
+        require(local==2 && binary_package_revision(*live,entry)==second &&
+                live->index().generation==old->index().generation+1 &&
+                !live->lookup("bundles/first.wav") && !live->lookup("bundles/other.wav") &&
+                live->lookup(clip) && old->lookup("bundles/first.wav"),"Stale save damaged the package");
+        live->verify();
+        old->verify();
+    }
 
     // Prove that the store alone survives loss of both the loose files and derived data.
     fs::remove(startup);
@@ -502,6 +568,9 @@ void binary_authoring() {
     require(fs::weakly_canonical(cache)==fs::canonical(temp.root)/"project/.nane/cache","Fixture cache escape");
     fs::remove_all(cache);
     const auto inspection=inspect_project_directory(project);
+    const auto tree=inspect_dev_asset_tree(inspection);
+    require(tree.checked && tree.loose_count==0 && tree.diagnostic.empty(),tree.diagnostic);
+    require(manage_storage(project,"--verify",{},report),report);
     require(inspection.state==ProjectDiskState::ready && inspection.startup_scene_exists &&
             inspection.scene_relative_paths==std::vector<std::string>{manifest.startup_scene},
             "Startup scene was not discovered in the binary index");
@@ -510,6 +579,8 @@ void binary_authoring() {
     const auto loaded=scene.find_by_uuid(id);
     require(loaded && scene.parent(loaded) && scene.collider(loaded) &&
             scene.node(loaded)->get().transform.translation.y==3.F,"Standalone load lost node data");
+    require(scene.lod_fade==LodFadePattern::off && scene.node(scene.parent(loaded))->get().lod==initial,
+            "Binary migration lost the independent mesh fade");
     AssetBrowser browser;
     require(browser.initialize(assets,error) && browser.navigate_to("scenes",error),error);
     require(browser.entries().size()==1 && browser.entries()[0].kind==AssetEntryKind::scene &&
@@ -522,6 +593,7 @@ void binary_authoring() {
         check_overlay(assets,*old);
         const auto& audio=old->index().assets.at(clip);
         require(scene.rename_node(loaded,"Edited"),"Rename binary node");
+        scene.node(scene.parent(loaded))->get().lod=edited;
         require(save_scene_file(scene,startup,error),error);
         auto current=binary_view(assets);
         require(current && current->index().generation==old->index().generation+1 &&
@@ -554,6 +626,8 @@ void binary_authoring() {
                 "Saved hierarchy or components did not survive restart");
         PrefabInstantiateResult result;
         require(instantiate_prefab_file(reopened,base,prefab,{},result,error) && result.instantiated_nodes==2,error);
+        require(reopened.lod_fade==LodFadePattern::off && reopened.node(reopened.parent(box))->get().lod==edited &&
+                reopened.node(result.root_id)->get().lod==edited,"Dev or Ship lost scene or prefab fade edits");
     };
     verify(assets);
     ship_catalog(project,game);

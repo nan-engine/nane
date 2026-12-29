@@ -13,6 +13,9 @@ layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Me
     mat4 vp, hizVp;
     vec4 planes[6], cameraPixels, guardError, hizParams;
     uvec4 flags;
+#ifdef NANE_TASK_STAGE
+    #include "visibility_view_tail.glsl"
+#endif
 };
 layout(push_constant) uniform MeshDraw {
     layout(offset = 16) MeshWords vertices;

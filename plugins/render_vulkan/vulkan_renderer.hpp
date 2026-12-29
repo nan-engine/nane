@@ -543,6 +543,8 @@ public:
     [[nodiscard]] std::uint32_t spom_material_count() const noexcept {
         return spom_material_count_;
     }
+    [[nodiscard]] bool load_play_scene(const SceneDocument&,const SceneRenderView&,
+        const std::filesystem::path&,std::string&);
     [[nodiscard]] bool update_play_scene(const SceneDocument&,const SceneRenderView&,
         const std::filesystem::path&,std::string&);
     [[nodiscard]] bool update_editor_scene(
@@ -675,6 +677,8 @@ public:
         return gpu_scene_revision_;
     }
     void snap_runtime_transforms() noexcept {
+        // snap_history clears the dirty list, including unsubmitted edits.
+        if (runtime_transforms_.moving()) gpu_packet_revision_ = 0;
         runtime_transforms_.snap_history();
         prev_committed_runtime_revision_ = 0U;
     }
@@ -766,6 +770,7 @@ private:
         bool default_bindings = false;
         std::array<unsigned,5> sampled_maps{};
         unsigned material_record = 0;
+        StaticMorph morph{};
         // Rest-pose center and radius for distance LOD, independent of animated culling bounds.
         glm::vec4 lod_sphere{};
         // Positive radius for source parts, negative for the single far shell.
@@ -833,6 +838,7 @@ private:
 
     struct EditorModelDraw {
         bool mesh_shader_eligible = false;
+        bool local_lod_fade = false;
         std::uint32_t coverage = 0U;
         VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
         MaterialTessellation tessellation{};
@@ -1123,7 +1129,7 @@ private:
         find_or_load_editor_model(
             const std::filesystem::path& asset_root,
             std::string_view relative_path,
-            std::string& error);
+            std::string& error, bool stream_models);
     void preload_editor_models_batch(
         const std::filesystem::path& root,
         std::span<const std::string> missing_paths,
@@ -1416,8 +1422,12 @@ private:
     std::array<std::uint32_t, max_point_shadow_cubes> point_cube_slots_{};
     std::uint32_t authored_cube_count_ = 0;
     float runtime_emission_ = 0.F;
+    std::array<float, 4> morph_weights_{1,1,1,1}, previous_morph_weights_{1,1,1,1};
+    void invalidate_morph_geometry() noexcept;
+    unsigned active_morph_channels_{};
+    std::uint64_t morph_revision_{};
     std::vector<std::byte> surface_data_;
-    std::vector<std::uint32_t> entity_material_words_{0U};
+    std::vector<std::uint32_t> entity_material_words_{0U}, entity_material_scratch_;
     std::uint64_t entity_material_revision_ = 1, submitted_material_revision_ = 0;
     std::size_t surface_header_size_ = 0;
     std::uint64_t surface_revision_ = 1, surface_tail_revision_ = 1;
@@ -1610,7 +1620,7 @@ private:
     GpuTexture point_shadow_map_{};
     VkImageLayout point_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     std::array<bool, max_runtime_point_lights> point_shadow_valid_{};
-    std::array<std::uint64_t, 3> point_shadow_revisions_{};
+    std::array<std::uint64_t, 4> point_shadow_revisions_{};
     std::array<std::uint8_t, max_runtime_point_lights> point_shadow_dynamic_{};
     GraphicsPipeline* point_shadow_pipeline_{};
     GraphicsPipeline* point_cutout_spom_pipeline_{};
@@ -1721,6 +1731,17 @@ private:
         SceneNodeId layer_id{};
         PlacementId placement{};
         ObjectLod lod{};
+        StaticMorph morph{};
+        std::uint32_t morph_slot{}; // One-based, stable across visibility and LOD changes.
+        // The same GPU-only lanes survive both CPU and GPU visibility compaction.
+        void pack_material(PbrMaterial& material, std::uint32_t source) const noexcept {
+            material.reserved = material_instance_key(id, source);
+            material.subsurface_profile = static_cast<SubsurfaceProfile>(
+                (static_cast<unsigned>(material.subsurface_profile) & 255U) |
+                ((unsigned(morph.flags) & ((1U << StaticMorph::binding_shift) - 1U)) << 8U) |
+                (morph_slot << (8U + StaticMorph::binding_shift)));
+            static_assert(max_scene_draw_capacity <= (UINT32_MAX >> (8U + StaticMorph::binding_shift)));
+        }
         [[nodiscard]] SceneNodeId selection_id() const noexcept { return layer_id ? layer_id : id; }
     };
     RuntimeTransforms runtime_transforms_{};
@@ -1745,6 +1766,15 @@ private:
     [[nodiscard]] Bounds posed_submesh_bounds(const EditorModelDraw& draw) noexcept;
     [[nodiscard]] ViewFrustum camera_visibility_frustum(const glm::mat4& padded_vp, glm::vec3 eye) const;
     std::vector<SceneInstanceMetadata> scene_metadata_{};
+    struct MorphBinding {
+        std::uint32_t node, index;
+        std::uint64_t revision;
+    };
+    std::vector<MorphBinding> morph_bindings_;
+    std::vector<glm::vec2> morph_factors_; // current, previous submitted
+    std::uint64_t morph_factor_revision_ = 1, morph_material_revision_ = 0;
+    bool settle_morph_history_ = false;
+    void prepare_morph_factors(FrameContext& frame);
     std::vector<RuntimeGpuInstance> scene_packet_{};
     std::vector<EditorModelDraw> visible_model_draws_{};
     std::vector<std::uint32_t> visible_indices_{}, visibility_scratch_{};
@@ -1752,6 +1782,7 @@ private:
     std::vector<std::uint8_t> instance_lods_{};
     std::vector<LodFadeState> instance_lod_fades_{};
     bool lod_fades_active_ = false, reset_lod_fades_ = true;
+    bool local_lod_fades_ = false;
     glm::vec3 lod_camera_position_{};
     glm::vec3 lod_camera_forward_{};
     bool lod_camera_valid_ = false;
@@ -1786,7 +1817,8 @@ private:
     bool scene_impostors_fit_ = true;
     std::uint64_t impostor_atlas_bytes_ = 0;
     [[nodiscard]] bool build_editor_scene(const SceneRenderView& view, const std::filesystem::path& asset_root,
-                                          std::string& error, bool include_impostors,const SceneDocument* scene=nullptr);
+                                          std::string& error, bool include_impostors, bool stream_models,
+                                          const SceneDocument* scene=nullptr);
     DeviceObject<VkDescriptorSetLayout> cluster_layout_;
     DeviceObject<VkDescriptorPool> cluster_pool_;
     std::array<DeviceObject<VkPipelineLayout>, 2> cluster_pipeline_layouts_;
@@ -1815,6 +1847,7 @@ private:
     unsigned cluster_lanes_ = 1;
     std::uint32_t cluster_stride_words_ = 0, cluster_group_count_ = 0;
     std::vector<VisibilitySource> visibility_sources_;
+    std::vector<std::uint32_t> visibility_fades_;
     std::vector<VisibilityGroup> visibility_groups_;
     std::vector<VkDrawIndexedIndirectCommand> visibility_commands_;
     std::vector<VkDrawMeshTasksIndirectCommandEXT> mesh_commands_;
@@ -1858,6 +1891,7 @@ private:
     bool hiz_valid_ = false;
     bool packet_used_hiz_ = false;
     SurfaceOcclusion surface_occlusion_{};
+    HizHistoryMask scene_hiz_mask_{};
     std::array<std::uint64_t,3> hiz_surface_revision_{};
     std::uint64_t hiz_surface_topology_{},hiz_stream_revision_{},hiz_generation_{};
     unsigned hiz_surface_slot_{};
@@ -1865,6 +1899,8 @@ private:
     glm::vec3 hiz_camera_{0.0F};
     VkExtent2D hiz_source_extent_{};
     std::uint64_t hiz_runtime_revision_ = 0U;
+    std::uint64_t hiz_skin_revision_ = 0U;
+    std::uint64_t packet_hiz_generation_ = 0U;
     std::uint64_t prev_committed_runtime_revision_ = 0U;
     std::uint64_t hiz_document_revision_ = 0U;
     AssetPreparation asset_preparation_;

@@ -17,6 +17,7 @@ layout(set=0,binding=5,std430) readonly buffer Visible {
 };
 layout(set=0,binding=9) uniform sampler2D hizPyramid;
 #define NANE_HIZ_INTERVAL
+#define NANE_HIZ_VIEW MeshFrustum(meshDraw.frustumAddress)
 #include "hiz_occlusion.glsl"
 shared uint count;
 // The entire task group uses one visible instance. Publish the transform

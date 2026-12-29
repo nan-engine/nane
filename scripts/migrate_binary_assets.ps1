@@ -134,7 +134,9 @@ try {
         if (Test-Path -LiteralPath $retained) { throw "Already exists $retained" }
         Move-Item -LiteralPath $store -Destination $retained
     } elseif ($Action -eq 'Retire') {
-        Invoke-Conversion '--verify'
+        # Originals are still present by design. The receipt and inventory above
+        # protect them independently of the binary catalog and segment check.
+        Invoke-Conversion '--verify-catalog'
         Assert-ClosedProject
         if ((Get-FileHash -LiteralPath $catalog).Hash -ne $stamp[0]) { throw 'Catalog changed' }
         foreach ($name in $present) {

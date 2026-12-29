@@ -27,6 +27,7 @@ layout(location=3) flat out uint materialSlot;
 #include "pbr_material.glsl"
 #include "lod_fade.glsl"
 #include "grass_vertex.glsl"
+#include "static_morph.glsl"
 #include "spherical_impostor.glsl"
 
 layout(set = 0, binding = 0, std140) uniform FrameUniforms
@@ -43,6 +44,7 @@ layout(set = 0, binding = 0, std140) uniform FrameUniforms
     mat4 unjitteredViewProjection;
     mat4 previousUnjitteredViewProjection;
     NANE_WIND_FRAME
+    NANE_MORPH_FRAME
 } frame;
 
 #include "model_instance_data.glsl"
@@ -117,8 +119,9 @@ void main()
     const EditorInstanceData instance = instances[sourceIndex];
     outLodToken = modelCoverageToken(token, instance.materialParameters.w);
     const bool isGpuGrass = NANE_ENABLE_GPU_GRASS;
-    vec3 sourcePosition = inPosition;
-    vec3 previousSourcePosition = inPreviousPosition;
+    vec3 sourcePosition = staticMorph(inPosition, inUv.x, inTangent.xyz, instance.subsurfaceProfile, frame.morphWeights, false);
+    vec3 previousSourcePosition = staticMorph(inPreviousPosition, inUv.x, inTangent.xyz,
+        instance.subsurfaceProfile, frame.previousMorphWeights, true);
     vec3 sourceNormal = inNormal;
     vec4 sourceTangent = inTangent;
     vec2 surfaceUv = vec2(inUv.x, 1.0 - inUv.y);
@@ -127,7 +130,7 @@ void main()
         surfaceUv = sphericalImpostorUv(inPosition, frame.cameraPosition.xyz, instance.modelRow0, instance.modelRow1, instance.modelRow2, impostorDepthRay);
     vec4 materialParameters = instance.materialParameters;
     uint shadingModel = instance.shadingModel;
-    uint subsurfaceProfile = instance.subsurfaceProfile;
+    uint subsurfaceProfile = instance.subsurfaceProfile & 255u;
     float subsurfaceStrength = instance.subsurfaceStrength;
     GrassWaveSample wave = grassWave(inPosition, frame.globalRotation.z, instance.modelRow0,
         instance.modelRow1, instance.modelRow2, frame.windForcing, frame.windPixelPlane);

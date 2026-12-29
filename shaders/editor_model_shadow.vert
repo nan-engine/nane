@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "visibility_layout.glsl"
 #include "grass_vertex.glsl"
+#include "static_morph.glsl"
 
 layout(set = 0, binding = 0, std140) uniform FrameUniforms
 {
@@ -14,6 +15,7 @@ layout(set = 0, binding = 0, std140) uniform FrameUniforms
     vec4 skyAmbient;
     mat4 lightViewProjection;
     NANE_WIND_FRAME
+    NANE_MORPH_FRAME
 } frame;
 struct Instance {
     vec4 row0; vec4 row1; vec4 row2;
@@ -28,6 +30,7 @@ layout(set = 0, binding = 5, std430) readonly buffer VisibilityBuffer {
 };
 layout(location = 0) in vec3 inPosition;
 layout(location = 2) in vec2 inUv;
+layout(location = 3) in vec4 inTangent;
 layout(location = 1) out vec4 outBaseColor;
 layout(location = 4) out vec3 outWorldPosition;
 layout(location = 6) out vec2 outUv;
@@ -38,7 +41,7 @@ void main()
     const uint sourceIndex = frame.globalRotation.y > 0.5
         ? visibleIndices[gl_InstanceIndex] : uint(gl_InstanceIndex);
     const Instance instance = instances[sourceIndex];
-    vec3 localPosition = inPosition;
+    vec3 localPosition = staticMorph(inPosition, inUv.x, inTangent.xyz, instance.subsurfaceProfile, frame.morphWeights, false);
     vec2 surfaceUv = vec2(inUv.x, 1.0 - inUv.y);
     vec3 lightRow = vec3(shadowPush.light[0].x, shadowPush.light[1].x, shadowPush.light[2].x);
     float texel = frame.windForcing.w * inversesqrt(max(dot(lightRow, lightRow), 1e-12));

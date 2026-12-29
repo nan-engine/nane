@@ -321,8 +321,12 @@ if(TARGET nane::render)
     add_dependencies(nane_renderer_skinning_tests nane_runtime_assets)
     add_test(NAME nane_renderer_skinning_tests COMMAND nane_renderer_skinning_tests)
     add_test(NAME nane_renderer_froxel_tests COMMAND nane_renderer_skinning_tests)
+    add_test(NAME nane_static_morph_tests COMMAND nane_renderer_skinning_tests --static-morph)
+    add_test(NAME nane_object_lod_gpu COMMAND nane_renderer_skinning_tests --object-lod)
+    add_test(NAME nane_object_lod_cpu COMMAND nane_renderer_skinning_tests --object-lod cpu)
     set_tests_properties(nane_renderer_froxel_tests PROPERTIES ENVIRONMENT "NANE_FROXEL_VOLUMES=1")
-    set_tests_properties(nane_renderer_skinning_tests nane_renderer_froxel_tests
+    set_tests_properties(nane_renderer_skinning_tests nane_renderer_froxel_tests nane_static_morph_tests
+        nane_object_lod_cpu nane_object_lod_gpu
         PROPERTIES RESOURCE_LOCK renderer_skinning_fixture)
     add_executable(nane_groom_benchmark EXCLUDE_FROM_ALL tests/groom_benchmark.cpp)
     nane_configure_host(nane_groom_benchmark)
@@ -400,6 +404,19 @@ if(WIN32 AND TARGET nane_editor)
         add_test(NAME nane_editor_bindings COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_bindings_smoke.py" "$<TARGET_FILE:nane_editor>")
         set_tests_properties(nane_editor_bindings PROPERTIES TIMEOUT 180)
+        if(TARGET nane AND TARGET nane_content_cooker)
+            add_test(NAME nane_dev_reload COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_reload_smoke.py" "$<TARGET_FILE:nane>")
+            set_tests_properties(nane_dev_reload PROPERTIES TIMEOUT 120)
+            add_test(NAME nane_dev_model_switch COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_model_switch.py" "$<TARGET_FILE:nane>")
+            set_tests_properties(nane_dev_model_switch PROPERTIES TIMEOUT 120)
+        endif()
+        if(TARGET nane_content_cooker AND TARGET nane_asset_lod_cooker AND TARGET nane_headless)
+            add_test(NAME nane_dev_asset_tree COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_asset_tree.py" "$<TARGET_FILE:nane_content_cooker>")
+            set_tests_properties(nane_dev_asset_tree PROPERTIES TIMEOUT 120)
+        endif()
         if(TARGET nane_content_cooker)
             add_test(NAME nane_editor_scene_save COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_scene_save.py"

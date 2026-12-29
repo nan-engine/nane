@@ -53,6 +53,7 @@ private:
     void set_lighting_room_roof(bool enabled);
     SceneNodeId lighting_room_roof_{};
     void main_loop(FramePlugins& plugins);
+    void service_dev_updates();
     void service_assets();
     void process_event(const SDL_Event& event);
     void process_mcp_commands();
@@ -69,7 +70,7 @@ private:
         McpInputAction action);
     void set_mouse_capture(bool enabled) noexcept;
     void bind_game_ui_callbacks() noexcept;
-    void restart_gameplay_session();
+    void restart_gameplay_session(bool retire_assets = false);
     void update_camera(float delta_seconds);
     void update_window_title();
     void finish_benchmark();
@@ -108,9 +109,9 @@ private:
     std::map<std::string,std::uint64_t,std::less<>> diagnostic_bytes_;
     std::uint64_t diagnostic_generation_{};
     std::string active_scene_key_;
+    std::vector<std::string> dev_startup_models_;
     std::shared_ptr<class AssetVfs> content_mount_;
     std::unique_ptr<struct DevUpdates> dev_updates_;
-    bool retire_dev_assets_{};
     std::string project_name_{};
     BenchmarkController benchmark_{};
     BenchmarkFrameSamples benchmark_samples_{};

@@ -41,6 +41,7 @@ bool snow_hides_footprint(std::uint64_t cells, const Bounds& local, const glm::v
 
 bool VulkanRenderer::set_snow_tile(SnowTile tile) noexcept {
     const auto previous = snow_surface_.revision();
+    const bool had_patches = snow_surface_.patch_count() != 0;
     if (!snow_surface_.set_tile(tile)) return false;
     shadow_dirty_ |= previous != snow_surface_.revision();
     if (tile.first_row == SnowTile::topology_update)
@@ -52,13 +53,15 @@ bool VulkanRenderer::set_snow_tile(SnowTile tile) noexcept {
     else if (tile.first_row == SnowTile::uniform_update)
         shadow_dirty_ |= tile.uniform->update_fixed || tile.uniform->update_moving;
     else if (tile.first_row != SnowTile::surface_update)
-        shadow_dirty_ |= tile.first_row < 0 || tile.samples.empty();
+        // Clearing an active grid changes its revision. Only companion
+        // patches can disappear without changing that revision.
+        shadow_dirty_ |= tile.first_row < 0 || (had_patches && tile.samples.empty());
     return true;
 }
 
 bool VulkanRenderer::set_entity_materials(EntityMaterialBatch batch) {
-    auto& words = entity_material_words_;
     const auto clear = [&] {
+        auto& words = entity_material_words_;
         if (words.size() > 1) {
             words.resize(1);
             words.front() = 0;
@@ -92,6 +95,7 @@ bool VulkanRenderer::set_entity_materials(EntityMaterialBatch batch) {
         size += record_words + entry.values.size();
     }
     if (extent > limit - size) return reject();
+    auto& words = entity_material_scratch_;
     words.resize(size + extent);
     words[0] = extent;
     std::fill_n(words.begin() + 1, extent, 0U);
@@ -113,14 +117,81 @@ bool VulkanRenderer::set_entity_materials(EntityMaterialBatch batch) {
         }
     }
     assert(cursor == words.size());
-    ++entity_material_revision_;
+    if (words != entity_material_words_) {
+        words.swap(entity_material_words_);
+        ++entity_material_revision_;
+    }
     submitted_material_revision_ = batch.revision;
     return true;
 #endif
 }
 
+void VulkanRenderer::invalidate_morph_geometry() noexcept {
+    ++morph_revision_;
+#if NANE_EDITOR_ENABLED
+    selection_.dirty = true;
+    ++pick_generation_;
+#endif
+    shadow_dirty_ = true;
+    hiz_valid_ = false;
+}
+
+#if NANE_EDITOR_ENABLED
+void VulkanRenderer::prepare_morph_factors(FrameContext& frame) {
+    if (morph_bindings_.empty()) return;
+    // Resolve once for the rendered snapshot, even if the producer submitted
+    // several replacements since the previous frame. Settle velocity once.
+    if (morph_material_revision_ != entity_material_revision_ || settle_morph_history_) {
+        const auto& words = entity_material_words_;
+        bool changed = false, geometry_changed = false;
+        settle_morph_history_ = false;
+        for (std::size_t i = 0; i < morph_bindings_.size(); ++i) {
+            auto& binding = morph_bindings_[i];
+            const std::size_t node = binding.node;
+            const std::size_t offset = node < words.front() ? words[node + 1] : 0;
+            assert(!offset || offset + 9 <= words.size());
+            const float factor = offset && binding.index < words[offset + 8]
+                ? std::bit_cast<float>(words[offset + 9 + binding.index]) : 1.F;
+            auto& pair = morph_factors_[i];
+            const glm::vec2 next{factor, temporal_history_valid_ ? pair.x : factor};
+            if (pair == next) continue;
+            geometry_changed |= pair.x != factor;
+            settle_morph_history_ |= next.x != next.y;
+            pair = next;
+            binding.revision = morph_factor_revision_ + 1;
+            changed = true;
+        }
+        if (changed) ++morph_factor_revision_;
+        if (geometry_changed) invalidate_morph_geometry();
+        morph_material_revision_ = entity_material_revision_;
+    }
+    if (frame.morph_factor_revision == morph_factor_revision_) return;
+    // The frame fence has retired this slot. Coalesce only changed rows,
+    // including changes made while this frame was in flight.
+    static_assert(sizeof(glm::vec2) == 2 * sizeof(float));
+    record_copies_.clear();
+    for (std::size_t i = 0; i < morph_bindings_.size(); ++i) {
+        if (morph_bindings_[i].revision <= frame.morph_factor_revision) continue;
+        const auto offset = static_cast<VkDeviceSize>(i) * sizeof(glm::vec2);
+        if (!record_copies_.empty() && record_copies_.back().srcOffset + record_copies_.back().size == offset)
+            record_copies_.back().size += sizeof(glm::vec2);
+        else
+            record_copies_.push_back({offset, offset, sizeof(glm::vec2)});
+    }
+    frame.morph_factors.write_ranges(std::as_bytes(std::span{morph_factors_}), record_copies_);
+    frame.morph_factor_revision = morph_factor_revision_;
+}
+#endif
+
 bool VulkanRenderer::set_surface_data(SurfaceData data) noexcept {
     if (!data.valid() || data.header.size() + data.tail.size() > surface_data_.size()) return false;
+    if (!data.header.empty() && data.tail.empty() && surface_header_size_ &&
+        data.header.size() != surface_header_size_) return false;
+    unsigned changed = 0;
+    for (unsigned i = 0; i < morph_weights_.size(); ++i)
+        if (morph_weights_[i] != data.morph_weights[i]) changed |= 1U << i;
+    morph_weights_ = data.morph_weights;
+    if (changed & active_morph_channels_) invalidate_morph_geometry();
     if (data.header.empty()) {
         (void)set_snow_tile({});
         if (!surface_header_size_) return true;
@@ -128,8 +199,6 @@ bool VulkanRenderer::set_surface_data(SurfaceData data) noexcept {
         surface_header_size_ = 0;
         ++surface_tail_revision_;
     } else {
-        if (data.tail.empty() && surface_header_size_ && data.header.size() != surface_header_size_)
-            return false;
         surface_header_size_ = data.header.size();
         std::memcpy(surface_data_.data(), data.header.data(), data.header.size());
         if (!data.tail.empty()) {
@@ -432,6 +501,10 @@ void VulkanRenderer::set_visibility_settings(VisibilitySettings settings) noexce
         invalidate_temporal_history();
     static_shadow_valid_ = static_shadow_clean_live_mask_ = 0;
     point_shadow_valid_.fill(false);
+    if (settings.lod != visibility_settings_.lod) {
+        reset_lod_history_ = true;
+        reset_lod_fades_ = true;
+    }
     visibility_settings_ = settings;
     hiz_valid_ = false;
     packet_document_revision_ = 0;
@@ -676,7 +749,8 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
     const auto forward = glm::normalize(glm::vec3(glm::row(vp, 3)));
     // Large discontinuities and long pauses snap instead of fading stale LODs.
     // Normal continuous motion advances in seconds, independent of frame rate.
-    if (lod_fade_pattern_ != LodFadePattern::off &&
+    const bool track_fades = lod_fade_pattern_ != LodFadePattern::off || local_lod_fades_;
+    if (track_fades &&
         (!lod_camera_valid_ || glm::length(camera - lod_camera_position_) > 25.0F ||
          glm::dot(forward, lod_camera_forward_) < 0.70710678F || fsr_frame_time_ms_ > 250.0F)) {
         reset_lod_fades_ = true;
@@ -684,7 +758,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
     }
     lod_camera_position_ = camera;
     lod_camera_forward_ = forward;
-    lod_camera_valid_ = lod_fade_pattern_ != LodFadePattern::off;
+    lod_camera_valid_ = track_fades;
     const bool gpu = visibility_pipeline_.get() != VK_NULL_HANDLE && !scene_metadata_.empty() &&
                      visibility_settings_.backend != VisibilitySettings::Backend::cpu &&
                      (visibility_settings_.backend == VisibilitySettings::Backend::gpu ||
@@ -710,7 +784,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
                               packet_document_revision_ != editor_scene_revision_;
     const bool pose_changed = packet_skin_palette_revision_ != skin_palette_revision_;
     const bool skin_draws_changed = packet_skinned_draw_revision_ != skinned_draw_revision_;
-    const bool fade_enabled = lod_fade_pattern_ != LodFadePattern::off && visibility_settings_.lod;
+    const bool blend_impostors = lod_fade_pattern_ != LodFadePattern::off && visibility_settings_.lod;
     const bool reset_fade = reset_lod_fades_ || packet_document_revision_ != editor_scene_revision_;
     // Without camera-dependent membership/LOD, only clip.w can change the
     // coarse keys. Exact equality also permits lateral motion and AA jitter
@@ -932,7 +1006,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
                 if (scene_impostors_fit_ && visibility_settings_.impostor_type != ImpostorType::off && visibility_settings_.lod && depth > 0.F) {
                     const float diameter = 2.F * radius * focal_pixels;
                     const float limit = depth * visibility_settings_.impostor_diameter_pixels * submesh.impostor_diameter_scale * policy.impostor_scale;
-                    if (!fade_enabled) coverage = diameter <= limit ? 254U : 0U;
+                    if (!blend_impostors) coverage = diameter <= limit ? 254U : 0U;
                     else if (diameter <= .875F * limit) coverage = 254U;
                     else if (diameter < 1.125F * limit)
                         coverage = static_cast<unsigned>(std::lround(254.F * (1.F - glm::smoothstep(.875F, 1.125F, diameter / limit))));
@@ -977,13 +1051,14 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
             auto &fade = instance_lod_fades_[i];
             lod_changed |= fade.current != usable;
             instance_lods_[i] = static_cast<std::uint8_t>(nominal);
-            if (fade_enabled) {
+            if (visibility_settings_.lod && policy.fade.value_or(lod_fade_pattern_) != LodFadePattern::off) {
                 advance_lod_fade(fade, usable, fsr_frame_time_ms_ * 0.001F,
-                                 lod_fade_seconds_, true,
-                                 reset_fade || instance_visibility_[i] == 0);
+                                 policy.fade_seconds.value_or(lod_fade_seconds_), true, reset_fade);
+                // Re-entry starts at the visible target, as on the GPU.
+                if (!instance_visibility_[i]) fade = {usable, usable, 1.F, false};
                 lod_fades_active_ |= fade.previous != fade.current && fade.progress < 1.0F;
             } else {
-                fade.current = usable;
+                fade = {usable, usable, 1.F, true};
             }
         }
         for (unsigned lod = 0; lod < model_lod_count; ++lod) {
@@ -997,7 +1072,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
             for (auto i = draw.first_instance; i < draw.first_instance + draw.instance_count; ++i) {
                 const auto &fade = instance_lod_fades_[i];
                 const bool blending_impostor = instance_visibility_[i] > 1U;
-                const bool transitioning = !blending_impostor && fade_enabled && fade.previous != fade.current && fade.progress < 1.0F;
+                const bool transitioning = !blending_impostor && fade.previous != fade.current && fade.progress < 1.0F;
                 const auto current_lod = fade.current;
                 if (instance_visibility_[i] && (current_lod == lod ||
                     (transitioning && fade.previous == lod))) {
@@ -1006,7 +1081,8 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
                         const float phase = float(instance_visibility_[i] - 1U) / 254.F;
                         token = encode_lod_visibility(i, phase, submesh.impostor_sphere.w > 0.F, LodFadePattern::bayer8);
                     } else if (transitioning) {
-                        token = encode_lod_visibility(i, fade.progress, fade.previous == lod, lod_fade_pattern_);
+                        token = encode_lod_visibility(i, fade.progress, fade.previous == lod,
+                                                      scene_metadata_[i].lod.fade.value_or(lod_fade_pattern_));
                     }
                     assert(token.has_value());
                     visibility_scratch_.push_back(*token);
@@ -1053,9 +1129,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
                     ? runtime_transforms_.previous(id)
                     : TransformRows{current.model_row_0, current.model_row_1, current.model_row_2};
             scene_packet_.push_back({current, previous});
-            // Stable source index survives visibility/LOD compaction. The
-            // material's reserved GPU lane is not part of authored factors.
-            scene_packet_.back().current.material.reserved = material_instance_key(id, i);
+            scene_metadata_[i].pack_material(scene_packet_.back().current.material, i);
         }
         ++source_packet_revision_;
     }

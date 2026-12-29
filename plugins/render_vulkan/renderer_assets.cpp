@@ -43,12 +43,12 @@ std::vector<std::string> VulkanRenderer::resident_editor_texture_paths() const {
 }
 std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_model(const std::filesystem::path &root,
                                                                  std::string_view path,
-                                                                 std::string &error) {
+                                                                 std::string &error, bool stream_models) {
     error.clear();
     if (const auto index = find_editor_model_asset_index(path); index.has_value()) {
         return editor_model_assets_[*index].ready ? index : std::nullopt;
     }
-    if (async_assets_) {
+    if (stream_models) {
         const auto request =
             std::ranges::find_if(asset_requests_, [&](const auto &r) { return r.path == path; });
         if (request != asset_requests_.end()) {
@@ -63,8 +63,7 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_model(const std
         ++asset_requests_pending_;
         return {};
     }
-    // Initial scene loading is explicitly synchronous, outside all measured
-    // frames. Each model's buffers/textures share one command submission.
+    // Startup and session reload share the synchronous upload path.
     // Initialization runs on the SDL/submission owner. Keep native window
     // messages moving between cold asset jobs without discarding queued events.
     SDL_PumpEvents();
@@ -111,7 +110,7 @@ void VulkanRenderer::preload_editor_models_batch(
     const std::filesystem::path &root,
     const std::span<const std::string> missing_paths,
     std::unordered_map<std::string, std::string> &out_errors) {
-    if (missing_paths.empty() || !authored_scene_enabled_ || context_ == nullptr || async_assets_) {
+    if (missing_paths.empty() || !authored_scene_enabled_ || context_ == nullptr || assets_pending()) {
         return;
     }
 

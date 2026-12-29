@@ -1,5 +1,6 @@
 #include "asset_vfs.hpp"
 #include "binary_store.hpp"
+#include "dev_asset_tree.hpp"
 #include "project_system.hpp"
 #ifdef _WIN32
 #include "project_plugins.hpp"
@@ -3007,6 +3008,9 @@ bool bundle_project_runtime(
         return false;
     }
 
+    error = inspect_dev_asset_tree(inspection).diagnostic;
+    if (!error.empty()) return false;
+
     std::filesystem::path engine_exe = explicit_engine_exe;
     if (engine_exe.empty()) {
         const auto found = find_packable_engine_runtime_binary();
@@ -3364,6 +3368,8 @@ bool compile_project_game_module(
             : inspection.diagnostic;
         return false;
     }
+    error = inspect_dev_asset_tree(inspection).diagnostic;
+    if (!error.empty()) return false;
     if (!inspection.has_cpp_code) {
         error = "Project does not contain a CMakeLists.txt for a C++ game module.";
         return false;

@@ -13,6 +13,14 @@
 
 namespace nane {
 
+[[nodiscard]] inline ObjectLod inherited_object_lod(const SceneDocument& scene, SceneNodeId node) {
+    for (auto id = scene.parent(node); id; id = scene.parent(id)) {
+        const auto ancestor = scene.node(id);
+        if (ancestor && ancestor->get().lod) return *ancestor->get().lod;
+    }
+    return {};
+}
+
 [[nodiscard]] float model_tile_pitch(const std::filesystem::path& manifest);
 
 inline constexpr std::uint32_t maximum_scatter_instances = 10'000U;

@@ -1254,6 +1254,14 @@ int main(int argc, char** argv) {
         expect(!cover.set("depth_m",.1F) && !cover.set("bad key",.1F), "reserved or invalid names");
         expect(read_weather({{"snow_cover",snow_cover_json(cover)}},copy,&read_back) && read_back==cover,
                "preserve project controls across scene edits");
+        read_back = {};
+        SnowCoverSettings extended;
+        static_assert(SnowCoverSettings::max_parameters >= 18);
+        for (std::size_t i = 0; i < SnowCoverSettings::max_parameters; ++i)
+            expect(extended.set("extra_" + std::to_string(i), float(i) + .25F), "store extended override");
+        expect(!extended.set("overflow", 0.F) && extended.set("extra_17", -1.F) &&
+               read_weather({{"snow_cover", snow_cover_json(extended)}},copy,&read_back) && read_back == extended,
+               "round-trip all extended parameters, including edits at capacity");
         expect(!read_weather({{"snow", {{"enabled",false}, {"blizzard",2}}}}, copy) && copy == settings,
                "invalid snow patch is atomic");
         if (project.services.find) {

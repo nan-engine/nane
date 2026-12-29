@@ -87,7 +87,38 @@ Compile the SDK templates with `NANE_PROJECT_SURFACE=1` and your project include
 
 Pass [SurfaceData](../src/project_surface.hpp) to `ctx.set_surface_data`. The lighting set reserves storage binding 20 for up to 1 MiB of project-defined data. The renderer copies the aligned header and optional static tail before returning. For subsequent updates with the same header size, omit the tail to reuse it. An empty submission zeroes the buffer and clears any tile. Shaders should handle all-zero data before the first submission and after Play stops.
 
+### Static submesh morphs
+
+Set one top-level material property, either `"morph_y": 1` or `"morph_xyz": 1`. The integer selects a channel from 1 through 4. Omit both on ordinary materials. Use standard or subsurface materials on rigid models without baked impostors. A vegetation tag is allowed. The morphing submesh skips automatic canopy wind while sibling materials keep their usual wind. The selected material cannot use wind, landscape detail or relief. No project shader is required.
+
+Author each LOD at full extent. Store the signed distance from the base in UV.x in model units. The Y mode uses local +Y. XYZ uses the authored unit tangent XYZ as its axis, so preserve tangents at export and allow for packed direction quantization. UV.y remains available. The GPU computes `position - axis * (uv.x * (1 - weight))` before the instance transform. Set `"morph_hide_zero": true` to collapse all primitives to zero area at exactly zero, including shadows. Normals and collision remain authored. Moving parts stay out of static GI voxelization.
+
+```cpp
+nane::SurfaceData data{};
+data.morph_weights[0] = weight; // material channel 1
+return ctx.set_surface_data(data);
+```
+
+Weights default to one. Every submission supplies all four finite weights in [0, 1]. If also using project surface data, set the weights on that same header submission. Empty streams retain their usual map and tile clearing behavior. In a preview callback publish the new snapshot with `map_changed` when a weight changes. The renderer uses the previous rendered weights for temporal motion. Rebuild modules against ABI stamp 32 and refresh any custom vertex or mesh stage overrides from the matching SDK.
+
+To vary one shared mesh by entity, add `"morph_value": 2` beside `morph_y` or `morph_xyz` on each relevant LOD material. The integer is a zero-based index from 0 through 6 into [EntityMaterialParameters::values](../src/entity_material.hpp). The three binding bits reserve one code for unbound materials. The final weight is `clamp(channel_weight * multiplier, 0, 1)`. An unbound material, anonymous placement, missing entry or short span uses a multiplier of one. `morph_hide_zero` tests the final weight.
+
+Use the [entity material callback](MATERIAL_EMISSION.md) in Play and set `"editor_material_preview": true` in the manifest for Edit. Keep entries and values alive until the next module call. Return a full snapshot with one entry per affected node. Change the nonzero batch revision whenever the snapshot changes, including removal. Omitting the entry restores the channel weight. Here the two nodes share channel 1 and use index 2. At channel weight 0.8 their final weights are 0.2 and 0.6.
+
+```cpp
+// The project owns both arrays for the lifetime of the returned snapshot.
+values[0][2] = 0.25F;
+values[1][2] = 0.75F;
+entries[0] = {.entity = first,  .values = values[0]};
+entries[1] = {.entity = second, .values = values[1]};
+output = {.entries = entries, .revision = revision};
+```
+
+The C++ module ABI uses stamp 32. Deploy the matching engine and SPIR-V together. Projects overriding model geometry stages must refresh those stages from the SDK. The regular scene set reserves storage binding 11 for current and previous multipliers. Spot depth uses binding 2 in its own set.
+
 ### Snow cover in Weather
+
+A preview provider may expose up to 32 named `SnowControl` floats. Scene JSON preserves overrides by key even when the provider is absent.
 
 Query `nane_service<WeatherChannelV1>(host.services, "nane.weather.snow")` for the optional standard Snow channel. Read blended precipitation from `ctx.precipitation()` and the scene settings from `scene.snow_cover`. The project owns the simulation, history, contacts and materials.
 
@@ -153,7 +184,7 @@ static const NaneService service{
 - Read a component with `node.component("sample.interaction")`. An absent component returns null and an attached component without overrides returns an empty object. Use `scene.set_component(id,type,properties)` and `scene.remove_component(id,type)` to edit the document from C++. Each node can carry one instance per type. The module implements behavior and applies values to its own simulation and preview.
 - Scene and prefab files store keyed property objects under `components.project`. A reference is encoded as `{"$entity":"<uuid>"}` with an empty string for None. Copies and prefab instances remap internal targets and retain external ones. Unknown components and properties survive saves when a provider is unavailable.
 
-Public scene, animation and runtime layouts require C++ module ABI stamp 28. Rebuild older modules once against the matching SDK. Editing property values requires only a scene save.
+Public scene, animation and runtime layouts require C++ module ABI stamp 32. Per-object mesh fades changed the stride of `SceneModelInstance` in game and editor callbacks. See [Per-object mesh transitions](GEOMETRY_LOD.md#per-object-mesh-transitions). Rebuild older modules once against the matching SDK. Editing property values requires only a scene save.
 
 ## Editor panel contributions
 
@@ -423,6 +454,8 @@ Headers/CMake: [`src/game_module_api.hpp`](../src/game_module_api.hpp), [`src/ga
 - **Cross-DLL Error Reporting**: `configure_session(id, host, error_buf, error_buf_size)` writes UTF-8 diagnostics into caller-owned storage instead of returning heap-allocated `std::string` across CRT heaps.
 - **Configuration-Matched SDK Linking**: `nane_engine` uses `DEBUG_POSTFIX "d"` (`nane_engined.dll` / `nane_engined.lib` in Debug, `nane_engine.dll` / `nane_engine.lib` in Release/ASan), and `NaneEngineSdk.cmake` selects the configuration-matched binaries strictly while setting `DEBUG_POSTFIX ""` on game module targets.
 - **Shadow-Copy Hardening**: `LoadedGameModule::load` rejects non-regular files and symlinks on both the source DLL and temporary shadow-copy directories, and binds `bound_session_` cleanup to unload/failure paths before `FreeLibrary`.
+
+On Windows, direct loads of a game DLL with a Dev catalog mounted retry sharing and lock violations (Win32 32 and 33) for up to one second. This includes scene reloads that overlap a build. The loader checks the path again on each attempt. Other errors, including missing dependencies and incompatible ABIs, stop the load immediately. If the DLL stays locked, the session fails with the module path and the last Win32 error. Ship and editor shadow copies retain their single attempt.
 
 ---
 

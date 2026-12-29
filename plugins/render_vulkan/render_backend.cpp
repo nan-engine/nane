@@ -717,6 +717,11 @@ std::uint32_t Renderer::spom_material_count() const noexcept {
     return state_->renderer.spom_material_count();
 }
 
+bool Renderer::load_play_scene(const SceneDocument& scene,const SceneRenderView& view,
+        const std::filesystem::path& root,std::string& error) {
+    return state_->renderer.load_play_scene(scene,view,root,error);
+}
+
 bool Renderer::update_play_scene(const SceneDocument& scene,const SceneRenderView& view,
         const std::filesystem::path& root,std::string& error) {
     return state_->renderer.update_play_scene(scene,view,root,error);

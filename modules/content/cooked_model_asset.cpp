@@ -1070,6 +1070,24 @@ parse_material(
                 .path = material_diag_path};
         surface_layer = layer->get<std::uint8_t>();
     }
+    StaticMorph morph{};
+    const bool xyz = metadata.contains("morph_xyz");
+    const auto value = metadata.find("morph_value");
+    if (xyz || metadata.contains("morph_y") || metadata.contains("morph_hide_zero") || value != metadata.end()) {
+        const auto channel = metadata.find(xyz ? "morph_xyz" : "morph_y");
+        if (channel == metadata.end() || !channel->is_number_integer() || *channel < 1 || *channel > 4 ||
+            (value != metadata.end() && (!value->is_number_integer() || *value < 0 || *value >= StaticMorph::max_binding)) ||
+            (xyz && metadata.contains("morph_y")) || wind.enabled || has_relief || landscape_detail ||
+            (factors.model != MaterialModel::standard && factors.model != MaterialModel::subsurface) ||
+            (metadata.contains("morph_hide_zero") && !metadata.at("morph_hide_zero").is_boolean()))
+            return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
+                .message = "Choose one morph_y or morph_xyz channel (1..4) on a static standard or subsurface material without wind or relief. morph_hide_zero must be boolean and morph_value an index (0..6).",
+                .path = material_diag_path};
+        morph.flags = static_cast<std::uint8_t>(channel->get<unsigned>() |
+            (value == metadata.end() ? 0U : (1U + value->get<unsigned>()) << StaticMorph::binding_shift) |
+            (xyz ? StaticMorph::along_tangent : 0U) |
+            (metadata.value("morph_hide_zero", false) ? StaticMorph::hide_zero : 0U));
+    }
     std::uint16_t shader_id{};
     float shader_parameter = 1.F;
     if (const auto program = metadata.find("project_shader"); program != metadata.end()) {
@@ -1107,6 +1125,7 @@ parse_material(
         .tessellation = tessellation,
         .coverage = coverage,
         .surface_layer = surface_layer,
+        .morph = morph,
         .shader_id = shader_id,
         .shader_parameter = shader_parameter,
     };
@@ -2148,7 +2167,7 @@ static CookedModelLoadResult load_bound_model(
         asset.impostors.empty() && !asset.spherical_impostor &&
         (!metadata.contains("skeleton") || asset.skinned_lods) &&
         std::ranges::none_of(asset.materials,[](const auto& m) {
-            return m.tessellation.enabled() || m.factors.model==MaterialModel::gpu_grass ||
+            return m.morph.flags || m.tessellation.enabled() || m.factors.model==MaterialModel::gpu_grass ||
                 m.grass_wind.enabled || m.displacement_texture.has_value();
         })) entry_lod=std::min(requested,plan->entry_lod);
     if (auto error = parse_mesh(

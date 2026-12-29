@@ -15,9 +15,9 @@ layout(set=0,binding=0,std140) uniform VisibilityUniforms {
     vec4 guardError;
     vec4 hizParams;
     uvec4 flags;
-    vec4 grid[144];
-    vec4 coverCenter, coverExtent;
-    vec4 weatherFog, weatherLimits;
+    #include "visibility_view_tail.glsl"
+    float frameSeconds;
+    uint objectFades;
 } config;
 struct Instance {
     vec4 row0,row1,row2,color,material;
@@ -27,6 +27,9 @@ struct Instance {
 struct Draw { uint indexCount,instanceCount,firstIndex; int vertexOffset; uint firstInstance; };
 layout(set=0,binding=1,std430) readonly buffer Instances { Instance instances[]; };
 layout(set=0,binding=2,std430) readonly buffer Sources { Source sources[]; };
+// Same read-only SSBO. Only camera classification reads the optional uint
+// tail past the 32-byte Source records. Shadow and cluster layouts stay intact.
+layout(set=0,binding=2,std430) readonly buffer FadePolicies { uint sourceWords[]; };
 layout(set=0,binding=3,std430) readonly buffer Groups { Group groups[]; };
 layout(set=0,binding=4,std430) buffer Visible { uint counters[kVisibilityCounters]; uint indices[]; };
 layout(set=0,binding=5,std430) buffer Commands { Draw draws[]; };
@@ -69,6 +72,7 @@ bool occludedGrid(vec3 center,vec3 extent) {
     }
     return true;
 }
+#define NANE_HIZ_VIEW config
 #include "hiz_occlusion.glsl"
 bool occludedHiz(Instance instance,vec3 center,vec3 extent) {
     if (instance.row0!=instance.previous0 || instance.row1!=instance.previous1 || instance.row2!=instance.previous2) {
@@ -109,7 +113,17 @@ bool snowHidesFootprint(uvec2 cells, Source source, Instance instance, float sno
     return true;
 }
 
-uint classify(uint id,out uint groupIndex,out uint lod,out uint depthBin,out uint representationToken) {
+uint classify(uint id,out uint groupIndex,out uint lod,out uint depthBin,out uint representationToken,
+              out uint pattern) {
+    pattern = (config.flags.w >> 1u) & 3u;
+    float phaseStep = config.guardError.w;
+    if (config.objectFades != 0u) {
+        uint policy = sourceWords[config.flags.x * 8u + id];
+        uint mode = policy >> 30u;
+        if (mode != 3u) pattern = mode;
+        float seconds = uintBitsToFloat(policy & 0x3fffffffu) * 4.0;
+        if (seconds > 0.0) phaseStep = config.frameSeconds / seconds;
+    }
     representationToken = id;
     Instance instance=instances[id];
     Source source=sources[id];
@@ -120,14 +134,14 @@ uint classify(uint id,out uint groupIndex,out uint lod,out uint depthBin,out uin
     if (config.flags.y!=0) {
         if (config.coverCenter.w > 0.0 &&
             any(greaterThan(abs(center - config.coverCenter.xyz), extent + config.coverExtent.xyz))) {
-            if (((config.flags.w >> 1u) & 3u) != 0u) clearHistory(id);
+            if (pattern != 0u) clearHistory(id);
             depthBin=0u;
             return 1;
         }
         for (uint i=0;i<6;++i) {
             vec4 plane=config.planes[i];
             if (dot(plane.xyz,center)+plane.w+dot(abs(plane.xyz),extent)<-1e-4) {
-                if (((config.flags.w >> 1u) & 3u) != 0u) clearHistory(id);
+                if (pattern != 0u) clearHistory(id);
                 depthBin=0u;
                 return 1;
             }
@@ -135,7 +149,7 @@ uint classify(uint id,out uint groupIndex,out uint lod,out uint depthBin,out uin
     }
     if (((config.flags.z & 1u)!=0u && occludedGrid(center,extent)) ||
         ((config.flags.z & 2u)!=0u && occludedHiz(instance,center,extent))) {
-        if (((config.flags.w >> 1u) & 3u) != 0u) clearHistory(id);
+        if (pattern != 0u) clearHistory(id);
         depthBin=0u;
         return 2;
     }
@@ -151,7 +165,7 @@ uint classify(uint id,out uint groupIndex,out uint lod,out uint depthBin,out uin
         if (weatherScale < 0.0 || (snowCanHideDistance(w.z) && w.w >= 0.0 &&
             any(notEqual(group.weatherCells,uvec2(0xffffffffu))) &&
             snowHidesFootprint(group.weatherCells, source, instance, w.z))) {
-            if (((config.flags.w >> 1u) & 3u) != 0u) clearHistory(id);
+            if (pattern != 0u) clearHistory(id);
             depthBin = 0u;
             return 5u;
         }
@@ -179,13 +193,12 @@ uint classify(uint id,out uint groupIndex,out uint lod,out uint depthBin,out uin
         if (coverage > 0u && coverage < 254u) {
             representationToken = lodToken(id, float(coverage) / 254.0, !shell, 2u);
         } else if ((coverage == 254u) != shell) {
-            if (((config.flags.w >> 1u) & 3u) != 0u) clearHistory(id);
+            if (pattern != 0u) clearHistory(id);
             return 4u;
         }
     }
     float distance=dot(rowW,vec4(center,1))-dot(abs(rowW.xyz),extent);
     depthBin=depthBinForDistance(distance);
-    uint pattern = (config.flags.w >> 1u) & 3u;
     uvec4 history = pattern == 0u ? uvec4(lodHistory[id*4u]) : loadHistory(id);
     // With fading, w is one plus the clear-weather LOD (zero = uninitialized).
     uint nominal = 0u;
@@ -233,7 +246,7 @@ uint classify(uint id,out uint groupIndex,out uint lod,out uint depthBin,out uin
                 history.x = history.y; history.y = lod; phase = 0.0;
             }
         } else {
-            phase = min(phase + config.guardError.w, 1.0);
+            phase = min(phase + phaseStep, 1.0);
         }
         if (phase == 1.0) history.x = history.y;
         history.z = floatBitsToUint(phase);
@@ -256,12 +269,11 @@ void main() {
 #endif
     barrier();
     uint groupIndex=0,lod=0,depthBin=0,offset=0,oldOffset=0;
-    uint representationToken=id;
-    uint result=id<config.flags.x ? classify(id,groupIndex,lod,depthBin,representationToken) : 3;
+    uint representationToken=id, pattern=0u;
+    uint result=id<config.flags.x ? classify(id,groupIndex,lod,depthBin,representationToken,pattern) : 3;
     uvec4 history = uvec4(0u);
     bool fading = false;
     if (result==0) {
-        uint pattern = (config.flags.w >> 1u) & 3u;
         if (pattern != 0u && representationToken == id) {
             history = loadHistory(id);
             fading = history.x != history.y && uintBitsToFloat(history.z) < 1.0;
@@ -332,7 +344,6 @@ void main() {
             uint binOffset = homogeneous
                 ? binReservations[lod * kDepthBins + depthBin] + offset
                 : atomicAdd(indices[kBinCountsBase + commandIndex * kDepthBins + depthBin], 1u);
-            uint pattern = (config.flags.w >> 1u) & 3u;
             uint token = fading
                 ? lodToken(id, uintBitsToFloat(history.z), false, pattern) : representationToken;
             uint header = 1u | (depthBin << 1u) | (commandIndex << 5u)
@@ -356,7 +367,6 @@ void main() {
     if (result==0) {
         uint commandIndex=groupIndex*kModelLods+lod;
         offset=homogeneous ? reservations[lod]+offset : atomicAdd(draws[commandIndex].instanceCount,1);
-        uint pattern = (config.flags.w >> 1u) & 3u;
         indices[draws[commandIndex].firstInstance+offset]=fading
             ? lodToken(id,uintBitsToFloat(history.z),false,pattern) : representationToken;
         if (fading) {

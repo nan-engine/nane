@@ -25,6 +25,8 @@
 #include <cstring>
 #include <iostream>
 #include <optional>
+#include <ranges>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -38,6 +40,50 @@
 
 namespace nane {
 namespace {
+std::vector<std::string> startup_model_paths(const SceneRenderView& view) {
+    // Compare the rendered snapshot before gameplay can add or hide models.
+    // Only distinct paths own descriptors. The view borrows its strings from the scene.
+    std::set<std::string_view> paths;
+    for (const auto& model : view.models) paths.insert(model.asset_path);
+    return {paths.begin(), paths.end()};
+}
+
+bool model_resources_changed(const AssetIndex& before, const AssetIndex& after) {
+    // Both catalogs are ordered by name. Include removals and generated
+    // sidecars. Document-only changes are checked against the startup view.
+    const auto resource = [](const auto& item) {
+        const auto& kind = item.second.kind;
+        return kind == "texture" || kind == "meta" || kind == "mesh" || kind == "skin" ||
+               kind == "clusters" || kind == "meshlets" || kind == "collision";
+    };
+    return !std::ranges::equal(before.assets | std::views::filter(resource),
+                               after.assets | std::views::filter(resource),
+                               [](const auto& a, const auto& b) {
+        return a.first == b.first && a.second.kind == b.second.kind && a.second.hash == b.second.hash;
+    });
+}
+
+bool check_dev_models(const SceneDocument& scene, const AssetVfs& assets, std::string& error) {
+    // A scene and its newly imported models can arrive in separate publications.
+    // Check visible references before stopping gameplay or retiring resident data.
+    std::vector<SceneWorldNode> nodes;
+    std::vector<std::uint32_t> ancestors;
+    scene.build_world_nodes(nodes, ancestors);
+    for (const auto& node : nodes) {
+        if (!node.world_visible || !uses_model_asset(node.kind)) continue;
+        const auto model = scene.node(node.id);
+        if (!model) {
+            error = "Invalid model node in the prepared scene.";
+            return false;
+        }
+        const auto& path = model->get().asset_path;
+        if (!assets.lookup(path)) {
+            error = "Missing model " + path + ". Keeping the active generation.";
+            return false;
+        }
+    }
+    return true;
+}
 
 using Json = nlohmann::json;
 
@@ -590,7 +636,7 @@ void Application::load_canonical_scene() {
         scene_.build_render_view(scene_instances_, scene_models_, scene_lights_, plugins_->services());
     // Cooked collision geometry must exist before the gameplay session samples
     // the spawn surface (especially imported heightfields without a ground plane).
-    if (!renderer_.update_play_scene(scene_,view, asset_root->path, error)) {
+    if (!renderer_.load_play_scene(scene_,view, asset_root->path, error)) {
         fatal(error);
     }
     initialize_gameplay(view);
@@ -598,7 +644,7 @@ void Application::load_canonical_scene() {
     if (gameplay_.active()) {
         view = scene_.build_render_view(
             scene_instances_, scene_models_, scene_lights_, plugins_->services());
-        if (!renderer_.update_play_scene(scene_,view, asset_root->path, error)) {
+        if (!renderer_.load_play_scene(scene_,view, asset_root->path, error)) {
             fatal(error);
         }
     }
@@ -864,10 +910,11 @@ void Application::bind_game_ui_callbacks() noexcept {
     gameplay_.game_ui().set_host_callbacks(callbacks);
 }
 
-void Application::restart_gameplay_session() {
+void Application::restart_gameplay_session(bool retire_assets) {
     if (!gameplay_.active()) {
         return;
     }
+    set_crash_stage("gameplay_scene_reload");
     const std::string saved_locale(gameplay_.localization().locale());
 
     gameplay_.stop(
@@ -877,16 +924,26 @@ void Application::restart_gameplay_session() {
     loaded_module_project_root_.clear();
     loaded_module_asset_root_.clear();
 
-    if (retire_dev_assets_) {
-        renderer_.reset_editor_asset_cache();
-        retire_dev_assets_=false;
-    }
     scene_ = initial_gameplay_scene_snapshot_;
-    renderer_.clear_snow_tracks();
-    renderer_.reset_weather(scene_.weather);
     scene_.mark_content_changed();
     SceneRenderView view = scene_.build_render_view(
         scene_instances_, scene_models_, scene_lights_, plugins_->services());
+    if (dev_updates_) {
+        // A document can switch to packages already present in both catalogs.
+        // Retire the previous snapshot before either upload path charges its replacement.
+        auto paths = startup_model_paths(view);
+        retire_assets = retire_assets || paths != dev_startup_models_;
+        dev_startup_models_ = std::move(paths);
+    }
+    if (retire_assets) {
+        renderer_.reset_editor_asset_cache();
+    } else {
+        // Revisions are local to a document. A replacement may reuse the
+        // previous number even when its nodes and model references differ.
+        renderer_.invalidate_editor_scene();
+    }
+    renderer_.clear_snow_tracks();
+    renderer_.reset_weather(scene_.weather);
     const auto root = find_runtime_asset_root(options_.project_path);
     if (root) {
         sublevels_.configure(root->path,scene_.sublevels);
@@ -894,9 +951,14 @@ void Application::restart_gameplay_session() {
     }
     project_keyboard_shortcuts_ = root && root->project_keyboard_shortcuts;
     std::string error;
-    if (root && !renderer_.update_play_scene(scene_,view, root->path, error)) {
-        fatal(error);
-    }
+    const auto load_snapshot = [&](const char* phase) {
+        if (root && !renderer_.load_play_scene(scene_, view, root->path, error)) {
+            fatal("Gameplay reload " + root->startup_scene_relative_path + " (generation " +
+                  std::to_string(content_mount_ ? content_mount_->index().generation : 0) +
+                  ", " + phase + "): " + error);
+        }
+    };
+    load_snapshot("before start");
 
     gameplay_.set_content_asset_root(root ? root->path : std::filesystem::path{});
     if (!gameplay_.load_project_defaults(scene_, error, true)) fatal(error);
@@ -940,9 +1002,8 @@ void Application::restart_gameplay_session() {
     }
     view = scene_.build_render_view(
         scene_instances_, scene_models_, scene_lights_, plugins_->services());
-    if (root && !renderer_.update_play_scene(scene_,view, root->path, error)) {
-        fatal(error);
-    }
+    load_snapshot("after start");
+    set_crash_stage("main_loop");
 }
 
 void Application::initialize_gameplay(const SceneRenderView& initial_view) {
@@ -953,6 +1014,7 @@ void Application::initialize_gameplay(const SceneRenderView& initial_view) {
     }
 
     initial_gameplay_scene_snapshot_ = scene_;
+    if (dev_updates_) dev_startup_models_ = startup_model_paths(initial_view);
     const FlyCamera startup_camera = scene_startup_camera(
         scene_,
         options_.camera_z_explicit
@@ -1037,34 +1099,43 @@ void Application::set_lighting_room_roof(bool enabled) {
     if (!renderer_.update_play_scene(scene_,view, root->path, error))
         fatal(error);
 }
-void Application::service_assets() {
-    if (dev_updates_ && !renderer_.assets_pending()) {
-        std::string error;
-        if (auto next=dev_updates_->take(error);next && next->index().generation!=content_mount_->index().generation) {
-            const auto assets=storage_root_/"assets";
-            const auto root=find_runtime_asset_root(options_.project_path);
-            publish_assets(assets,next);
-            SceneDocument prepared;
-            if (root && load_startup_scene(assets/root->startup_scene_relative_path,prepared,error) &&
-                plugins_->reload_bindings(error)) {
-                const auto& old=content_mount_->index().assets;
-                for (const auto& [name,e]:next->index().assets) {
-                    const auto it=old.find(name);
-                    if ((e.kind=="texture" || e.kind=="meta" || e.kind=="mesh") &&
-                        (it==old.end() || it->second.hash!=e.hash)) retire_dev_assets_=true;
-                }
-                const auto& path=root->startup_scene_relative_path;
-                const bool scene_changed=!old.contains(path) || next->index().assets.at(path).hash!=old.at(path).hash;
-                content_mount_=std::move(next);
-                if (scene_changed || retire_dev_assets_) {
-                    initial_gameplay_scene_snapshot_=std::move(prepared);
-                    restart_gameplay_session();
-                }
-                std::cerr<<"Dev active generation "<<content_mount_->index().generation<<'\n';
-            } else publish_assets(assets,content_mount_);
-        }
-        if (!error.empty()) std::cerr<<"Dev update: "<<error<<'\n';
+void Application::service_dev_updates() {
+    if (!dev_updates_ || renderer_.assets_pending()) return;
+    std::string error;
+    auto next = dev_updates_->take(error);
+    if (!error.empty()) std::cerr << "Dev update: " << error << '\n';
+    if (!next || next->index().generation == content_mount_->index().generation) return;
+
+    const auto root = find_runtime_asset_root(options_.project_path);
+    const auto* new_scene = root ? next->lookup(root->startup_scene_relative_path) : nullptr;
+    if (!new_scene || new_scene->kind != "scene") {
+        std::cerr << "Dev generation " << next->index().generation << " has no startup scene for "
+                  << options_.project_path << ". Keeping the active generation.\n";
+        return;
     }
+    const auto& path = root->startup_scene_relative_path;
+    const auto* old_scene = content_mount_->lookup(path);
+    const bool scene_changed = path != active_scene_key_ || !old_scene || new_scene->hash != old_scene->hash;
+    const bool retire_assets = model_resources_changed(content_mount_->index(), next->index());
+    publish_assets(root->path, next);
+    SceneDocument prepared;
+    if (!load_startup_scene(root->path / path, prepared, error) ||
+        ((scene_changed || retire_assets) && !check_dev_models(prepared, *next, error)) ||
+        !plugins_->reload_bindings(error)) {
+        publish_assets(root->path, content_mount_);
+        std::cerr << "Dev generation " << next->index().generation << " rejected for " << path << ": " << error << '\n';
+        return;
+    }
+    content_mount_ = std::move(next);
+    active_scene_key_ = path;
+    if (scene_changed || retire_assets) {
+        initial_gameplay_scene_snapshot_ = std::move(prepared);
+        restart_gameplay_session(retire_assets);
+    }
+    std::cerr << "Dev active generation " << content_mount_->index().generation << '\n';
+}
+
+void Application::service_assets() {
     if (renderer_.poll_assets() && sublevels_.enabled()) {
         // Collision bounds and meshes can become available after the hierarchy is attached.
         scene_.mark_content_changed();
@@ -1186,6 +1257,9 @@ void Application::main_loop(FramePlugins& plugins) {
         if (!running_) {
             break;
         }
+        // Give the new session its first update before drawing. Surface weights,
+        // per-entity overrides and shadow selection must describe the same scene.
+        service_dev_updates();
         if (sublevels_.enabled() || (!sublevels_.asset_root().empty() && renderer_.editor_scene_needs_sync())) {
             std::string error;
             const bool changed = sublevels_.enabled() && sublevels_.update(scene_, camera_.position(), error);
@@ -1692,7 +1766,7 @@ void Application::update_camera(const float delta_seconds) {
         return;
     }
 
-    if (pending_gameplay_restart_) {
+    if (pending_gameplay_restart_ && !renderer_.assets_pending()) {
         pending_gameplay_restart_ = false;
         restart_gameplay_session();
     }

@@ -34,6 +34,7 @@ struct BuildSummary {
     std::vector<std::string> changed;
 };
 BuildSummary refresh_dev_catalog(const std::filesystem::path&,std::span<const std::string>,bool strict);
+BuildSummary refresh_watched_catalog(const std::filesystem::path&,std::span<const std::string>,std::string& warning);
 nlohmann::json compact_dev_catalog(const std::filesystem::path& root);
 BuildSummary build_dev_catalog(const std::filesystem::path& root);
 std::size_t ship_catalog(const std::filesystem::path& root,const std::filesystem::path& target);

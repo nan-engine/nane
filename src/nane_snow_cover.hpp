@@ -27,7 +27,7 @@ struct SnowCoverSettings {
 
     // Named project overrides survive editing a scene without its module.
     // Store sorted keys so scene comparisons do not depend on edit order.
-    static constexpr std::size_t max_parameters = 16;
+    static constexpr std::size_t max_parameters = 32;
     std::array<SnowParameter, max_parameters> parameters{};
     float value(const SnowControl& control) const noexcept {
         for (const auto& p : parameters) {
