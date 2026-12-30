@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.22)
 
-project(nane VERSION 0.1.18 LANGUAGES C CXX)
+project(nane VERSION 0.1.19 LANGUAGES C CXX)
 
 include(FetchContent)
 include(ExternalProject)
