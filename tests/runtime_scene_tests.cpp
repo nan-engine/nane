@@ -1,4 +1,5 @@
 #include "runtime_scene.hpp"
+#include "spom_lod.hpp"
 #include "bounds_hierarchy.hpp"
 #include "camera_projection.hpp"
 #include "model_lod.hpp"
@@ -69,6 +70,29 @@ void cluster_lod_tests() {
         if (p[0] == 0 || p[2] == 0 || p[0] == width-1 || p[2] == width-1)
             expect(in_root[i], "CLOD preserves every landscape tile seam vertex");
     }
+}
+
+void spom_lod_tests() {
+    nane::MaterialTessellation relief{};
+    expect(nane::spom_reach(relief) == 0.F, "disabled relief has no displacement");
+    relief.enabled_flag = 1U;
+    relief.displacement_scale = .002F;
+    expect(nane::spom_reach(relief) == .001F, "centered relief extends by half its thickness");
+    relief.displacement_center = 0.F;
+    const float raised = nane::spom_reach(relief);
+    relief.displacement_center = 1.F;
+    expect(raised == relief.displacement_scale && nane::spom_reach(relief) == raised,
+           "recesses and raised relief both retain their full reach");
+    const auto weight = [raised](float distance) {
+        return nane::spom_weight(raised * 1000.F / distance);
+    };
+    expect(weight(3.F) == 1.F && weight(4.F) == 1.F && weight(8.F) == 0.F && weight(40.F) == 0.F,
+           "resolved relief stays intact and subpixel relief switches off");
+    expect(weight(5.F) > weight(6.F) && weight(6.F) > weight(7.F) && nane::spom_weight(.375F) == .5F,
+           "SPOM fades monotonically before switching pipelines");
+    expect(nane::spom_weight(std::numeric_limits<float>::infinity()) == 1.F &&
+           nane::spom_weight(std::numeric_limits<float>::quiet_NaN()) == 1.F,
+           "uncertain projections retain full relief");
 }
 
 void lod_transform_scale_tests() {
@@ -457,6 +481,7 @@ void geometry_optimization_tests() {
 int main() {
     cluster_lod_tests();
     lod_transform_scale_tests();
+    spom_lod_tests();
     {
         nane::CookedModelAsset grass;
         grass.materials.emplace_back().factors.model = nane::MaterialModel::gpu_grass;

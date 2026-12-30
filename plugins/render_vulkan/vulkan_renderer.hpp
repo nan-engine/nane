@@ -864,6 +864,11 @@ private:
         bool mesh_shader_eligible = false;
         bool local_lod_fade = false;
         bool outside_camera_frustum = false;
+        float spom_camera_weight = 1.F;
+        float spom_world_reach = 0.F;
+        [[nodiscard]] bool camera_spom() const noexcept {
+            return tessellation.enabled() && spom_camera_weight > 0.F;
+        }
         std::uint32_t coverage = 0U;
         VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
         MaterialTessellation tessellation{};
@@ -885,7 +890,12 @@ private:
                                                const EditorModelSubmesh& mesh) noexcept;
     void trace_shadow(FrameContext&,std::uint32_t draw,std::uint32_t first,
                       std::uint32_t count,std::uint32_t instances) noexcept;
-    void push_spom(VkCommandBuffer command, const EditorModelDraw& draw) const;
+    [[nodiscard]] bool force_indirect_lod0(const EditorModelDraw& draw) const noexcept {
+        return (draw.uses_skinned_pool && !editor_model_assets_[draw.asset_index].skinned_lods) ||
+               (!enable_spom_lod_ && draw.tessellation.enabled());
+    }
+    void prepare_spom_lods(const glm::mat4& vp, VkExtent2D extent, const ViewFrustum& frustum) noexcept;
+    void push_spom(VkCommandBuffer command, const EditorModelDraw& draw, float weight) const;
     bool record_tressfx_fibers(VkCommandBuffer command, GraphicsPipeline& pipeline,
                                const EditorModelDraw& draw, VkExtent2D extent, float distance_sq);
     void rebuild_editor_model_draw_orders();
@@ -1717,6 +1727,8 @@ private:
     bool moving_shadow_casters_ = false;
     bool enable_skin_ranges_ = true;
     bool enable_spom_visibility_ = true;
+    bool enable_spom_lod_ = true;
+    bool camera_has_spom_ = false;
     static constexpr auto spom_visibility_format = VK_FORMAT_R32G32B32A32_UINT;
     GraphicsPipeline* spom_visibility_depth_ = nullptr;
     void prepare_spom_visibility(FrameContext& frame);
@@ -2036,6 +2048,10 @@ private:
     std::vector<std::uint32_t> shadow_model_draw_order_{};
     std::vector<std::uint32_t> opaque_model_draw_order_{};
     std::vector<std::uint32_t> spom_opaque_model_draw_order_{};
+    std::vector<std::uint32_t> spom_draw_indices_{};
+    std::uint64_t spom_caster_revision_ = 0;
+    std::size_t moving_spom_count_ = 0;
+    bool rigid_camera_spom_ = false;
     std::vector<std::uint32_t> masked_model_draw_order_{};
     std::array<std::vector<std::uint32_t>, 4U> dynamic_shadow_cascade_draws_{};
     std::uint32_t max_skinned_pool_vertices_ = 0U;

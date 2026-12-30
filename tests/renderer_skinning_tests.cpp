@@ -324,6 +324,24 @@ void write_skinned_hero_asset(
     studio["skinned_lods"] = true;
     studio["detail_aa"] = "coverage";
     require(write_json(dir / "studio.naneasset.json", studio), "write studio skinned fixture");
+    auto relief = material;
+    const std::array<std::uint8_t, 16> texels{0,0,0,255, 255,255,255,255, 128,128,128,255, 32,32,32,255};
+    const auto height = nane::encode_png_rgba(texels, 2, 2);
+    require(height && write_bytes(dir/"height.png", std::as_bytes(std::span{height.bytes})), "skinned height map");
+    require(write_json(dir/"height.nanetexture.json",
+        {{"schema","nane.asset"}, {"version",1}, {"kind","texture"}, {"name","Height"},
+         {"usage","displacement"}, {"source","height.png"}, {"color_space","linear"}, {"decode","deferred"}}),
+        "skinned height texture");
+    relief["textures"]["displacement"] = "height.nanetexture.json";
+    relief["alpha_mode"] = "mask";
+    relief["spom"] = {{"displacement_scale",.02F}, {"displacement_center",.5F}};
+    const char* material_path = "materials/relief.nanematerial.json";
+    require(write_json(dir/material_path, relief), "skinned relief material");
+    auto displaced = studio;
+    displaced["materials"][0] = material_path;
+    displaced["submeshes"][0]["material"] = material_path;
+    require(write_json(dir/"relief.naneasset.json", displaced), "skinned relief fixture");
+
 
     // A bound plait, an eight-particle guide, and a follower. The guide
     // group has seven idle lanes, which must still reach every barrier.
@@ -1351,6 +1369,32 @@ void run() {
                 diag.indirect_vertex_offsets.back() == diag.draw_vertex_offset,
                 "studio character has a skinned LOD5 indirect draw with the current pose offset");
         renderer.clear_skinned_model_poses();
+
+        constexpr std::string_view displaced = "hero/relief.naneasset.json";
+        doc.node(char_2)->get().asset_path = displaced;
+        doc.mark_content_changed();
+        const auto surface = doc.build_render_view(cube_instances, model_instances, light_instances);
+        require(renderer.update_editor_scene(surface, temp_assets.path(), error), "load skinned relief: " + error);
+        renderer.set_skinned_model_pose(char_2, displaced, pose);
+        const std::array lamp{nane::RuntimePointLight{.position={0.F,-2.F,-24.F}, .range=6.F}};
+        require(renderer.set_runtime_lights(lamp, 1.F), "shadow cube near a distant skinned surface");
+        render_frames(3U);
+        const auto distant = renderer.inspect_rendered_node(char_2);
+        const auto* mode = SDL_getenv("NANE_SPOM_LOD");
+        const bool automatic = !mode || std::string_view(mode) != "0";
+        require(distant.uses_skinned_pool && distant.has_visibility_group &&
+                    (automatic ? !distant.group_force_lod0 && distant.indirect_index_counts.back() > 0U &&
+                                     distant.indirect_vertex_offsets.back() == distant.draw_vertex_offset &&
+                                     distant.camera_spom_weight == 0.F
+                               : distant.group_force_lod0 && distant.camera_spom_weight == 1.F),
+                "masked skinned relief exposes authored far ranges and flattens in the camera only");
+        require(renderer.set_runtime_transform(char_2, make_rows({0.F,0.F,-2.F})), "approach skinned relief");
+        render_frames(3U);
+        require(renderer.inspect_rendered_node(char_2).camera_spom_weight == 1.F, "restore portrait relief");
+        require(renderer.set_runtime_lights({}, 1.F), "clear skinned relief light");
+        renderer.clear_skinned_model_poses();
+        doc.node(char_2)->get().asset_path = model_path;
+        doc.mark_content_changed();
     }
 
     // Opposite scalar weights must move independent instances in opposite directions.
@@ -1869,6 +1913,32 @@ void run() {
                 }
             }
             require(renderer.set_depth_prepass(initial,false),"restore depth mode");
+            const auto* spom_lod = SDL_getenv("NANE_SPOM_LOD");
+            const bool automatic = !spom_lod || std::string_view(spom_lod) != "0";
+            const auto near_sheet = renderer.inspect_rendered_node(sheet);
+            require(near_sheet.camera_spom_weight == 1.F, "near masked surface uses SPOM");
+            if (is_gpu) {
+                require(near_sheet.has_visibility_group && near_sheet.group_force_lod0 == (automatic ? 0U : 1U),
+                        "SPOM only locks indirect draws to LOD0 in legacy mode");
+            }
+            // Keep the panel on screen with the same material and make its
+            // relief subpixel. Then return without rebuilding the scene.
+            require(renderer.set_runtime_transform(sheet, make_rows({0.F, 0.F, -20.F}, glm::vec3(.0005F))),
+                    "minify masked relief");
+            render_frames(3U);
+            require(renderer.inspect_rendered_node(sheet).camera_spom_weight == (automatic ? 0.F : 1.F),
+                    "subpixel masked surface switches to ordinary cutout");
+            auto full_detail = vis;
+            full_detail.lod = false;
+            renderer.set_visibility_settings(full_detail);
+            render_frames(2U);
+            require(renderer.inspect_rendered_node(sheet).camera_spom_weight == 1.F,
+                    "disabling LOD restores material detail");
+            renderer.set_visibility_settings(vis);
+            require(renderer.set_runtime_transform(sheet, make_rows({0.F, 0.F, -4.F})), "return masked relief");
+            render_frames(3U);
+            require(renderer.inspect_rendered_node(sheet).camera_spom_weight == 1.F,
+                    "a moving surface recovers SPOM on approach");
             require(renderer.set_runtime_lights({},1.F),"clear point shadow atlas");
             const auto source=cutout.create_node("Emitter",nane::SceneNodeKind::point_light);
             auto& lamp=cutout.node(source)->get();

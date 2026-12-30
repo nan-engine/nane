@@ -6,6 +6,14 @@ Mesh LOD is the default. To switch a running editor, open **Renderer → Geometr
 
 CLOD builds a per-material hierarchy for eligible static opaque and alpha-masked meshes. GPU selection uses projected error and visibility for the camera and selects shadow geometry for each cascade. Skinned geometry, SPOM materials and transparent geometry retain their existing rendering paths. For cutout foliage, coarse representatives sample the source alpha texture and preserve source UV footprints to retain crown coverage. Empty parts of a leaf card still reveal the background.
 
+## Material and texture detail
+
+An authored mesh LOD selects an index range of a submesh. Its material slot and texture bindings stay the same. A baked impostor can have a separate material. [SPOM](MATERIALS.md#silhouette-parallax-occlusion-mapping) can switch off independently of mesh LOD, including on a mesh with only one index range. A skinned mesh needs authored or generated skin-compatible levels to use reduced geometry.
+
+The sampler chooses mip levels from the UV footprint of each texture. A surface can use several mips in one frame, including on LOD0. The height trace also accounts for its step budget. A switch to LOD3 does not force mip 3 or release the finer levels from GPU memory.
+
+Asset VFS resolves files. Ordinary material maps use mipmapped images. When a texture has a deferred mip chain, the renderer can initially load its coarser levels and request finer ones using projected bounds or [sampled mip feedback](EDITOR.md#optional-windows-profiling). This path streams whole mip levels.
+
 ## Inspector settings for groups and instances
 
 Select a folder, model, vegetation layer or planting preset. In **Inspector → Level of detail**, enable **Override group LOD** or **Override object LOD**. A branch inherits the nearest enabled set of controls. Clearing an override restores inheritance. Two instances of the same asset can use different settings.

@@ -1,6 +1,7 @@
 #include "vulkan_renderer.hpp"
 #include "light_emitter.hpp"
 #include "coarse_depth_order.hpp"
+#include "spom_lod.hpp"
 #include <algorithm>
 #include <bit>
 #include <cassert>
@@ -516,9 +517,12 @@ void VulkanRenderer::set_visibility_settings(VisibilitySettings settings) noexce
 Bounds VulkanRenderer::posed_submesh_bounds(const EditorModelDraw& draw) noexcept {
     const auto& asset = editor_model_assets_[draw.asset_index];
     const auto& part = asset.submeshes[draw.submesh_index];
-    Bounds local = part.geometry_bounds.value_or(asset.bounds);
+    Bounds local = asset.bounds;
+    if (!draw.uses_skinned_pool && part.geometry_bounds) {
+        local = *part.geometry_bounds;
+        local.extent += glm::vec3(spom_reach(part.tessellation));
+    }
     if (draw.uses_skinned_pool) {
-        local = asset.bounds;
         const auto index = find_skinned_slot_index(draw.node_id);
         if (index) {
             auto& slot = skinned_node_slots_[*index];
@@ -533,7 +537,7 @@ Bounds VulkanRenderer::posed_submesh_bounds(const EditorModelDraw& draw) noexcep
                 high = glm::max(high, b.center + b.extent);
             }
             if (!part.joint_bounds.empty())
-                local = {(low + high) * .5F, (high - low) * .5F + glm::vec3(.0001F)};
+                local = {(low + high) * .5F, (high - low) * .5F + glm::vec3(.0001F + spom_reach(part.tessellation))};
             if (slot.posed_bounds) {
                 low = glm::min(slot.posed_bounds->center - slot.posed_bounds->extent, local.center - local.extent);
                 high = glm::max(slot.posed_bounds->center + slot.posed_bounds->extent, local.center + local.extent);
@@ -734,6 +738,71 @@ bool VulkanRenderer::weather_eligible(const EditorModelDraw& draw, const EditorM
            (draw.coverage & (material_coverage_transparent_mask | material_grass_wind_bit)) == 0;
 }
 
+void VulkanRenderer::prepare_spom_lods(const glm::mat4& vp, VkExtent2D extent,
+                                        const ViewFrustum& frustum) noexcept {
+    camera_has_spom_ = false;
+    if (spom_draw_indices_.empty()) return;
+    // New snapshots and the first runtime motion of a rigid group change
+    // the partition. Ordinary poses only touch its small moving prefix.
+    const bool regroup = spom_caster_revision_ != caster_revision_;
+    if (regroup) {
+        const auto first_rigid = std::partition(spom_draw_indices_.begin(), spom_draw_indices_.end(),
+            [this](auto i) { return !editor_model_draws_[i].static_caster; });
+        moving_spom_count_ = static_cast<std::size_t>(first_rigid - spom_draw_indices_.begin());
+        spom_caster_revision_ = caster_revision_;
+    }
+    const bool refresh = regroup || packet_document_revision_ != editor_scene_revision_ ||
+        packet_view_projection_ != vp || packet_extent_.width != extent.width || packet_extent_.height != extent.height ||
+        (!gpu_visibility_active_ && packet_runtime_revision_ != runtime_transforms_.revision());
+    if (refresh) rigid_camera_spom_ = false;
+    const auto count = refresh ? spom_draw_indices_.size() : moving_spom_count_;
+    const bool varying = enable_spom_lod_ && visibility_settings_.lod;
+    const auto project = [&](const Bounds& bounds, float offset) {
+        const auto p = lod_projection(bounds, vp, {extent.width, extent.height});
+        return p.nearest_depth > 0.F ? offset * p.pixels / p.nearest_depth : 1.F;
+    };
+    for (const auto index : std::span{spom_draw_indices_}.first(count)) {
+        auto& draw = editor_model_draws_[index];
+        if (!varying) {
+            draw.spom_camera_weight = 1.F;
+            draw.spom_world_reach = 0.F;
+        } else if (draw.static_caster && gpu_visibility_active_ && draw.spom_world_reach > 0.F &&
+                   (draw.outside_camera_frustum || draw.instance_count == 1U)) {
+            // Rigid bounds and scale survive camera motion. The GPU packet
+            // has already rejected whole groups against the padded frustum.
+            const auto& b = world_bounds_[draw.first_instance];
+            draw.spom_camera_weight = draw.outside_camera_frustum || !frustum.intersects(b)
+                ? 0.F : spom_weight(project(b, draw.spom_world_reach));
+        } else {
+            const float reach = spom_reach(draw.tessellation);
+            float world = 0.F, projected = 0.F;
+            // One indexed pass shares its pipeline and push constants across
+            // instances. Off-screen casters still matter to the light.
+            for (auto i = draw.first_instance; i < draw.first_instance + draw.instance_count; ++i) {
+                const auto& inst = gpu_visibility_active_ ? scene_packet_[i].current : editor_scene_instances_[i];
+                const auto& x = inst.model_row_0;
+                const auto& y = inst.model_row_1;
+                const auto& z = inst.model_row_2;
+                const float offset = reach * lod_transform_scale(x, y, z) * scene_metadata_[i].lod.effective_detail();
+                world = std::max(world, offset);
+                Bounds bounds = world_bounds_[i];
+                if (gpu_visibility_active_ && !draw.static_caster) {
+                    const auto& source = visibility_sources_[i];
+                    bounds = transform_bounds({source.center, glm::vec3(source.extent)}, x, y, z);
+                }
+                if (frustum.intersects(bounds)) projected = std::max(projected, project(bounds, offset));
+            }
+            draw.spom_camera_weight = spom_weight(projected);
+            draw.spom_world_reach = world;
+        }
+        if (draw.camera_spom() && !(draw.coverage & material_coverage_transparent_mask)) {
+            if (draw.static_caster) rigid_camera_spom_ = true;
+            else camera_has_spom_ = true;
+        }
+    }
+    camera_has_spom_ |= rigid_camera_spom_;
+}
+
 void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera, VkExtent2D extent) {
     WeatherVisibility weather{};
     if (fog_active()) {
@@ -868,6 +937,7 @@ void VulkanRenderer::prepare_scene_packet(const glm::mat4 &vp, glm::vec3 camera,
             slot.bounds_pose_revision = slot.pose_revision;
         }
     }
+    prepare_spom_lods(vp, extent, frustum);
     bounds_hierarchy_active_ = false;
     if (visibility_settings_.frustum && visibility_settings_.cpu_hierarchy) {
         if (hierarchy_rebuild_required_ || (data_changed && !world_hierarchy_.valid())) {

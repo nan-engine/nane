@@ -90,6 +90,12 @@ Set a linear `textures.displacement` map and enable **Silhouette Parallax Occlus
 
 The indexed triangles rasterize a shell. The color and depth passes trace the view ray through that shell. Directional shadow maps trace from the light. Material maps use the hit UVs, and lighting, depth and temporal reprojection use the hit position. Collider geometry stays on the authored mesh.
 
+With LOD enabled, the renderer projects the maximum displacement from the reference surface. It uses the current pose, transform, object detail scale and render resolution. At half a pixel or more the camera retains full relief. The height scale fades smoothly between half and a quarter pixel. At or below a quarter pixel the camera uses the ordinary material in both depth and color passes and skips the height map entirely. A masked surface keeps its alpha test. The nearest visible instance in an instanced draw can keep relief active for the whole draw. A large continuous surface can also span the transition.
+
+Each directional cascade makes its own decision in shadow texels. Point shadow cubes evaluate masked relief relative to the light and face resolution. Opaque point casters already use the reference mesh. A distant object can still be close to a light. The light and camera therefore select their own relief independently.
+
+Set `NANE_SPOM_LOD=0` before launch for a comparison with full relief and the original indirect LOD0 restriction. Turning mesh LOD off also keeps full relief. For diagnosis, `inspect_rendered_node` reports `camera_spom_weight` for the first matching draw. The active material count includes loaded relief materials even if their current weight is zero. `NANE_SPOM_VISIBILITY` controls hit reuse in the full prepass separately.
+
 Use `"alpha_mode":"mask"` with SPOM for a perforated surface. The ray tests the base texture's alpha multiplied by the material's base alpha at candidate hit UVs against `alpha_cutoff`. A cutout can expose a deeper occupied sample along the ray. The displaced depth, directional and point shadow paths use the same mask. Keep the height and coverage charts registered, including their gutters and mip levels. Large texel jumps, very thin features and grazing angles can need more steps. This is useful for shaved hair, frayed cloth and surface wear.
 
 ```json

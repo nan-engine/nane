@@ -133,6 +133,8 @@ public:
         std::array<std::uint32_t, model_lod_count> group_lod_counts{};
         std::array<std::int32_t, model_lod_count> indirect_vertex_offsets{};
         std::array<std::uint32_t, model_lod_count> indirect_index_counts{};
+        // Camera pass for the inspected draw. Zero also covers a disabled material.
+        float camera_spom_weight = 0.F;
     };
     void set_mesh_shader_drawing(bool enabled) noexcept;
     [[nodiscard]] MeshShaderStats mesh_shader_stats() const noexcept;

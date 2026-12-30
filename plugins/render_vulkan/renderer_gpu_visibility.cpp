@@ -71,9 +71,9 @@ void invalidate_hiz_bounds(HizHistoryMask& rows, const glm::mat4& projection,
 VisibilityGroup model_visibility_group(
     const std::array<std::uint32_t, model_lod_count>& counts,
     const std::array<std::uint32_t, model_lod_count>& firsts,
-    const std::array<float, model_lod_count>& errors, bool skinned) noexcept {
+    const std::array<float, model_lod_count>& errors, bool base_only) noexcept {
     VisibilityGroup group{};
-    for (std::size_t i = 0; i < (skinned ? 1U : model_lod_count); ++i) {
+    for (std::size_t i = 0; i < (base_only ? 1U : model_lod_count); ++i) {
         group.counts[i] = counts[i];
         group.firsts[i] = firsts[i];
         group.errors[i] = std::isfinite(errors[i]) ? errors[i] : (counts[i] ? 0.0F : -1.0F);
@@ -1117,10 +1117,9 @@ void VulkanRenderer::build_gpu_visibility_scene(std::uint32_t plane_count, std::
     group(editor_ground_count_, editor_cube_count_, 0, false, {.counts = {cube_count}});
     for (const auto &draw : editor_model_draws_) {
         const auto &mesh = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
-        const bool spom = draw.tessellation.enabled();
-        const bool skinned = draw.uses_skinned_pool && !editor_model_assets_[draw.asset_index].skinned_lods;
-        group(draw.first_instance, draw.instance_count, draw.vertex_offset, spom || skinned,
-              model_visibility_group(mesh.lod_count, mesh.lod_first, mesh.lod_error, skinned), mesh.lod_sphere, mesh.impostor_sphere,
+        const bool base_only = force_indirect_lod0(draw);
+        group(draw.first_instance, draw.instance_count, draw.vertex_offset, base_only,
+              model_visibility_group(mesh.lod_count, mesh.lod_first, mesh.lod_error, base_only), mesh.lod_sphere, mesh.impostor_sphere,
               // Negative scales route spherical shadows through the original mesh.
               editor_model_assets_[draw.asset_index].active_card ? mesh.impostor_diameter_scale : -mesh.impostor_diameter_scale);
         visibility_groups_.back().weather_cells = weather_eligible(draw, mesh) ? mesh.weather_cells : 0;
@@ -1222,16 +1221,15 @@ void VulkanRenderer::sync_gpu_visibility_skinned_draws() noexcept {
     for (std::size_t d = 0U; d < editor_model_draws_.size(); ++d) {
         const auto &draw = editor_model_draws_[d];
         const auto &mesh = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
-        const bool spom = draw.tessellation.enabled();
-        const bool skinned = draw.uses_skinned_pool && !editor_model_assets_[draw.asset_index].skinned_lods;
+        const bool base_only = force_indirect_lod0(draw);
         VisibilityGroup &grp = visibility_groups_[2U + d];
-        grp = model_visibility_group(mesh.lod_count, mesh.lod_first, mesh.lod_error, skinned);
+        grp = model_visibility_group(mesh.lod_count, mesh.lod_first, mesh.lod_error, base_only);
         grp.weather_cells = weather_eligible(draw, mesh) ? mesh.weather_cells : 0;
         grp.lod_sphere = mesh.lod_sphere;
         grp.impostor_sphere = mesh.impostor_sphere;
         grp.range = {draw.first_instance, draw.instance_count,
                      static_cast<std::uint32_t>(draw.vertex_offset),
-                     (spom || skinned) ? 1U : 0U};
+                     base_only ? 1U : 0U};
         const std::size_t cmd_base = (2U + d) * model_lod_count;
         for (std::size_t lod = 0; lod < model_lod_count; ++lod) {
             visibility_commands_[cmd_base + static_cast<std::size_t>(lod)] = {
@@ -1414,6 +1412,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
             });
         }
     }
+    prepare_spom_lods(vp, extent, frustum);
     OcclusionGrid grid;
     grid.clear();
     if (visibility_settings_.occlusion && occluder_candidate_count_ > 0U) {
