@@ -120,11 +120,19 @@ The Vulkan path groups the authored triangles of each material and LOD into mesh
 
 ## Depth prepass and foliage
 
-**Performance → Depth prepass** and `--depth-prepass auto` use the scene to choose the pass. The renderer counts instances of alpha-masked foliage sections when it builds the scene. At 1,024 or more it selects a full prepass for solid rendering without MSAA. The count stays stable when the camera turns. MSAA cutouts need per-sample coverage during color rendering. The existing automatic rule for clustered lighting still applies.
+**Performance → Depth prepass** and `--depth-prepass auto` use the scene to choose the pass. The renderer counts instances of alpha-masked foliage sections when it builds the scene. At 1,024 or more it selects a full prepass for solid rendering without MSAA. The count stays stable when the camera turns. MSAA cutouts need per-sample coverage during color rendering.
+
+Clustered lighting also favors a full prepass when at most half the model instances use alpha masks and the visible triangle count fits the view. Auto allows three triangles per internal render pixel with a minimum budget of two million triangles. This accounts for the cost of shading at higher resolutions. A 2560×1440 view gets a budget of 11,059,200 triangles. Rendering at 1280×720 and upscaling to the same display gets 2,764,800.
+
+GPU visibility reports counts from earlier frames. Once the view qualifies, Auto tolerates four consecutive frames above the triangle limit with two frames in flight. This gives the depth pyramid and visibility feedback time to catch up during camera motion. Explicit modes bypass this rule.
 
 Overlapping leaf cards can cover the same pixel many times. The full pass first writes depth with the alpha mask and LOD dither. Depth equality then rejects hidden fragments before costly lighting. The extra geometry pass costs time even where there is little overlap. Compare `--depth-prepass off`, `partial` (terrain and primitives) and `full` on the same view. The runtime MCP tool `render.set_depth_prepass` accepts the same four modes including `auto`.
 
+On the single-sample GPU Mesh LOD path, animated scenes with a full prepass can build the Hi-Z pyramid after drawing stationary opaque meshes. The remaining depth draws load the same image. Each prepassed section is recorded once. A change of pose or a passing vehicle then leaves the depth of stationary walls usable. The first movement of a previously stationary group invalidates the old pyramid and restores the group to the dynamic path. Camera changes and LOD transitions refresh the pyramid. MSAA and partial or disabled prepasses retain full-scene depth history when available.
+
 The benchmark reports `depth_prepass_requested` and `depth_prepass_actual`. The GPU geometry interval **includes** `average_gpu_depth_prepass_ms`. The visible triangle count describes the selected geometry. It does not measure fragment overdraw or sum work across depth, color and shadow passes.
+
+With GPU visibility and Mesh LOD, camera depth and color passes can skip recording an entire rigid draw when all its instances lie outside the padded camera frustum. The CPU checks at most 32 instances per draw. Larger groups, shared static batches and moving models keep their usual GPU path. Shadow casters remain independent of the camera test.
 
 ## Wind across LODs
 

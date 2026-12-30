@@ -461,6 +461,9 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
                 auto& draw = editor_model_draws_[group - 2U];
                 if (draw.static_caster) {
                     draw.static_caster = false;
+                    draw.outside_camera_frustum = false;
+                    // The old transform may still contribute to a cached rigid pyramid.
+                    if (hiz_rigid_only_) hiz_valid_ = false;
                     point_partition_valid_ = false;
                     ++caster_revision_;
                     moving_shadow_casters_ = true;

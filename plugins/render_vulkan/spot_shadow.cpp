@@ -575,8 +575,8 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
     const auto select_lod_range = [&](const EditorModelDraw& draw, const EditorModelSubmesh& mesh,
                                       unsigned& first, unsigned& count) noexcept {
         // Do not let a city-sized terrain mesh consume the whole budget.
-        first = mesh.spot_count ? mesh.spot_first : draw.first_index;
-        count = mesh.spot_count ? mesh.spot_count : draw.index_count;
+        first = mesh.shadow_range.count ? mesh.shadow_range.first : draw.first_index;
+        count = mesh.shadow_range.count ? mesh.shadow_range.count : draw.index_count;
         for (unsigned i = 1; i < model_lod_count && count > 3 * 16384; ++i) {
             if (mesh.lod_count[i]) { first = mesh.lod_first[i]; count = mesh.lod_count[i]; }
         }

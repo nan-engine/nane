@@ -4,11 +4,14 @@
 #include "scene_visibility.hpp"
 #include <glm/glm.hpp>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
 namespace nane {
 inline constexpr std::uint32_t max_shadow_draw_groups = 4096U;
+// The ground and cube groups always exist, even when all sources are models.
+inline constexpr std::size_t builtin_visibility_groups = 2U;
 
 // Four aggregates, the per-level histogram, then impostors, suppressed alternatives and impostor triangles.
 inline constexpr VkDeviceSize visibility_header_bytes = (7U + model_lod_count) * sizeof(std::uint32_t);
@@ -28,6 +31,13 @@ struct alignas(16) VisibilityGroup {
     std::uint64_t weather_cells{};
     glm::vec4 lod_sphere{}, impostor_sphere{};
 };
+// A shadow-only index range never participates in camera LOD selection.
+// Each enabled level must already skin every vertex referenced by this range.
+struct ShadowIndexRange {
+    std::uint32_t first{}, count{}, levels{};
+    float error{};
+};
+static_assert(sizeof(ShadowIndexRange) == 16 && offsetof(ShadowIndexRange, error) == 12);
 struct alignas(16) WeatherVisibility {
     glm::vec4 fog{};    // density, base elevation, height falloff, clear start
     glm::vec4 limits{}; // max range, min fog transmission, snow extinction, shelter width (-1 disables rejection)
@@ -54,7 +64,7 @@ struct alignas(16) ShadowVisibilityUniforms {
     std::array<glm::vec4, 24> cascade_planes{};
     glm::vec4 cascade_pixels_per_meter{};
     glm::uvec4 config{}; // x: source_count, y: group_count, z: cascade_mask, w: lod_enabled
-    glm::vec4 params{};  // x: lod_pixel_error
+    glm::vec4 params{};  // x: lod_pixel_error, y: card diameter, z: first shadow range (zero disables)
 };
 static_assert(sizeof(VisibilitySource) == 32 && offsetof(VisibilityGroup, lod_sphere) == 96 && offsetof(VisibilityGroup, impostor_sphere) == 112 && sizeof(VisibilityGroup) == 128);
 static_assert(offsetof(VisibilityUniforms, grid) == 288);

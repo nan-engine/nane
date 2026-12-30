@@ -22,13 +22,26 @@ MODEL = "sample/panel.naneasset.json"
 
 def make_project(root, cooker):
     assets = root / "assets"
-    for d in ("sample/materials", "sample/textures", "scenes"):
+    for d in ("sample/materials", "sample/textures", "scenes", "config"):
         (assets / d).mkdir(parents=True)
     scene = "scenes/test.json"
     (root / "project.naneproject.json").write_text(json.dumps(dict(
         format="nane_project", version=2, name="Detail", storage=dict(mode="dev"), startup_scene=scene)))
     (root / "pack_rules.json").write_text('{"version":1,"native_access":"vfs","chunks":[]}')
-    rows = [node("environment"), node("directional_light"), node("model", asset_path=MODEL)]
+    # The runtime follows a physical player. Support the spawn to prevent
+    # falling between captures and aim the unobstructed view at the chart center.
+    pad = node("ground")
+    pad["transform"].update(translation=[0, 0, 7], scale=[1, 1, 1])
+    slots = {
+        "nane.player.disable_default_cube": dict(type="bool", value=True),
+        "nane.ui.crosshair": dict(type="bool", value=False),
+        "nane.ui.hud": dict(type="bool", value=False),
+        "nane.camera.target_height": dict(type="float", value=2.0),
+        "nane.camera.max_pitch": dict(type="float", value=0.0),
+        "nane.camera.default_pitch": dict(type="float", value=0.0),
+    }
+    (assets / "config/bindings.json").write_text(json.dumps(dict(version=1, slots=slots)))
+    rows = [node("environment"), node("directional_light"), node("model", asset_path=MODEL), pad]
     for row in rows:
         row["uuid"] = str(uuid.uuid4())
     (assets / scene).write_text(json.dumps(dict(format="nane_scene", version=1, nodes=rows)))
@@ -89,7 +102,7 @@ def make_project(root, cooker):
                     baked=material(baked, (1, 1)))
     (assets / MATERIAL).write_text(json.dumps(variants["shifted"]))
     subprocess.run([cooker, "--migrate-storage", root, "--binary"], cwd=root, check=True)
-    for d in ("sample", "scenes"):
+    for d in ("sample", "scenes", "config"):
         (assets / d).rename(root / d)
     subprocess.run([cooker, "--check-asset-tree", root], cwd=root, check=True)
     return variants
@@ -122,6 +135,10 @@ def run(root, bin_dir):
         app.tool("engine.quit")
     cli = [sys.executable, "-B", SCRIPTS / "vfs_mcp.py", "--project", root, "--cooker", cooker]
     with rpc(cli, root) as vfs, host(bin_dir / "nane.exe", root, shared=False) as app:
+        # Compare the same lighting even if Dev reload times vary.
+        gi = app.tool("debug.get_state")["render"]["lighting"]["voxel_gi"]
+        app.tool("lighting.set", dict(hour=14.0, cycle=False, gi=gi))
+
         def capture(key):
             doc = variants[key]
             current = vfs.tool("vfs.read_json", dict(path=MATERIAL))
@@ -133,6 +150,8 @@ def run(root, bin_dir):
                 if (state["storage"]["generation"] >= saved["generation"] and not render["assets_pending"]
                         and render["cpu_model_draws"] and render["spom"]["active_materials"] == int("spom" in doc)):
                     time.sleep(.35)
+                    camera = app.tool("debug.get_state")["camera"]["position"]
+                    assert math.dist(camera, (0, 2, 13)) < .001, (key, camera)
                     return pixels(app)
                 time.sleep(.05)
             raise TimeoutError((key, state["storage"], render["spom"], render["cpu_model_draws"]))

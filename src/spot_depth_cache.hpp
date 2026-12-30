@@ -1,5 +1,6 @@
 #pragma once
 #include "scene_visibility.hpp"
+#include "shadow_region.hpp"
 #include "spot_shadow_atlas.hpp"
 #include "spot_shadow_selection.hpp"
 #include <cstdint>
@@ -7,32 +8,7 @@
 
 namespace nane {
 
-// Pixel bounds are half open. One enclosing rectangle per layer keeps the number
-// of render passes / dispatches bounded even with thousands of moving parts.
-struct SpotRegion {
-    unsigned left{}, top{}, right{}, bottom{};
-    bool empty() const noexcept { return left >= right || top >= bottom; }
-    bool intersects(SpotRegion b) const noexcept {
-        return !b.empty() && left < b.right && b.left < right && top < b.bottom && b.top < bottom;
-    }
-    void include(SpotRegion b) noexcept {
-        if (b.empty()) return;
-        if (empty()) { *this = b; return; }
-        left = std::min(left,b.left); top = std::min(top,b.top);
-        right = std::max(right,b.right); bottom = std::max(bottom,b.bottom);
-    }
-    bool near_or_overlaps(SpotRegion b, unsigned pad) const noexcept {
-        if (empty() || b.empty()) return false;
-        const unsigned r_pad = right + pad;
-        const unsigned b_pad = bottom + pad;
-        const unsigned br_pad = b.right + pad;
-        const unsigned bb_pad = b.bottom + pad;
-        return left <= br_pad && b.left <= r_pad && top <= bb_pad && b.top <= b_pad;
-    }
-    std::uint64_t area() const noexcept {
-        return empty() ? 0ULL : std::uint64_t(right - left) * std::uint64_t(bottom - top);
-    }
-};
+using SpotRegion = ShadowRegion;
 
 // Bounded list of disjoint dirty pixel rectangles per spot shadow layer so two
 // distant moving casters do not coalesce into a full-map refresh.
@@ -67,10 +43,7 @@ struct SpotDirtyRects {
     void include(SpotRegion r) noexcept {
         if (r.empty()) return;
         for (unsigned i = 0; i < count; ++i) {
-            if (rects[i].left <= r.left && rects[i].top <= r.top &&
-                rects[i].right >= r.right && rects[i].bottom >= r.bottom) {
-                return;
-            }
+            if (rects[i].contains(r)) return;
         }
         if (count < max_rects) {
             rects[count++] = r;

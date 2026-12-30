@@ -17,7 +17,17 @@ scripts\run_windows.cmd --lighting-room --time-of-day 12 --day-cycle off --camer
 
 Sun and moon shadows follow a one-second step in scene time. The rigid depth cache uses each cascade's actual projection while the shading clock advances continuously. Octahedral cards and relief surfaces derive their light direction from that projection. The renderer skips a rigid batch when all its instances lie outside the padded light frustum. Moving instances leave the rigid cache.
 
+The static depth cache keeps each complete cascade. When moving casters reuse that cache, the renderer projects the visible receiver slice into the light's coordinate system. The copy and the moving draws use the same rectangle, including the cascade blend, camera jitter and PCF footprint. Each live atlas tracks the area tested for moving casters, even when a tile only holds rigid depth. Entering an uncovered area refreshes the tile even if the light projection stays fixed. Casters behind the camera can still shadow the view.
+
+The CPU tests moving draw bounds against the rectangle in light space. GPU visibility uses the same planes for instances and skinning when the rigid depths are ready. A new or invalidated rigid tile always receives full coverage, including areas that may enter the view later. The renderer measures LOD against the original projection in both cases.
+
+The rectangle expands for falling snow and for the maximum radius of sprites that sample sunlight at their center. Scenes with impostor atlases retain full tiles because reconstructed surfaces may sample beyond the camera frustum. Set `NANE_SUN_SHADOW_CROP=0` to compare full-tile updates. Both modes use the configured resolution, identical cascade splits and the same filter.
+
 The GPU selects shadow detail in shadow texels. Per-object detail scales above one can increase caster detail. Lower camera scales retain the normal shadow error budget to keep adjacent parts together.
+
+By default the sun uses the original mesh ranges selected for each cascade. Set `NANE_SKIN_SHADOW_LOD=1` before launching to test simplified silhouettes on content with expensive skinned LODs. For opaque skinned meshes, the outer three cascades can then reuse the simplified index range used by spot shadows. The nearest cascade always retains its selected mesh. A replacement must save triangles, fit the projected error budget and use only vertices present in the current skinning dispatch. The error estimate uses the rest pose, so check animated silhouettes when testing new rigs. The original selection also stays in effect for LOD0, objects with a restricted maximum LOD, masked surfaces, strands and relief materials. Camera geometry and skin weights stay unchanged.
+
+This option affects directional shadows only. It uses GPU visibility and the scene's LOD settings. CPU visibility retains its original draws. Compare identical animated views with the option off and on. Efficient cooked LODs can leave little work for the extra simplification to save.
 
 Open opaque surfaces in the depth-only pass block directional light from both sides. On devices with `VK_EXT_conservative_rasterization`, these sheets also cover partially intersected shadow texels. This can widen a silhouette slightly. Skinned meshes and wind-driven vegetation retain ordinary sample coverage to limit the cost of animation. Other devices use ordinary sample coverage throughout and may show narrow gaps. Masked and transparent surfaces keep their own coverage rules.
 

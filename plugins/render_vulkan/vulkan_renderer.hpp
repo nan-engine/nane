@@ -16,6 +16,7 @@
 
 #include "asset_preparation.hpp"
 #include "camera_projection.hpp"
+#include "shadow_region.hpp"
 #include "cli_options.hpp"
 #include "device_object.hpp"
 #include "depth_prepass.hpp"
@@ -225,7 +226,8 @@ public:
 #if NANE_EDITOR_ENABLED
                 && (!authored_scene_enabled_ ||
                     (visibility_statistics_.submitted > 0U &&
-                     visibility_statistics_.triangles <= 2'000'000ULL &&
+                     (clustered_geometry_fits_prepass() ||
+                      (gpu_visibility_active_ && gpu_prepass_frames_)) &&
                      static_cast<std::uint64_t>(alpha_masked_model_instances_) * 2ULL <=
                          total_model_instances_))
 #endif
@@ -776,6 +778,7 @@ private:
         std::uint32_t completed_lods{},skinned_levels{};
         std::uint32_t coverage = 0U;
         bool emissive = false;
+        bool profiled_shadow_range = false;
         std::uint64_t weather_cells = ~std::uint64_t{};
         std::string material_relative_path{};
         PbrMaterial material{};
@@ -784,7 +787,7 @@ private:
         glm::vec4 spom_uv_bounds{0, 0, 1, 1};
         std::uint32_t first_index = 0U;
         std::uint32_t index_count = 0U;
-        std::uint32_t spot_first = 0U, spot_count = 0U;
+        ShadowIndexRange shadow_range{};
         bool closed_shadow_shell = false;
         std::array<unsigned,5> sampled_maps{};
         unsigned material_record = 0;
@@ -808,7 +811,10 @@ private:
         std::vector<ClusterLodNode> clusters{};
     };
 
-    [[nodiscard]] static std::size_t spot_index_budget(const CookedModelAsset& model) noexcept {
+    [[nodiscard]] bool needs_skin_shadow_range(const CookedModelAsset& model) const noexcept {
+        return enable_skin_shadow_lod_ && model.skinned_lods && model.lods.empty() && model.is_skinned();
+    }
+    [[nodiscard]] static std::size_t shadow_index_budget(const CookedModelAsset& model) noexcept {
         return std::min<std::size_t>(65536,model.indices.size()/5);
     }
     struct EditorModelAsset {
@@ -857,6 +863,7 @@ private:
     struct EditorModelDraw {
         bool mesh_shader_eligible = false;
         bool local_lod_fade = false;
+        bool outside_camera_frustum = false;
         std::uint32_t coverage = 0U;
         VkDescriptorSet material_descriptor_set = VK_NULL_HANDLE;
         MaterialTessellation tessellation{};
@@ -1038,10 +1045,12 @@ private:
     void destroy_gpu_visibility() noexcept;
     void build_gpu_visibility_scene(std::uint32_t plane_count, std::uint32_t plane_first,
                                     std::int32_t plane_vertex, std::uint32_t cube_count);
+    void refresh_skin_shadow_ranges() noexcept;
     void prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 camera, VkExtent2D extent, bool weather_changed);
     void record_gpu_visibility(VkCommandBuffer command, FrameContext &frame);
+    [[nodiscard]] ShadowCascadeUpdate prepare_shadow_update(const FrameContext& frame) noexcept;
     void record_shadow_visibility(VkCommandBuffer command, FrameContext &frame,
-                                  std::uint32_t update_mask, std::uint32_t cascades,
+                                  ShadowCascadeUpdate update, std::uint32_t cascades,
                                   std::uint32_t tile_resolution);
     void prepare_shadow_capacity(FrameContext& frame);
     [[nodiscard]] bool shadow_gpu_visibility_active() const noexcept;
@@ -1050,7 +1059,7 @@ private:
     void update_hiz_descriptors();
     [[nodiscard]] bool should_use_hiz_occlusion() const noexcept;
     void record_hiz_pyramid(VkCommandBuffer command, FrameContext &frame,
-                            AntiAliasingFrameResources &aa_resources, VkExtent2D source_extent);
+                            AntiAliasingFrameResources &aa_resources, VkExtent2D source_extent, bool rigid_only);
     void read_gpu_visibility(FrameContext &frame);
     void upload_gpu_scene_records(VkCommandBuffer command, FrameContext &frame);
     void destroy_frame_contexts() noexcept;
@@ -1089,7 +1098,7 @@ private:
         VkDescriptorSet descriptor_set);
     void read_exposure_state(FrameContext& frame);
     void render_static_shadow_map();
-    void record_shadow_map(VkCommandBuffer command_buffer, FrameContext &frame);
+    void record_shadow_map(VkCommandBuffer command_buffer, FrameContext &frame, ShadowCascadeUpdate update);
     [[nodiscard]] std::uint32_t shadow_update_mask() const noexcept;
     void create_descriptors();
     void create_anti_aliasing_descriptors();
@@ -1699,6 +1708,11 @@ private:
     std::uint32_t static_shadow_clean_live_mask_ = 0;
     bool static_shadow_copy_ = false;
     bool enable_static_shadows_ = true;
+    bool enable_shadow_regions_ = true;
+    std::array<ShadowRegion, 4> shadow_receivers_{};
+    std::array<std::array<ShadowRegion, 4>, max_frames_in_flight> live_shadow_regions_{};
+    void prepare_shadow_regions(const FrameContext& frame);
+    bool enable_skin_shadow_lod_ = false;
     bool stabilize_shadow_cascades_ = true;
     bool moving_shadow_casters_ = false;
     bool enable_skin_ranges_ = true;
@@ -1844,6 +1858,11 @@ private:
     bool bounds_hierarchy_active_ = false;
     VisibilitySettings visibility_settings_{};
     VisibilityStatistics visibility_statistics_{};
+    [[nodiscard]] bool clustered_geometry_fits_prepass() const noexcept {
+        const auto extent = render_extent();
+        return clustered_prepass_fits(visibility_statistics_.triangles, extent.width, extent.height);
+    }
+    std::uint32_t gpu_prepass_frames_ = 0;
     std::uint32_t weather_rejected_{};
     WeatherVisibility packet_weather_{};
     glm::mat4 packet_view_projection_{0.0F};
@@ -1900,6 +1919,7 @@ private:
     std::vector<VisibilitySource> visibility_sources_;
     std::vector<std::uint32_t> visibility_fades_;
     std::vector<VisibilityGroup> visibility_groups_;
+    std::vector<ShadowIndexRange> skin_shadow_ranges_;
     std::vector<VkDrawIndexedIndirectCommand> visibility_commands_;
     std::vector<VkDrawMeshTasksIndirectCommandEXT> mesh_commands_;
     std::vector<std::uint32_t> node_record_heads_, node_record_next_;
@@ -1940,6 +1960,7 @@ private:
     std::array<VkDescriptorSet, max_frames_in_flight> hiz_first_pass_sets_{};
     std::array<VkDescriptorSet, max_hiz_mips> hiz_mip_sets_{};
     bool hiz_valid_ = false;
+    bool hiz_rigid_only_ = false;
     bool packet_used_hiz_ = false;
     SurfaceOcclusion surface_occlusion_{};
     HizHistoryMask scene_hiz_mask_{};
@@ -2124,6 +2145,7 @@ private:
         glm::mat4 projector_from_world{1.F};
     };
     std::vector<RenderEffect> scene_effects_{};
+    float scene_shadow_sprite_radius_ = 0.F;
     ParticleBursts particle_bursts_{};
     [[nodiscard]] bool has_scene_effects() const noexcept { return !scene_effects_.empty() || !particle_bursts_.empty(); }
     double particle_time_seconds_ = 0;

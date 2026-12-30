@@ -30,6 +30,17 @@ void expect(bool ok, const char *message) {
 int main(int argc, char** argv) {
     const ProviderProject project(argc, argv);
     {
+        constexpr std::array<std::uint32_t, nane::model_lod_count> counts{6000, 3000, 2100, 1200, 0, 300};
+        constexpr std::array<std::uint32_t, nane::model_lod_count> ends{2000, 1500, 1000, 600, 0, 240};
+        expect(nane::skin_shadow_levels(300, 599, counts, ends) == 0b001110U,
+               "shadow indices stay inside the skin prefix and preserve LOD0");
+        expect(nane::skin_shadow_levels(300, 600, counts, ends) == 0b000110U,
+               "the vertex end is exclusive even when the proxy has fewer indices");
+        expect(nane::skin_shadow_levels(300, 100, counts, ends) == 0b001110U &&
+                   nane::skin_shadow_levels(0, 0, counts, ends) == 0U,
+               "an absent or equally cheap authored LOD cannot be replaced");
+    }
+    {
         constexpr std::array<std::uint32_t, 13> decorations{
             0x07230203, 0x00010500, 0, 3, 0,
             (4U << 16U) | 71U, 1, 33, 22,  // Binding 22
@@ -1034,6 +1045,68 @@ int main(int argc, char** argv) {
         expect(scene.inherits_geometry(gi_first_coarse_cascade) && boundary.count() == gi_brick_count,
                "removing the last proxy safely restores child reduction");
     }
+    {
+        const ShadowRegion full{0, 0, 2048, 2048};
+        const ShadowRegion cached{128, 32, 1280, 1024};
+        expect(full.contains(cached) && cached.contains(cached) && !cached.contains(full) &&
+                   !cached.contains({127, 32, 1280, 1024}) && !cached.contains({128, 32, 1280, 1025}),
+               "a peer must cover every requested edge, including after camera and mode changes");
+        std::array<ShadowRegion, 4> live{full, cached, cached, full};
+        std::array<ShadowRegion, 4> receivers{cached, cached, cached, cached};
+        // No dynamic caster in the first view. A full rigid copy only
+        // certifies the cropped area for a later camera turn.
+        ShadowCascadeUpdate{0b0011U, 0b0001U}.record_coverage(live, receivers, full);
+        const ShadowRegion turned{256, 32, 1408, 1024};
+        expect(live[0].contains(cached) && !live[0].contains(turned) && live[1].contains(full) &&
+                   !live[2].contains(full) && live[3].contains(full),
+               "reused coverage follows the moving caster query, untouched cascades retain history");
+        receivers[0] = turned;
+        ShadowCascadeUpdate{1U, 1U}.record_coverage(live, receivers, full);
+        expect(live[0].contains(turned) && !live[0].contains(cached),
+               "a clean rigid tile advances only the current camera footprint even without a copy");
+        const auto light = glm::mat4(1.F);
+        const auto cropped = shadow_caster_projection(light, 2048, cached);
+        const auto point = [](float x, float y, float z) {
+            return glm::vec4(x / 1024.F - 1.F, y / 1024.F - 1.F, z, 1.F);
+        };
+        for (float depth : {0.F, .5F, 1.F}) {
+            for (float x : {126.5F, 1281.5F})
+                for (float y : {30.5F, 1025.5F}) {
+                    const auto p = cropped * point(x, y, depth);
+                    expect(std::abs(p.x) <= 1.F && std::abs(p.y) <= 1.F &&
+                               p.z == depth && p.w == 1.F,
+                           "moving shadow queries cover the guarded receiver at any caster depth");
+                }
+        }
+        expect((cropped * point(124, 512, .5F)).x < -1.F &&
+                   (cropped * point(256, 1028, .5F)).y > 1.F,
+               "moving shadows reject casters outside the guarded receiver");
+        expect(shadow_caster_projection(light, 2048, full) == shadow_caster_projection(light, 2048) &&
+                   shadow_caster_projection(light, 2048, {2, 3, 2049, 1024}) ==
+                       shadow_caster_projection(light, 2048, full),
+               "empty, invalid and full receivers retain the original light frustum");
+        auto invalid = glm::mat4(1.F);
+        invalid[3][0] = std::numeric_limits<float>::quiet_NaN();
+        expect(shadow_receiver_region(invalid, 0, 1.F, 60.F, 2048, 1080).contains(full) &&
+                   shadow_receiver_region(glm::mat4(1.F), 4, 1.F, 60.F, 2048, 1080).contains(full),
+               "unsupported receiver projection falls back to the complete tile");
+    }
+    const auto check_receiver = [](const glm::mat4& matrix, unsigned c, float aspect, float fov, unsigned tile) {
+        const auto rect = shadow_receiver_region(matrix, c, aspect, fov, tile, 720);
+        expect(!rect.empty() && rect.right <= tile && rect.bottom <= tile, "valid half-open shadow copy");
+        const float tangent = std::tan(glm::radians(fov) * .5F);
+        for (float depth : {c ? .9F * shadow_split_depths.at(c) : 0.F, shadow_split_depths.at(c + 1U)})
+            for (float x : {-1.F, 1.F})
+                for (float y : {-1.F, 1.F}) {
+                    const auto h = tangent * depth * (1.F + 2.F / 720.F);
+                    const auto clip = matrix * glm::vec4(x * aspect * h, y * h, -depth, 1);
+                    const auto p = glm::clamp((glm::vec2(clip) + 1.F) * (.5F * tile), glm::vec2(2.F),
+                                              glm::vec2(tile - 2.F));
+                    expect(rect.left <= p.x - 2.F && rect.right >= p.x + 2.F &&
+                               rect.top <= p.y - 2.F && rect.bottom >= p.y + 2.F,
+                           "receiver region covers jitter, split overlap and PCF");
+                }
+    };
     const auto view = glm::lookAt(glm::vec3(13, 7, 21), glm::vec3(3, 2, -5), glm::vec3(0, 1, 0));
     const auto inverse = glm::inverse(view);
     constexpr float depths[]{0.1F, 12, 32, 80, 192};
@@ -1043,6 +1116,11 @@ int main(int argc, char** argv) {
             for (auto direction : {glm::vec3(0, 1, 0), glm::vec3(0, -1, 0),
                                    glm::normalize(glm::vec3(1, .01F, -.35F))}) {
                 const auto matrices = shadow_cascades(view, aspect, direction, tile);
+                for (float fov : {10.F, 65.F, 140.F}) {
+                    const auto maps = shadow_cascades(view, aspect, direction, tile, fov);
+                    for (unsigned c = 0; c < maps.size(); ++c)
+                        check_receiver(maps.at(c) * inverse, c, aspect, fov, tile);
+                }
                 // Card orientation and relief tracing use the cached projection
                 // even when the per-frame solar direction has advanced.
                 for (const auto& projection : matrices) {
@@ -1071,6 +1149,30 @@ int main(int argc, char** argv) {
             }
         const auto direction = glm::normalize(glm::vec3(1, 2, -1));
         const auto reference = shadow_cascades(view, 16.0F / 9, direction, tile);
+        for (float yaw : {-89.F, -13.F, 2.F, 37.F, 149.F}) {
+            const auto turned = glm::rotate(glm::mat4(1.F), glm::radians(yaw), glm::vec3(0, 1, 0)) * view;
+            const auto maps = shadow_cascades(turned, 16.F / 9, direction, tile);
+            for (unsigned c = 0; c < maps.size(); ++c) {
+                const auto m = maps.at(c) * glm::inverse(turned);
+                check_receiver(m, c, 16.F / 9, 65.F, tile);
+                const auto padded = shadow_receiver_region(m, c, 16.F / 9, 65.F, tile, 720, {1.5F, true});
+                expect(padded.contains(shadow_receiver_region(m, c, 16.F / 9, 65.F, tile, 720)),
+                       "including particles only expands the shadow region");
+                for (float z : {c ? .9F * depths[c] : 0.F, depths[c + 1]})
+                    for (float x : {-1.F, 1.F})
+                        for (float y : {-1.F, 1.F}) {
+                            const float h = z * 1.04F * std::tan(glm::radians(32.5F));
+                            const auto p = m * glm::vec4(x * (h * 16.F / 9 + 1.5F), y * (h + 1.5F), -z, 1);
+                            const auto uv = glm::clamp((glm::vec2(p) + 1.F) * (.5F * tile),
+                                                       glm::vec2(2.F), glm::vec2(tile - 2.F));
+                            expect(padded.left <= uv.x - 2.F && padded.right >= uv.x + 2.F &&
+                                       padded.top <= uv.y - 2.F && padded.bottom >= uv.y + 2.F,
+                                   "shadow regions include offscreen particle centers");
+                        }
+            }
+        }
+        expect(shadow_receiver_region(reference.front() * inverse, 0, 16.F / 9, 65.F, tile, 1440).area() <
+                   std::uint64_t(tile) * tile, "a compact receiver does not restore a whole tile");
         auto held = reference;
         for (int step = 1; step <= 200; ++step) {
             const auto shifted_view = glm::translate(view, glm::vec3(-0.1F * step, 0, 0));
@@ -1079,6 +1181,7 @@ int main(int argc, char** argv) {
             if (step == 1) expect(fresh == reference, "small camera step retains covered maps");
             for (int c = 0; c < 4; ++c) {
                 const auto m = fresh[c] * glm::inverse(shifted_view);
+                check_receiver(m, static_cast<unsigned>(c), 16.F / 9, 65.F, tile);
                 for (float z : {c ? depths[c] * 0.9F : depths[0], depths[c + 1]})
                     for (float x : {-1.0F, 1.0F})
                         for (float y : {-1.0F, 1.0F}) {

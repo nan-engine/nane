@@ -17,6 +17,26 @@ enum class DepthPrepass : std::uint8_t { off, partial, full, automatic };
     return !msaa && cards >= 1024U;
 }
 
+// Depth work scales with geometry, while the lighting it avoids scales with
+// shaded pixels. Keep the old floor for small views. Use the internal extent
+// so upscaling does not buy a second pass at the display resolution.
+[[nodiscard]] constexpr bool clustered_prepass_fits(
+    std::uint64_t triangles, std::uint32_t width, std::uint32_t height) noexcept {
+    constexpr std::uint64_t triangles_per_pixel = 3;
+    const auto pixels = static_cast<std::uint64_t>(width) * height;
+    // Divide rounding up instead of multiplying a potentially 64-bit area.
+    return triangles <= 2'000'000ULL || (triangles - 1U) / triangles_per_pixel < pixels;
+}
+
+// The depth pyramid and its resulting visibility counts each arrive after
+// a frame fence. Keep early Z through that round trip after a count spike.
+// Count rendered frames, since a stationary view can reuse one result forever.
+[[nodiscard]] constexpr std::uint32_t clustered_prepass_window(
+    std::uint32_t remaining, bool fits, std::uint32_t frames_in_flight) noexcept {
+    if (fits) return 1U + 2U * frames_in_flight;
+    return remaining ? remaining - 1U : 0U;
+}
+
 [[nodiscard]] constexpr std::string_view to_token(DepthPrepass mode) noexcept {
     switch (mode) {
     case DepthPrepass::off: return "off";

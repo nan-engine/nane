@@ -962,7 +962,7 @@ void run() {
         glm::vec3(0.0F, 0.0F, 0.0F),
         -1.57079632679F,
         0.0F);
-    const glm::mat4 view_matrix = camera.view_matrix();
+    glm::mat4 view_matrix = camera.view_matrix();
 
     auto pump_events = [&renderer]() {
         SDL_Event event{};
@@ -1716,6 +1716,82 @@ void run() {
             const PatchMetrics m_bg = measure_center_patch(shot_bg);
             require(m_bg.mean_r > 80.0 && m_bg.mean_r > m_bg.mean_b + 30.0,
                     "opaque background quad renders bright red before glass overlay");
+
+            if (is_gpu) {
+                // The first instance is outside, but the second must keep the draw alive.
+                auto pair = build_glass_scene(false);
+                const auto second = pair.create_node("SecondQuad", nane::SceneNodeKind::model);
+                auto& quad = pair.node(second).value().get();
+                quad.asset_path = "opaque_bg/opaque_bg.naneasset.json";
+                quad.transform.translation = {0.F, 0.F, -5.5F};
+                const auto view = pair.build_render_view(cubes_bg, models_bg, lights_bg);
+                require(models_bg.size() == 2U, "two opaque instances for group visibility");
+                models_bg[0].model_row_0.w = -100.F;
+                renderer.invalidate_editor_scene();
+                require(renderer.update_editor_scene(view, temp_assets.path(), sync_err), "sync mixed visibility");
+                render_frames(3U);
+                const auto mixed = measure_center_patch(capture_frame());
+                require(mixed.mean_r > mixed.mean_b + 30.0, "a partially visible group still renders");
+
+                view_matrix = nane::FlyCamera({45.F, 0.F, 0.F}, -1.57079632679F, 0.F).view_matrix();
+                render_frames(3U);
+                const auto away = measure_center_patch(capture_frame());
+                require(away.mean_r < away.mean_b + 30.0, "camera movement hides both instances");
+                view_matrix = camera.view_matrix();
+                const auto back = measure_center_patch(capture_frame());
+                require(back.mean_r > back.mean_b + 30.0, "returning to the view restores the group");
+
+                models_bg[1].model_row_0.w = 100.F;
+                renderer.invalidate_editor_scene();
+                require(renderer.update_editor_scene(view, temp_assets.path(), sync_err), "sync offscreen group");
+                render_frames(3U);
+                const auto empty = measure_center_patch(capture_frame());
+                require(empty.mean_r < empty.mean_b + 30.0, "offscreen group leaves the background clear");
+                require(renderer.set_runtime_transform(models_bg[1].id, make_rows({0.F, 0.F, -5.5F})),
+                        "move one instance into view without rebuilding the scene");
+                const auto moved = measure_center_patch(capture_frame());
+                require(moved.mean_r > moved.mean_b + 30.0, "moving an instance restores the rejected group");
+                renderer.invalidate_editor_scene();
+
+                // A posed actor must not invalidate a stationary wall. Moving
+                // the wall itself must reveal the background on the first frame.
+                write_quad_model("wall", "OpaqueGreen", 3.F, {.02F, 1.F, .02F, 1.F}, .8F, "opaque", false, true);
+                auto occluders = build_glass_scene(false);
+                const auto wall = occluders.create_node("Wall", nane::SceneNodeKind::model);
+                auto& front = occluders.node(wall).value().get();
+                front.asset_path = "wall/wall.naneasset.json";
+                front.transform.translation = {0.F, 0.F, -3.75F};
+                const auto actor = occluders.create_node("Actor", nane::SceneNodeKind::model);
+                auto& animated = occluders.node(actor).value().get();
+                animated.asset_path = "hero/hero.naneasset.json";
+                animated.transform.translation = {6.F, 0.F, -9.F};
+                const auto staged = occluders.build_render_view(cubes_bg, models_bg, lights_bg);
+                const auto previous_depth = renderer.depth_prepass();
+                require(renderer.set_depth_prepass(nane::DepthPrepass::full), "enable full prepass for Hi-Z");
+                auto settings = vis;
+                settings.occlusion_threshold = 1;
+                renderer.set_visibility_settings(settings);
+                require(renderer.update_editor_scene(staged, temp_assets.path(), sync_err), "sync wall and actor");
+                const auto raise = make_pose({0.F, 1.F, 0.F});
+                const auto lower = make_pose({0.F, -1.F, 0.F});
+                renderer.set_skinned_model_pose(actor, "hero/hero.naneasset.json", raise);
+                render_frames(6U);
+                const auto covered = measure_center_patch(capture_frame());
+                require(covered.mean_g > covered.mean_r + 30.0, "rigid prepass draws the wall");
+                renderer.set_skinned_model_pose(actor, "hero/hero.naneasset.json", lower);
+                render_frames(1U);
+                require(!renderer.mesh_shader_stats().hiz_dispatches, "reuse rigid Hi-Z after pose change");
+                require(renderer.set_runtime_transform(wall, make_rows({15.F, 0.F, -3.75F})), "move wall");
+                const auto revealed = measure_center_patch(capture_frame());
+                require(revealed.mean_r > revealed.mean_g + 30.0, "vacated rigid depth cannot hide the background");
+                require(renderer.set_depth_prepass(nane::DepthPrepass::off), "disable prepass after rigid depth");
+                render_frames(1U);
+                require(renderer.mesh_shader_stats().hiz_dispatches > 0, "rebuild full scene Hi-Z after mode switch");
+                require(renderer.set_depth_prepass(previous_depth), "restore depth setting");
+                renderer.clear_skinned_model_poses();
+                renderer.set_visibility_settings(vis);
+                renderer.invalidate_editor_scene();
+            }
 
             std::vector<nane::SceneGpuInstance> cubes_glass;
             std::vector<nane::SceneModelInstance> models_glass;

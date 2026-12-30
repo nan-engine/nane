@@ -448,6 +448,31 @@ int main(int argc, char** argv) {
         expect(!nane::dense_foliage_prepass(10, false) && nane::dense_foliage_prepass(1024, false) &&
                    !nane::dense_foliage_prepass(20000, true),
                "dense masked foliage benefits from depth rejection outside MSAA");
+        using nane::clustered_prepass_fits;
+        expect(clustered_prepass_fits(2'000'000, 800, 600) && !clustered_prepass_fits(2'000'001, 800, 600),
+               "small views keep the original prepass floor");
+        expect(clustered_prepass_fits(6'500'000, 2560, 1440) && !clustered_prepass_fits(6'500'000, 1280, 720),
+               "clustered depth trades geometry for pixel work at the actual render resolution");
+        expect(clustered_prepass_fits(5'600'000, 1920, 1080) && !clustered_prepass_fits(5'600'000, 1280, 720),
+               "the same geometry can favor early Z in HD and favor a single pass when upscaled");
+        expect(clustered_prepass_fits(0, 0, 0) && !clustered_prepass_fits(2'000'001, 0, 1024) &&
+                   clustered_prepass_fits(UINT64_MAX, UINT32_MAX, UINT32_MAX),
+               "empty and extreme extents cannot overflow the pixel budget");
+        constexpr auto limit = 3ULL * 2560 * 1440;
+        const auto advance = [](std::uint32_t frames, std::uint64_t triangles) {
+            return nane::clustered_prepass_window(frames, clustered_prepass_fits(triangles, 2560, 1440), 2U);
+        };
+        auto window = advance(0U, limit + 1U);
+        expect(window == 0U, "heavy scenes start without a clustered prepass");
+        window = advance(window, limit);
+        for (unsigned i = 0; i < 4U; ++i) {
+            window = advance(window, limit + 1U);
+            expect(window > 0U, "brief GPU visibility spikes keep early Z");
+        }
+        window = advance(window, limit + 1U);
+        expect(window == 0U, "sustained heavy geometry retires early Z even with cached visibility");
+        expect(advance(window, limit - 1U) > 0U,
+               "a lighter view re-enables early Z immediately");
         const std::array modes{Prepass::off, Prepass::partial, Prepass::full, Prepass::automatic};
         const std::array<const char*, 4> tokens{"off", "partial", "full", "auto"};
         for (std::size_t i = 0; i < modes.size(); ++i) {

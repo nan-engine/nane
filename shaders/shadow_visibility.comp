@@ -9,7 +9,7 @@ layout(set = 0, binding = 0, std140) uniform ShadowUniforms {
     vec4 cascadePlanes[24];
     vec4 cascadePixelsPerMeter;
     uvec4 config; // x: sourceCount, y: groupCount, z: cascadeMask, w: lodEnabled
-    vec4 params;  // x: lodPixelError, y: card diameter in shadow texels
+    vec4 params;  // x: lodPixelError, y: card diameter in shadow texels, z: first shadow range
 } shadowConfig;
 
 struct Instance {
@@ -33,6 +33,10 @@ layout(set = 0, binding = 2, std430) readonly buffer Sources { Source sources[];
 layout(set = 0, binding = 3, std430) readonly buffer Groups { Group groups[]; };
 layout(set = 0, binding = 4, std430) buffer Visible { uint counters[kVisibilityCounters]; uint indices[]; };
 layout(set = 0, binding = 5, std430) buffer ShadowCommands { Draw draws[]; };
+struct ShadowIndexRange { uint first, count, levels; float error; };
+// Second read-only view of the same SSBO, like FadePolicies in camera visibility.
+// The optional array follows the active groups, preserving their original stride.
+layout(set = 0, binding = 3, std430) readonly buffer ShadowRanges { ShadowIndexRange shadowRanges[]; };
 
 shared uint localCounts[4][kModelLods];
 shared uint reservations[4][kModelLods];
@@ -109,6 +113,20 @@ void main() {
                 }
             }
             if (group.counts[lod] > 0u) {
+                // Only a single-source draw owns its index fields exclusively.
+                // Leave the nearest cascade, explicit detail limits and camera
+                // commands unchanged. The skin planner still uses the same LOD.
+                if (c != 0u && lod != 0u && group.range.y == 1u && group.lodSphere.w > 0.0 &&
+                    shadowConfig.params.z > 0.0 && sourceLastLod(source) == kModelLods - 1u) {
+                    ShadowIndexRange proxy = shadowRanges[uint(shadowConfig.params.z) + groupIndex];
+                    float ppm = shadowConfig.cascadePixelsPerMeter[c] * max(1.0, sourceDetail(source));
+                    if ((proxy.levels & (1u << lod)) != 0u &&
+                        proxy.error * scale * ppm <= shadowConfig.params.x) {
+                        uint slot = (c * groupCount + groupIndex) * kModelLods + lod;
+                        draws[slot].indexCount = proxy.count;
+                        draws[slot].firstIndex = proxy.first;
+                    }
+                }
                 visibleMask |= (1u << c);
                 chosenLod[c] = lod;
                 localOffset[c] = atomicAdd(localCounts[c][lod], 1u);
