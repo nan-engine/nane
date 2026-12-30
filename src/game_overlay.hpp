@@ -224,6 +224,10 @@ public:
     void reserve(std::size_t max_vertices);
     void clear() noexcept;
 
+    // World only, before overlay composition. clear() restores full color.
+    void set_scene_saturation(float value) noexcept;
+    [[nodiscard]] float scene_saturation() const noexcept { return scene_saturation_; }
+
     void set_viewport(float width_px, float height_px) noexcept;
     [[nodiscard]] float viewport_width() const noexcept { return viewport_width_; }
     [[nodiscard]] float viewport_height() const noexcept { return viewport_height_; }
@@ -341,6 +345,7 @@ private:
     std::size_t max_vertices_ = game_ui_max_vertices;
     float viewport_width_ = 1280.0F;
     float viewport_height_ = 720.0F;
+    float scene_saturation_ = 1.0F;
     bool truncated_ = false;
 };
 

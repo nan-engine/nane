@@ -70,6 +70,19 @@ On coarser grids, horizontal cone traces slope slightly upward to reduce self-oc
 
 Camera motion can trigger an eight-cell scroll up to two cells early on each axis. The renderer estimates velocity from the focus path and looks ahead by one update interval plus two frames, capped at 125 ms. Reversing direction discards the previous velocity on that axis. The blend still follows the current focus. A level becomes visible only after a complete update. Loading large scenes or moving the camera beyond the current grids can take multiple frames. Sun and sky changes refresh distant levels less frequently.
 
+**Inspecting SVOGI**. With dynamic voxel GI enabled, use **Renderer > SVOGI debug** or press **F12** in the editor or a development game. The shortcut respects existing F12 action bindings. **Shift+F12** cycles through Auto and C1 to C5. **Ctrl+F12** exits immediately. These settings are temporary and leave the scene unchanged.
+
+| F12 view | Auto | Isolated cascade |
+| --- | --- | --- |
+| Grid | Voxel edges on visible surfaces, blended by GI weight. White lines mark eight-cell bricks. | The inner 64-cell grid of the selected level. |
+| Cascades | Surface blend weights including the distance fade. Dark shading indicates little or no voxel contribution. | Only the selected level's weighted contribution. |
+| Voxels | Occupied geometry cells, switching at the midpoint of each overlap. | The complete 128-cell resident bank, including its outer margin. |
+| Off | Normal display | Clears the selection |
+
+The scale shows each cell edge in metres. Grey indicates an inactive or unpublished level. A white dot briefly marks a published grid changing origin. Check **Cascades** while driving to distinguish a smooth blend from a grid scroll. The colors indicate sampling weights independently of scene brightness. **Voxels** reads the committed geometry before light propagation and skips solids enclosing the camera. It temporarily runs GI on the graphics queue to avoid concurrent writes. Switching queues may briefly pause rendering and repopulate the grids.
+
+For automation, `render.set_voxel_debug` accepts `mode` (`off`, `grid`, `cascades`, `voxels`) and optional `cascade` (0 for Auto or 1 to 5). Use `scripts/compile_shaders_windows.ps1 -VoxelGiOnly` to rebuild the inspector and geometry kernels.
+
 **Atmospheric fog** uses `color` as a daylight tint. The sky and the active directional light (Sun or Moon) determine its brightness and hue. With no incoming light the fog still obscures distant surfaces. The separate `sun_scattering` control adds shadowed directional scattering. Local lamps do not brighten the entire fog layer.
 
 In **Renderer → Atmospheric fog**, set **Fog start distance** closer than the objects casting the shafts and increase **Sun scattering**. The light follows the shadow maps of the active directional light. **Sun directionality** (`sun_directionality`, integer 0–90) sets the Henyey–Greenstein asymmetry in percent. At zero, light scatters equally in every direction. Higher values concentrate light toward the sun and keep off-axis views clear. The default is 62. **Filter light shafts** (`filter_light_shafts`, off by default) blends nearby low-resolution traces at similar depths, trading some sharpness in thin beams for less grain and fewer full-resolution shadow lookups. Use `--fog-sun-directionality` and `--fog-filter-shafts on|off` for launch overrides. The extinction controls are `density`, `height_falloff`, `base_height`, `start_distance`, `maximum_distance` and `maximum_opacity`.

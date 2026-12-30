@@ -68,7 +68,8 @@ struct GameplayRendererBridge {
     void (*submit_overlay_vertices)(
         void* context,
         std::span<const GameUiVertex> vertices,
-        std::span<const GameUiBatch> batches) = nullptr;
+        std::span<const GameUiBatch> batches,
+        float scene_saturation) = nullptr;
     void (*clear_skinned_poses)(void* context) noexcept = nullptr;
     void (*set_vertical_fov_degrees)(
         void* context,
@@ -227,11 +228,15 @@ struct GameplayExtensionCallbacks {
         std::string& out_json_object) = nullptr;
 };
 
+enum class GameplayStart { standalone, editor_play, restart };
+
 class GameplaySession final {
 public:
     // Apply the project catalog once, before the native game supplies overrides.
     [[nodiscard]] bool load_project_defaults(const SceneDocument& scene, std::string& error,
                                              bool restarting = false);
+    [[nodiscard]] bool load_project_defaults(const SceneDocument& scene, std::string& error,
+                                             GameplayStart start);
     void set_player_setup(const GameplayPlayerSetup& setup);
     [[nodiscard]] const GameplayPlayerSetup& player_setup() const noexcept {
         return player_setup_;

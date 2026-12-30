@@ -13,8 +13,10 @@
 #include "asset_vfs.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <share.h>
 #include <stdexcept>
 #include <thread>
@@ -78,7 +80,144 @@ void test_module_publication(const GameModuleHostContext& host, const fs::path& 
     require(Clock::now() - start < 800ms);
 }
 
+void test_rigid_bodies(NaneServices services) {
+    const auto expect = [](bool ok, const char* why) { if (!ok) throw std::runtime_error(why); };
+    const auto near = [](float a, float b) { return std::abs(a - b) < 1.e-5f; };
+    constexpr auto planar = NANE_DOF_TRANSLATION_X | NANE_DOF_TRANSLATION_Z | NANE_DOF_ROTATION_Y;
+    NaneDynamicBox box{};
+    box.half_extent = {.5f, .5f, .5f};
+    box.state.rotation.w = 1;
+    box.mass = 1;
+    box.allowed_dofs = NANE_DOF_ALL;
+    RigidBodyWorld world(services), independent(services);
+    expect(world && independent && world.set_gravity({}) && independent.set_gravity({0,-12,0}),
+           "Independent rigid worlds must be available");
+    expect(!services.find(services.context, NANE_RIGID_BODIES_SERVICE, 2, 1) &&
+           !services.find(services.context, NANE_RIGID_BODIES_SERVICE, 1, sizeof(NaneRigidBodiesV1) + 1),
+           "Reject mismatched rigid body service version and table size");
+    const auto free_body = world.add_box(box);
+    const auto falling = independent.add_box(box);
+    NaneRigidBodyState state{{1,2,3},{1,2,3,4},{3,6,-9},{.3f,-.2f,.1f}};
+    NaneRigidBodyState out{};
+    const auto normalized = 1.f / std::sqrt(30.f);
+    expect(world.set_state(free_body, state) && world.get_state(free_body, out) &&
+           out.position.x == 1 && out.position.y == 2 && out.position.z == 3 &&
+           near(out.rotation.x,normalized) && near(out.rotation.y,2*normalized) &&
+           near(out.rotation.z,3*normalized) && near(out.rotation.w,4*normalized) &&
+           out.linear_velocity.x == 3 && out.linear_velocity.y == 6 &&
+           out.linear_velocity.z == -9 && out.angular_velocity.x == .3f &&
+           out.angular_velocity.y == -.2f && out.angular_velocity.z == .1f, "Full state round trip");
+    for (float dt : {1.f/480, 1.f/240, 1.f/120, 1.f/333}) {
+        expect(world.step(dt) && world.get_state(free_body,out) &&
+               near(out.position.x,state.position.x + 3*dt) && near(out.position.y,state.position.y + 6*dt) &&
+               near(out.position.z,state.position.z - 9*dt), "Free motion must advance by exactly dt");
+        state = out;
+    }
+    expect(independent.get_state(falling,out) && out.position.y == 0 && independent.step(1.f/120) &&
+           independent.get_state(falling,out) && near(out.linear_velocity.y,-.1f), "Separate clocks and gravity");
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    expect(!world.step(0) && !world.step(-1) && !world.step(nan) && !world.set_gravity({0,nan,0}) &&
+           !world.set_state(free_body,{}) && !world.get_state(world.invalid,out) &&
+           !world.get_state(0x180000000ULL,out), "Reject invalid state, time and handles");
+    auto bad = box;
+    bad.mass = 0;
+    expect(world.add_box(bad) == world.invalid, "Reject zero mass");
+    bad = box;
+    bad.allowed_dofs = 0;
+    expect(world.add_box(bad) == world.invalid, "Reject locked dynamic body");
+    bad = box;
+    bad.inertia.y = nan;
+    expect(world.add_box(bad) == world.invalid, "Reject invalid inertia");
+    expect(world.remove(free_body) && !world.remove(free_body), "Remove exactly once");
+    auto small = box;
+    small.half_extent = {.005f,.005f,.005f};
+    small.mass = .01f;
+    const auto tiny = world.add_box(small);
+    expect(tiny != world.invalid && world.remove(tiny), "Support small positive principal moments");
+    // Exercise the native BodyID sequence wrap, including the repeated index.
+    for (int i = 0; i < 300; ++i) {
+        const auto id = world.add_box(box);
+        expect(id != world.invalid && !world.get_state(free_body,out) && !world.set_state(free_body,state) &&
+               !world.remove(free_body) && world.remove(id), "Recycling must not revive stale handles");
+    }
+
+    box.allowed_dofs = planar;
+    box.restitution = .5f;
+    const auto impact = [&](int hz, float offset, float inertia) {
+        expect(world.set_gravity({0,-9.81f,0}), "Set gravity for locked axis test");
+        auto moving = box;
+        moving.state.position = {-1.5f,2,offset};
+        moving.state.linear_velocity = {8,1,0};
+        moving.state.angular_velocity = {1,0,1};
+        moving.inertia.y = inertia;
+        moving.ccd = 1;
+        auto target = moving;
+        target.mass = 3;
+        target.state.position = {0,2,0};
+        target.state.linear_velocity = {};
+        const auto a = world.add_box(moving), b = world.add_box(target);
+        NaneRigidBodyState first{}, second{};
+        expect(world.set_state(a,moving.state), "External pose and velocity before contact");
+        const auto locked = [](const NaneRigidBodyState& s) {
+            return s.position.y == 2 && s.linear_velocity.y == 0 && s.angular_velocity.x == 0 &&
+                   s.angular_velocity.z == 0 && s.rotation.x == 0 && s.rotation.z == 0;
+        };
+        for (int i = 0; i < hz / 4; ++i) {
+            expect(world.step(1.f / hz) && world.get_state(a,first) && world.get_state(b,second) &&
+                   locked(first) && locked(second), "No out-of-plane drift during impact");
+        }
+        expect(std::abs(first.linear_velocity.x + 3*second.linear_velocity.x - 8) < .001f &&
+               std::abs(first.linear_velocity.z + 3*second.linear_velocity.z) < .001f,
+               "Unequal masses conserve total momentum");
+        if (offset == 0) {
+            expect(std::abs(first.linear_velocity.x + 1) < .01f && std::abs(second.linear_velocity.x - 3) < .01f,
+                   "Central impact must transfer impulse according to mass and restitution");
+        } else {
+            expect(std::abs(second.angular_velocity.y) > .1f && std::abs(second.rotation.y) > .01f,
+                   "Off-center impact must rotate target about Y");
+        }
+        expect(world.remove(a) && world.remove(b), "Release both bodies after contact");
+        return std::abs(second.angular_velocity.y);
+    };
+    for (int hz : {120,240,480}) {
+        impact(hz,0,0);
+        const float automatic = impact(hz,.7f,0);
+        const float custom = impact(hz,.7f,4);
+        expect(custom < automatic, "Larger local inertia must reduce rotation");
+    }
+    // Only the rotated long axis can reach the incoming body within this interval.
+    const auto slide = [&](float friction) {
+        auto moving = box;
+        moving.allowed_dofs = NANE_DOF_TRANSLATION_X | NANE_DOF_TRANSLATION_Z;
+        moving.state.position.x = -1.3f;
+        moving.state.linear_velocity = {6,0,2};
+        moving.half_extent = {.2f,.4f,.2f};
+        moving.friction = friction;
+        moving.restitution = 0;
+        auto target = moving;
+        target.state = {{}, {0,1,0,1}, {}, {}};
+        target.half_extent = {.1f,.5f,.9f};
+        const auto a = world.add_box(moving), b = world.add_box(target);
+        for (int i = 0; i < 16; ++i) expect(world.step(1.f/240), "Step sliding contact");
+        NaneRigidBodyState result{};
+        expect(world.get_state(b,result) && result.linear_velocity.x > 0 && world.remove(a) && world.remove(b),
+               "Oriented box should contact along its rotated long axis");
+        return result.linear_velocity.z;
+    };
+    expect(near(slide(0),0) && slide(.8f) > .5f, "Friction must transfer tangential momentum");
+    box.ccd = 1;
+    box.half_extent = {.05f,.05f,.05f};
+    box.state.position.x = -1.5f;
+    box.state.linear_velocity.x = 240;
+    const auto fast = world.add_box(box);
+    box.state.position.x = box.state.linear_velocity.x = 0;
+    const auto thin = world.add_box(box);
+    expect(fast != world.invalid && world.step(1.f/120) && world.get_state(thin,out) && out.linear_velocity.x > 0,
+           "Linear cast must catch a box crossing a thinner target in one step");
+}
+
 void test_simulation(NaneServices services) {
+    test_rigid_bodies(services);
     const auto expect = [](bool ok, const char* why) { if (!ok) throw std::runtime_error(why); };
     const auto length = [](NaneVector3 v) { return glm::length(glm::vec3(v.x,v.y,v.z)); };
 
@@ -171,7 +310,7 @@ void test_standard(FramePluginServices& frame, const std::set<std::string>& expe
                 require(has(service.c_str()));
             }
         }
-        require(!s.at || !s.at(s.context, static_cast<uint32_t>(expected.size() + expected.count("jolt") + 2)));
+        require(!s.at || !s.at(s.context, static_cast<uint32_t>(expected.size() + 2 * expected.count("jolt") + 2)));
     }
     require(!fs::exists(project.root / lock_name));
     const auto select = [&](const Json& prefs) {
@@ -212,6 +351,7 @@ void test_standard(FramePluginServices& frame, const std::set<std::string>& expe
     empty.load(project.root, frame, false);
     require(nane_service<NaneVfsV1>(empty.services(),"nane.vfs"));
     require(nane_service<NaneStorageV1>(empty.services(),"nane.storage"));
+    require(!RigidBodyWorld(empty.services()));
 }
 }
 
@@ -261,6 +401,7 @@ int main(int argc, char** argv) try {
         throw std::runtime_error("Invalid plugin graph was accepted");
     };
     require(!PhysicsSimulation(NaneServices{}));
+    require(!RigidBodyWorld(NaneServices{}));
     fixture.add("consumer", argv[2]);
     rejected();
     fixture.add("probe", argv[1]);
@@ -312,6 +453,7 @@ int main(int argc, char** argv) try {
         require(s.find && !s.find(s.context, NANE_PHYSICS_SERVICE, 2, 1) &&
                 !s.find(s.context, NANE_PHYSICS_SERVICE, 1, sizeof(NanePhysicsV1) + 1));
         PhysicsSimulation world(s);
+        require(!RigidBodyWorld(s)); // Legacy provider has only the original physics table.
         const auto body = world.add_ball({1,0,0}, 1, {0,2,0});
         NaneVector3 p{};
         require(world.advance(1.5F) && world.position(body,p) && p.x == 1 && p.y == 3);

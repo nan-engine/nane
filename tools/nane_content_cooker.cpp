@@ -1,4 +1,5 @@
 #include "storage_build.hpp"
+#include "vfs_commands.hpp"
 #include <charconv>
 #include "project_system.hpp"
 #include "project_bindings.hpp"
@@ -16,6 +17,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 #include <algorithm>
@@ -53,6 +55,9 @@ void print_usage(const char* const program_name) {
               << "       --prepare-storage <project> | --inspect-storage <project>\n"
               << "       --migrate-storage <project> --verify-catalog   Migration only, allows pending originals\n"
               << "       --storage-report <project> [--inventory] | --compact-ddc <dev>\n"
+              << "       --remove-dev-packages <project> --dry-run|--apply [--purge-data] [--expect <token>] <entry>...\n"
+              << "           Exact _packages keys relative to assets/. --purge-data zeroes only retired unique blocks.\n"
+              << "       --vfs-json <project>   One vfs.* request on stdin, JSON result on stdout\n"
               << "       --shader-slots <project>\n"
               << "       --apply-storage-patch <game> <update> <base-id> | --rollback-storage-patch <game> <id>\n"
               << "Options:\n"
@@ -267,6 +272,43 @@ int encode_texture(int argc, char* argv[]) {
 } // namespace
 
 int main(int argc, char* argv[]) {
+    const bool vfs=argc==3 && std::string_view(argv[1])=="--vfs-json";
+    if (vfs || (argc>1 && std::string_view(argv[1])=="--remove-dev-packages")) {
+        try {
+            // Avoid both the ANSI code page and filesystem normalization when
+            // selecting an exact logical key for a destructive operation.
+#ifdef _WIN32
+            int count{};
+            std::unique_ptr<wchar_t*,decltype(&LocalFree)> wide(CommandLineToArgvW(GetCommandLineW(),&count),LocalFree);
+            if (!wide || count!=argc) throw std::runtime_error("Cannot decode Dev package arguments");
+            const auto argument=[&](int i){return std::filesystem::path(wide.get()[i]);};
+#else
+            const auto argument=[&](int i){return std::filesystem::path(argv[i]);};
+#endif
+            if (vfs) return nane::vfs_tools::command(std::filesystem::absolute(argument(2)).lexically_normal());
+            const auto text=[&](int i) {
+                const auto value=argument(i).u8string();
+                return std::string(value.begin(),value.end());
+            };
+            const auto mode=argc>3 ? text(3) : "";
+            if (mode!="--dry-run" && mode!="--apply")
+                throw std::runtime_error("Expected <project> --dry-run|--apply [--purge-data] [--expect <token>] <entry>...");
+            nane::DevPackageRemoval options;
+            options.apply=mode=="--apply";
+            std::vector<std::string> entries;
+            for (int i=4;i<argc;++i) {
+                const auto arg=text(i);
+                if (arg=="--purge-data" && !options.purge_data) options.purge_data=true;
+                else if (arg=="--expect" && options.apply && options.expected.empty() && i+1<argc && *argv[i+1])
+                    options.expected=text(++i);
+                else if (arg.starts_with("--")) throw std::runtime_error("Invalid or duplicate option: "+arg);
+                else entries.push_back(arg);
+            }
+            const auto report=nane::remove_dev_packages(argument(2),entries,options);
+            std::cout<<report.dump()<<'\n';
+            return 0;
+        } catch (const std::exception& ex) { std::cerr<<ex.what()<<'\n'; return 1; }
+    }
     if (argc>1 && std::string_view(argv[1])=="--paint-material") {
         if (argc!=5) { print_usage(argv[0]); return 1; }
         try {
@@ -322,6 +364,13 @@ int main(int argc, char* argv[]) {
                     auto& items=report["inventory"]=nlohmann::json::array();
                     for (const auto& [name,e]:view->index().assets)
                         items.push_back({{"path",name},{"kind",e.kind},{"size",e.size},{"dependencies",e.dependencies}});
+                    if (view->index().binary) {
+                        const auto rules=Json::from_msgpack(view->index().rules);
+                        auto& packages=report["packages"]=Json::object();
+                        if (rules.contains("_packages"))
+                            for (const auto& [entry,package]:rules.at("_packages").items())
+                                packages[entry]={{"revision",package.at("revision")},{"member_count",package.at("members").size()}};
+                    }
                 }
             } else {
                 const bool apply=command=="--apply-storage-patch";

@@ -1232,6 +1232,11 @@ void GameOverlayCanvas::clear() noexcept {
     vertices_.clear();
     batches_.clear();
     truncated_ = false;
+    scene_saturation_ = 1.0F;
+}
+
+void GameOverlayCanvas::set_scene_saturation(const float value) noexcept {
+    scene_saturation_ = std::isfinite(value) ? std::clamp(value, 0.F, 1.F) : 1.F;
 }
 
 void GameOverlayCanvas::set_viewport(const float width_px, const float height_px) noexcept {

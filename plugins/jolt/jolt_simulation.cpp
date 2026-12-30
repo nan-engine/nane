@@ -51,6 +51,20 @@ void ensure_registered() {
 JPH::Vec3 vec(glm::vec3 p) { return {p.x, p.y, p.z}; }
 glm::vec3 from(JPH::Vec3 p) { return {p.GetX(), p.GetY(), p.GetZ()}; }
 bool finite(glm::vec3 v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+JPH::Vec3 vector3(NaneVector3 v) { return {v.x, v.y, v.z}; }
+NaneVector3 pack(JPH::Vec3 v) { return {v.GetX(), v.GetY(), v.GetZ()}; }
+
+bool valid_state(const NaneRigidBodyState& state, float max_linear, float max_angular, JPH::Quat& rotation) {
+    const auto q = state.rotation;
+    const JPH::Quat raw(q.x, q.y, q.z, q.w);
+    // Jolt asserts on over-limit initial velocities and clamps subsequent writes.
+    // Reject both consistently before touching the body.
+    if (!std::isnormal(raw.LengthSq()) || !std::isfinite(vector3(state.position).LengthSq()) ||
+        !(vector3(state.linear_velocity).Length() <= max_linear) ||
+        !(vector3(state.angular_velocity).Length() <= max_angular)) return false;
+    rotation = raw.Normalized();
+    return true;
+}
 
 struct World {
     JPH::BroadPhaseLayerInterfaceTable broad{1, 1};
@@ -72,9 +86,19 @@ template<class T> JPH::Ref<T> make_reference() {
 
 struct JoltSimulation::Impl {
     World world{1024};
-    JPH::TempAllocatorImpl scratch{8U * 1024U * 1024U};
+    JPH::TempAllocatorImpl scratch{std::size_t{8} * 1024 * 1024};
     JPH::JobSystemSingleThreaded jobs{JPH::cMaxPhysicsJobs};
     double accumulator = 0;
+    // Jolt recycles its eight-bit sequence number. Keep a wider generation in
+    // the body itself to reject stale handles even after repeated slot reuse.
+    std::uint32_t next_generation = 1;
+    const JPH::Body* lookup(std::uint64_t id) const {
+        const auto raw = static_cast<std::uint32_t>(id);
+        const auto generation = id >> 32;
+        if (!generation || (raw & JPH::BodyID::cBroadPhaseBit)) return nullptr;
+        const auto* body = world.system.GetBodyLockInterfaceNoLock().TryGetBody(JPH::BodyID(raw));
+        return body && body->GetUserData() == generation ? body : nullptr;
+    }
 };
 
 JoltSimulation::JoltSimulation() { ensure_registered(); impl_ = std::make_unique<Impl>(); }
@@ -136,12 +160,106 @@ bool JoltSimulation::launch(Body id, glm::vec3 p, glm::vec3 velocity) {
 
 bool JoltSimulation::advance(float seconds) {
     if (!(seconds >= 0) || !std::isfinite(seconds)) return false;
-    constexpr double step = 1.0 / 120.0;
-    impl_->accumulator = std::min(impl_->accumulator + seconds, 8 * step);
-    while (impl_->accumulator >= step) {
-        impl_->accumulator -= step;
-        if (impl_->world.system.Update(static_cast<float>(step), 1, &impl_->scratch, &impl_->jobs) != JPH::EPhysicsUpdateError::None) return false;
+    constexpr double fixed_step = 1.0 / 120.0;
+    impl_->accumulator = std::min(impl_->accumulator + seconds, 8 * fixed_step);
+    while (impl_->accumulator >= fixed_step) {
+        impl_->accumulator -= fixed_step;
+        if (!step(static_cast<float>(fixed_step))) return false;
     }
+    return true;
+}
+
+bool JoltSimulation::step(float seconds) {
+    return seconds > 0 && std::isnormal(seconds) &&
+        impl_->world.system.Update(seconds, 1, &impl_->scratch, &impl_->jobs) == JPH::EPhysicsUpdateError::None;
+}
+
+bool JoltSimulation::set_gravity(NaneVector3 acceleration) {
+    const auto gravity = vector3(acceleration);
+    if (!std::isfinite(gravity.LengthSq())) return false;
+    impl_->world.system.SetGravity(gravity);
+    return true;
+}
+
+std::uint64_t JoltSimulation::add_box(const NaneDynamicBox& box) {
+    static_assert(NANE_DOF_TRANSLATION_X == unsigned(JPH::EAllowedDOFs::TranslationX) &&
+                  NANE_DOF_TRANSLATION_Y == unsigned(JPH::EAllowedDOFs::TranslationY) &&
+                  NANE_DOF_TRANSLATION_Z == unsigned(JPH::EAllowedDOFs::TranslationZ) &&
+                  NANE_DOF_ROTATION_X == unsigned(JPH::EAllowedDOFs::RotationX) &&
+                  NANE_DOF_ROTATION_Y == unsigned(JPH::EAllowedDOFs::RotationY) &&
+                  NANE_DOF_ROTATION_Z == unsigned(JPH::EAllowedDOFs::RotationZ));
+    const auto half = vector3(box.half_extent);
+    if (impl_->next_generation == 0 || !box.allowed_dofs || box.allowed_dofs > NANE_DOF_ALL ||
+        !(half.ReduceMin() > 0) || !std::isfinite(half.LengthSq()) ||
+        !(box.mass > 0) || !std::isnormal(box.mass) ||
+        !(box.friction >= 0) || !std::isfinite(box.friction * box.friction) ||
+        !(box.restitution >= 0 && box.restitution <= 1)) return UINT64_MAX;
+
+    JPH::BoxShapeSettings shape(half, 0);
+    shape.SetEmbedded();
+    JPH::BodyCreationSettings body(&shape, vector3(box.state.position), JPH::Quat::sIdentity(),
+                                   JPH::EMotionType::Dynamic, 0);
+    if (!valid_state(box.state, body.mMaxLinearVelocity, body.mMaxAngularVelocity, body.mRotation)) return UINT64_MAX;
+    body.mLinearVelocity = vector3(box.state.linear_velocity);
+    body.mAngularVelocity = vector3(box.state.angular_velocity);
+    body.mAllowedDOFs = static_cast<JPH::EAllowedDOFs>(box.allowed_dofs);
+    body.mFriction = box.friction;
+    body.mRestitution = box.restitution;
+    body.mMotionQuality = box.ccd ? JPH::EMotionQuality::LinearCast : JPH::EMotionQuality::Discrete;
+    body.mLinearDamping = body.mAngularDamping = 0;
+    body.mAllowSleeping = false;
+    body.mOverrideMassProperties = JPH::EOverrideMassProperties::MassAndInertiaProvided;
+    body.mMassPropertiesOverride.mMass = box.mass;
+    const auto moment = [mass = box.mass](float override_value, float a, float b) {
+        return override_value != 0 ? override_value : (a * a + b * b) * (mass / 3.0f);
+    };
+    const JPH::Vec3 inertia(moment(box.inertia.x, half.GetY(), half.GetZ()),
+                            moment(box.inertia.y, half.GetX(), half.GetZ()),
+                            moment(box.inertia.z, half.GetX(), half.GetY()));
+    if (!std::isfinite(inertia.LengthSq()) ||
+        !(inertia.ReduceMin() > 0) || !std::isnormal(inertia.ReduceMin())) return UINT64_MAX;
+    // Jolt's eigensolver substitutes a sphere for small tensors. The box axes
+    // are already principal axes, so set the exact diagonal before activation.
+    body.mMassPropertiesOverride.mInertia = JPH::Mat44::sIdentity();
+    body.mUserData = impl_->next_generation;
+    auto& api = impl_->world.system.GetBodyInterface();
+    auto* created = api.CreateBody(body); // observer, owned by the world's body manager
+    if (!created) return UINT64_MAX;
+    if (box.allowed_dofs & (NANE_DOF_ROTATION_X | NANE_DOF_ROTATION_Y | NANE_DOF_ROTATION_Z))
+        created->GetMotionProperties()->SetInverseInertia(inertia.Reciprocal(), JPH::Quat::sIdentity());
+    const auto id = created->GetID();
+    api.AddBody(id, JPH::EActivation::Activate);
+    ++impl_->next_generation;
+    return (body.mUserData << 32) | id.GetIndexAndSequenceNumber();
+}
+
+bool JoltSimulation::remove(std::uint64_t id) {
+    const auto* body = impl_->lookup(id);
+    if (!body) return false;
+    const auto key = body->GetID();
+    auto& api = impl_->world.system.GetBodyInterface();
+    api.RemoveBody(key);
+    api.DestroyBody(key);
+    return true;
+}
+
+bool JoltSimulation::set_state(std::uint64_t id, const NaneRigidBodyState& state) {
+    const auto* body = impl_->lookup(id);
+    if (!body) return false;
+    const auto& motion = *body->GetMotionProperties();
+    JPH::Quat rotation;
+    if (!valid_state(state, motion.GetMaxLinearVelocity(), motion.GetMaxAngularVelocity(), rotation)) return false;
+    impl_->world.system.GetBodyInterface().SetPositionRotationAndVelocity(body->GetID(), vector3(state.position),
+        rotation, vector3(state.linear_velocity), vector3(state.angular_velocity));
+    return true;
+}
+
+bool JoltSimulation::get_state(std::uint64_t id, NaneRigidBodyState& state) const {
+    const auto* body = impl_->lookup(id);
+    if (!body) return false;
+    const auto q = body->GetRotation();
+    state = {pack(body->GetPosition()), {q.GetX(), q.GetY(), q.GetZ(), q.GetW()},
+             pack(body->GetLinearVelocity()), pack(body->GetAngularVelocity())};
     return true;
 }
 

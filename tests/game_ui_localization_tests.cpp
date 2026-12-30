@@ -1,6 +1,8 @@
 #include "cli_options.hpp"
 #include "editor_scene_tools.hpp"
 #include "fly_camera.hpp"
+#include "game_module_loader.hpp"
+#include "game_mouse_capture.hpp"
 #include "game_overlay.hpp"
 #include "game_ui_runtime.hpp"
 #include "gameplay_framework.hpp"
@@ -495,6 +497,445 @@ void test_ui_marker_scene_prefab_duplicate_and_shipping() {
     REQUIRE(!std::filesystem::exists(ship_fail));
 }
 
+void test_project_menu_layout_and_navigation() {
+    using namespace nane;
+    struct Probe {
+        bool decline = false;
+        bool invalid_track = false;
+        float lod = 3.F;
+        int draws = 0;
+        int new_games = 0;
+        int restarts = 0;
+        bool dragging = false;
+    } probe;
+    GameUiRuntime ui;
+    ui.set_host_callbacks({
+        .user_data = &probe,
+        .query_host_state = [](void* data, GameUiHostState& host) noexcept {
+            host.cluster_lod = true;
+            host.lod_error_pixels = static_cast<Probe*>(data)->lod;
+            host.shadow_resolution = 1024U;
+            host.exposure_ev = 0.25F;
+        },
+        .set_lod_error_pixels = [](void* data, float lod) noexcept { static_cast<Probe*>(data)->lod = lod; },
+        .on_new_game = [](void* data) noexcept { ++static_cast<Probe*>(data)->new_games; },
+        .on_restart_game = [](void* data) noexcept { ++static_cast<Probe*>(data)->restarts; },
+    });
+    ui.configure({.start_in_main_menu = true});
+    LocalizationSystem loc;
+    loc.set_entry("en", "ui.menu.new_game", "Start here");
+    loc.set_entry("en", "ui.settings.tab.controls", "Bindings");
+    InputActionSystem input;
+    input.set_hardware_polling_enabled(false);
+    std::vector<ProjectInputAction> actions;
+    std::vector<std::string> menu;
+    for (int i = 0; i < 20; ++i) {
+        menu.push_back("test." + std::to_string(i));
+        actions.push_back({.id = menu.back(), .label = "Action " + std::to_string(i)});
+    }
+    std::string error;
+    REQUIRE_MSG(input.configure_actions(std::move(actions), menu, error), error);
+    input.set_context(InputContext::ui);
+    GameUiUpdateInput in{.delta_seconds = .02F, .viewport_extent = {1920U, 1080U},
+                         .input_actions = &input, .localization = &loc};
+    GameOverlayCanvas canvas;
+    canvas.set_viewport(1920.F, 1080.F);
+    const auto render = [&] {
+        canvas.clear();
+        ui.render(canvas, in);
+        return canvas.vertex_count();
+    };
+    const auto pointer = [&](float x, float y, bool press = true, bool hold = false) {
+        in.mouse_pos_px = {x, y};
+        in.mouse_left_pressed = press;
+        in.mouse_left_down = press || hold;
+        input.begin_frame(in.delta_seconds);
+        ui.update(in);
+    };
+    const auto tap = [&](InputKey key) {
+        input.pulse_key(key);
+        pointer(in.mouse_pos_px.x, in.mouse_pos_px.y, false);
+    };
+    const auto stock_count = render();
+    REQUIRE(stock_count > 6U);
+    const GameUiMenuCallbacks callbacks{
+        .user_data = &probe,
+        .layout = [](void* data, const GameUiMenuView& view, GameUiMenuLayout& out) noexcept {
+            const auto& state = *static_cast<Probe*>(data);
+            out.panel = {{10, 10}, {280, 600}};
+            for (std::size_t i = 0; i < view.tabs.size(); ++i) {
+                const float x = 20.F + 60.F * static_cast<float>(i);
+                out.tabs[i] = {{x, 20}, {x + 50, 50}};
+            }
+            for (std::size_t i = 0; i < view.rows.size(); ++i) {
+                const float y = 80.F + 25.F * static_cast<float>(i);
+                out.rows[i] = {{20, y}, {250, y + 20}};
+                if (view.rows[i].slider_fraction)
+                    out.sliders[i] = {{340, y}, {state.invalid_track ? 340.F : 540.F, y + 20}};
+            }
+            return !state.decline;
+        },
+        .draw = [](void* data, const GameUiMenuView& view, const GameUiMenuLayout& layout,
+                   GameOverlayCanvas& target) noexcept {
+            auto& state = *static_cast<Probe*>(data);
+            ++state.draws;
+            state.dragging = view.mouse_left_down && view.dragging_slider_row == 8U;
+            REQUIRE(target.vertex_count() == 0U);
+            REQUIRE(view.viewport_px == glm::vec2(1920, 1080) && view.scaler.viewport() == view.viewport_px);
+            REQUIRE(view.localization && !view.hint.empty() && !view.title.empty());
+            REQUIRE(view.page_count >= 1U && view.page_index < view.page_count);
+            REQUIRE(view.first_row + view.rows.size() <= view.row_count);
+            for (std::size_t i = 0; i < view.rows.size(); ++i) {
+                const auto& row = view.rows[i];
+                REQUIRE(row.index == view.first_row + i);
+                REQUIRE(row.selected == (view.selected_index == row.index));
+                REQUIRE(!row.id.empty() && !row.label.empty());
+                if (row.selected) {
+                    const auto& rect = layout.rows[i];
+                    target.draw_rect(rect.min, rect.max, 0xFF457382U);
+                }
+                if (row.id == "ui.menu.new_game") REQUIRE(row.label == "Start here");
+                if (row.id == "ui.settings.shadow_res") REQUIRE(row.value == "1024");
+                if (row.id == "ui.settings.exposure") REQUIRE(row.value == "+0.25 EV");
+                if (row.id == "ui.settings.lod_reduction") {
+                    REQUIRE(view.host_state.lod_error_pixels == state.lod);
+                    REQUIRE(row.slider_fraction && close_to(*row.slider_fraction,
+                        (state.lod - min_lod_error_pixels) / (max_lod_error_pixels - min_lod_error_pixels)));
+                }
+                if (row.id == "test.19") {
+                    REQUIRE(row.index == 22U && row.label == "Action 19" && view.page_index == 1U);
+                    if (view.awaiting_rebind)
+                        REQUIRE(row.selected && row.value == view.localization->get("ui.settings.press_key_prompt"));
+                }
+            }
+            if (view.screen == GameUiScreen::settings) {
+                REQUIRE(view.tabs.size() == 4U && view.tabs[2] == "Bindings");
+                if (view.settings_tab == GameUiSettingsTab::controls)
+                    REQUIRE(view.page_count == 2U && view.row_count == 25U);
+            } else {
+                REQUIRE(view.tabs.empty());
+                if (view.screen == GameUiScreen::main_menu)
+                    REQUIRE(view.rows.front().id == (view.has_started_gameplay ? "ui.menu.continue" : "ui.menu.new_game"));
+            }
+        },
+    };
+    ui.set_menu_callbacks({&probe, callbacks.layout, nullptr});
+    REQUIRE(render() == stock_count);
+    ui.set_menu_callbacks(callbacks);
+    probe.decline = true;
+    REQUIRE(render() == stock_count && probe.draws == 0);
+    pointer(50, 115);
+    REQUIRE(ui.screen() == GameUiScreen::main_menu);
+    pointer(960, 485); // Stock Settings button.
+    REQUIRE(ui.screen() == GameUiScreen::settings);
+    tap(InputKey::escape);
+    probe.decline = false;
+    pointer(960, 485);
+    REQUIRE(ui.screen() == GameUiScreen::main_menu && render() == 6U && probe.draws == 1);
+    pointer(50, 115, false);
+    REQUIRE(ui.selected_index() == 1U && render() == 6U);
+    REQUIRE(canvas.vertices().front().pos_px == glm::vec2(20, 105));
+    tap(InputKey::down);
+    pointer(50, 115, false);
+    REQUIRE(ui.selected_index() == 2U);
+    GamepadState gp{};
+    gp.connected = true;
+    gp.buttons_mask = gamepad_button_bit(GamepadButton::dpad_up);
+    input.set_synthetic_gamepad(gp);
+    pointer(50, 115, false);
+    REQUIRE(ui.selected_index() == 1U);
+    input.set_synthetic_gamepad(std::nullopt);
+    pointer(50, 115);
+    REQUIRE(ui.screen() == GameUiScreen::settings && render() == 6U);
+    pointer(1100, 632);
+    pointer(541, 290);
+    REQUIRE(probe.lod == 3.F);
+    probe.invalid_track = true;
+    pointer(340, 290);
+    REQUIRE(probe.lod == 3.F);
+    probe.invalid_track = false;
+    pointer(440, 290, false);
+    REQUIRE(ui.selected_index() == 8U && probe.lod == 3.F);
+    pointer(440, 290);
+    REQUIRE(ui.selected_index() == 8U && probe.lod > 3.F && probe.lod < 5.F && render() == 6U);
+    REQUIRE(probe.dragging);
+    pointer(620, 480, false, true);
+    REQUIRE(probe.lod == max_lod_error_pixels);
+    pointer(0, 0, false);
+    REQUIRE(render() == 6U && !probe.dragging);
+    pointer(80, 30);
+    REQUIRE(ui.settings_tab() == GameUiSettingsTab::audio && render() == 6U);
+    pointer(140, 30);
+    REQUIRE(ui.settings_tab() == GameUiSettingsTab::controls && render() == 6U);
+    input.add_mouse_wheel({0, -1});
+    pointer(960, 485, false);
+    REQUIRE(ui.selected_index() == 0U);
+    input.add_mouse_wheel({0, -1});
+    pointer(15, 510, false);
+    REQUIRE(ui.selected_index() == GameUiMenuLayout::rows_per_page && render() == 6U);
+    pointer(245, 290);
+    REQUIRE(ui.awaiting_rebind() && ui.selected_index() == 22U && render() == 6U);
+    tap(InputKey::j);
+    REQUIRE(!ui.awaiting_rebind() && input.binding("test.19").primary_key == InputKey::j);
+    pointer(245, 340); // Back on the last page, right edge of the row.
+    REQUIRE(ui.screen() == GameUiScreen::main_menu);
+    pointer(50, 90);
+    REQUIRE(probe.new_games == 1 && !ui.blocks_gameplay_simulation() && !ui.wants_mouse_cursor());
+    const auto draws = probe.draws;
+    render();
+    REQUIRE(probe.draws == draws);
+    tap(InputKey::escape);
+    REQUIRE(ui.screen() == GameUiScreen::pause_menu && ui.wants_mouse_cursor() && render() == 6U);
+    pointer(50, 140);
+    REQUIRE(ui.screen() == GameUiScreen::settings);
+    tap(InputKey::escape);
+    REQUIRE(ui.screen() == GameUiScreen::pause_menu);
+    pointer(50, 115);
+    REQUIRE(probe.restarts == 1 && ui.screen() == GameUiScreen::in_game);
+    ui.open_screen(GameUiScreen::main_menu);
+    REQUIRE(render() == 6U);
+    ui.set_menu_callbacks({});
+    REQUIRE(render() > 6U);
+
+    // A list alone also gets keyboard selection with a stationary pointer.
+    static constexpr GameUiMenuItem items[]{
+        {"ui.pause.resume", GameUiMenuAction::resume},
+        {"ui.pause.settings", GameUiMenuAction::settings}};
+    ui.set_menu_callbacks({.pause_items = items});
+    ui.open_screen(GameUiScreen::pause_menu);
+    pointer(960, 430, false);
+    REQUIRE(ui.selected_index() == 0U && render() > 6U);
+    tap(InputKey::down);
+    tap(InputKey::enter);
+    REQUIRE(ui.screen() == GameUiScreen::settings);
+    ui.set_menu_callbacks({});
+}
+
+void test_game_mouse_capture() {
+    using namespace nane;
+    GameUiRuntime ui;
+    GameMouseCapture player{true};
+    bool captured = false;
+    const auto sync = [&](bool restarting = false) {
+        captured = player.target(captured, ui.wants_mouse_cursor(), restarting);
+        return captured;
+    };
+    InputActionSystem input;
+    input.set_hardware_polling_enabled(false);
+    const auto escape = [&] {
+        input.set_context(ui.wants_mouse_cursor() ? InputContext::ui : InputContext::gameplay);
+        input.set_key_down(InputKey::escape, true);
+        input.set_key_down(InputKey::escape, false);
+        input.begin_frame(.02F);
+        ui.update({.delta_seconds = .02F, .input_actions = &input});
+        return sync();
+    };
+
+    ui.open_screen(GameUiScreen::main_menu);
+    REQUIRE(!sync());
+    ui.perform_menu_action(GameUiMenuAction::new_game);
+    REQUIRE(!sync(true));
+    REQUIRE(!sync(true));
+    ui.reset_session_state();
+    REQUIRE(sync());
+    REQUIRE(!escape());
+    REQUIRE(escape());
+    REQUIRE(!escape());
+    ui.perform_menu_action(GameUiMenuAction::settings);
+    REQUIRE(!sync());
+    REQUIRE(!escape());
+    REQUIRE(ui.screen() == GameUiScreen::pause_menu);
+    input.begin_frame(.02F);
+    ui.update({.delta_seconds = .02F, .viewport_extent = {1920U, 1080U},
+               .mouse_pos_px = {960.F, 430.F}, .mouse_left_pressed = true,
+               .mouse_left_down = true, .input_actions = &input});
+    REQUIRE(sync());
+    ui.open_screen(GameUiScreen::main_menu);
+    REQUIRE(!sync());
+    ui.perform_menu_action(GameUiMenuAction::resume);
+    REQUIRE(sync());
+
+    ui.open_screen(GameUiScreen::pause_menu);
+    REQUIRE(!sync());
+    player.focus_lost();
+    ui.open_screen(GameUiScreen::in_game);
+    REQUIRE(!sync());
+    REQUIRE(!sync());
+    // An already free pointer must stay free on the next menu round trip.
+    ui.open_screen(GameUiScreen::pause_menu);
+    REQUIRE(!sync());
+    ui.perform_menu_action(GameUiMenuAction::resume);
+    REQUIRE(!sync());
+
+    GameMouseCapture mcp{false};
+    REQUIRE(!mcp.target(false, false, false));
+    REQUIRE(!mcp.target(true, true, false));
+    REQUIRE(!mcp.target(false, false, false));
+    REQUIRE(!mcp.target(false, false, true));
+    REQUIRE(!mcp.target(false, false, false));
+}
+
+void test_project_menu_input_and_items() {
+    using namespace nane;
+    using Action = GameUiMenuAction;
+    static constexpr GameUiMenuItem pause[]{
+        {"resume", Action::resume}, {"test.details", Action::custom},
+        {"settings", Action::settings}, {"main", Action::main_menu}};
+    static constexpr GameUiMenuItem main[]{{"test.start", Action::new_game}, {"test.exit", Action::quit}};
+    struct Probe {
+        int input_calls{}, simulation_steps{}, activated{}, restarts{}, starts{}, quits{};
+        bool details = false;
+        float saturation = 1.F;
+    } state;
+    GameplaySession session;
+    auto& ui = session.game_ui();
+    session.configure_game_ui({.auto_pause_enabled = false, .show_default_hud = false});
+    session.set_extension_callbacks({
+        .user_data = &state,
+        .on_input_ai = [](void* data, GameplaySession&, GameplayUpdateContext&) noexcept {
+            ++static_cast<Probe*>(data)->simulation_steps;
+        }});
+    ui.set_host_callbacks({
+        .user_data = &state,
+        .on_new_game = [](void* p) noexcept { ++static_cast<Probe*>(p)->starts; },
+        .on_restart_game = [](void* p) noexcept { ++static_cast<Probe*>(p)->restarts; },
+        .on_quit_requested = [](void* p) noexcept { ++static_cast<Probe*>(p)->quits; }});
+    ui.set_menu_callbacks({
+        .user_data = &state,
+        .layout = [](void*, const GameUiMenuView& view, GameUiMenuLayout& out) noexcept {
+            if (view.screen == GameUiScreen::settings) return false;
+            for (std::size_t i = 0; i < view.rows.size(); ++i) {
+                const float y = 30.F * static_cast<float>(i);
+                out.rows[i] = {{0, y}, {100, y + 25}};
+            }
+            return true;
+        },
+        .draw = [](void*, const GameUiMenuView& view, const GameUiMenuLayout&, GameOverlayCanvas& canvas) noexcept {
+            if (view.screen == GameUiScreen::pause_menu) {
+                REQUIRE(view.row_count == 4U && view.rows.size() == 4U);
+                REQUIRE(view.rows[1].id == "test.details" && view.rows[1].label == "More");
+            } else {
+                REQUIRE(view.screen == GameUiScreen::main_menu && view.row_count == 2U);
+            }
+            canvas.set_scene_saturation(0.F);
+            canvas.draw_rect({0, 0}, {100, 25}, 0xFF0000FFU);
+        },
+        .input = [](void* data, GameUiRuntime& runtime, const GameUiUpdateInput& in) noexcept {
+            auto& s = *static_cast<Probe*>(data);
+            ++s.input_calls;
+            const auto& actions = *in.input_actions;
+            if (runtime.screen() == GameUiScreen::in_game) {
+                if (actions.action_pressed(InputAction::pause)) {
+                    runtime.open_screen(GameUiScreen::pause_menu);
+                    return true;
+                }
+                return actions.key_pressed(InputKey::j);
+            }
+            if (!s.details) return false;
+            REQUIRE(runtime.blocks_gameplay_simulation());
+            if (actions.action_pressed(InputAction::ui_cancel)) {
+                REQUIRE(actions.key_pressed(InputKey::escape));
+                s.details = false;
+            } else {
+                REQUIRE(in.mouse_pos_px == glm::vec2(10, 5) && in.mouse_left_pressed && in.mouse_left_down);
+                REQUIRE(in.mouse_wheel == glm::vec2(1, -2));
+                REQUIRE(actions.key_pressed(InputKey::mouse_right) && actions.key_down(InputKey::mouse_right));
+            }
+            return true;
+        },
+        .main_items = main,
+        .pause_items = pause,
+        .activate = [](void* p, GameUiRuntime& runtime, std::string_view id) noexcept {
+            auto& s = *static_cast<Probe*>(p);
+            REQUIRE(runtime.screen() == GameUiScreen::pause_menu && id == "test.details");
+            ++s.activated;
+            s.details = true;
+        }});
+    REQUIRE(ui.handles_escape_key());
+    SceneDocument scene;
+    std::vector<SceneGpuInstance> cubes;
+    std::vector<SceneModelInstance> models;
+    std::vector<ScenePunctualLight> lights;
+    FlyCamera camera;
+    InputActionSystem input;
+    input.set_hardware_polling_enabled(false);
+    GameplayRendererBridge bridge{
+        .context = &state,
+        .submit_overlay_vertices = [](void* data, std::span<const GameUiVertex>,
+                                      std::span<const GameUiBatch>, float value) {
+            static_cast<Probe*>(data)->saturation = value;
+        }};
+    std::string error;
+    REQUIRE_MSG(session.start(scene, scene.build_render_view(cubes, models, lights),
+                              FlyCamera{}, camera, error, &bridge, nullptr, &input), error);
+    session.localization().set_entry("en", "test.details", "More");
+    const auto tick = [&](InputKey key = InputKey::none, glm::vec2 mouse = {-1, -1}) {
+        if (key != InputKey::none) input.pulse_key(key);
+        const bool click = mouse.x >= 0.F;
+        input.set_key_down(InputKey::mouse_left, click);
+        input.begin_frame(.02F);
+        REQUIRE(session.update({.mouse_pos_px = mouse, .mouse_left_down = click,
+                                .mouse_left_pressed = input.key_pressed(InputKey::mouse_left),
+                                .mouse_wheel = input.mouse_wheel()}, .02F, scene, bridge, camera, nullptr, &input));
+    };
+    tick(InputKey::j);
+    REQUIRE(state.simulation_steps == 0 && ui.screen() == GameUiScreen::in_game);
+    tick(InputKey::escape);
+    REQUIRE(input.context() == InputContext::ui && state.saturation == 0.F);
+    tick(InputKey::down);
+    tick(InputKey::enter);
+    REQUIRE(state.details && state.activated == 1 && state.restarts == 0);
+    input.set_key_down(InputKey::mouse_right, true);
+    input.add_mouse_wheel({1, -2});
+    tick(InputKey::none, {10, 5}); // Consumed above the Resume rectangle.
+    input.set_key_down(InputKey::mouse_right, false);
+    tick(InputKey::escape);
+    REQUIRE(!state.details && ui.screen() == GameUiScreen::pause_menu && ui.selected_index() == 1U);
+    tick(InputKey::none, {10, 35});
+    REQUIRE(state.details && state.activated == 2 && state.restarts == 0);
+    tick(InputKey::escape);
+    tick(InputKey::none, {10, 65});
+    REQUIRE(ui.screen() == GameUiScreen::settings && state.saturation == 1.F);
+    tick(InputKey::escape);
+    REQUIRE(ui.screen() == GameUiScreen::pause_menu);
+    tick(InputKey::up);
+    tick(InputKey::enter);
+    REQUIRE(ui.screen() == GameUiScreen::main_menu);
+    tick(InputKey::down);
+    tick(InputKey::enter);
+    REQUIRE(state.quits == 1);
+    tick(InputKey::none, {10, 5});
+    REQUIRE(state.starts == 1 && state.simulation_steps == 0 && state.input_calls == 15);
+    REQUIRE(input.context() == InputContext::gameplay && !input.key_down(InputKey::mouse_left));
+    REQUIRE(state.saturation == 1.F);
+    tick();
+    REQUIRE(state.simulation_steps == 1);
+    tick(InputKey::escape);
+    input.set_synthetic_gamepad(GamepadState{.buttons_mask = gamepad_button_bit(GamepadButton::south), .connected = true});
+    tick();
+    REQUIRE(ui.screen() == GameUiScreen::in_game && state.simulation_steps == 1);
+    tick();
+    REQUIRE(!input.action_down(InputAction::jump) && state.simulation_steps == 2);
+    input.set_synthetic_gamepad(std::nullopt);
+    tick();
+    input.set_synthetic_gamepad(GamepadState{.buttons_mask = gamepad_button_bit(GamepadButton::south), .connected = true});
+    tick();
+    REQUIRE(input.action_pressed(InputAction::jump));
+    input.set_synthetic_gamepad(std::nullopt);
+    tick();
+    LoadedGameModule{}.unload(&session);
+    REQUIRE(!ui.handles_escape_key());
+    const auto calls = state.input_calls;
+    ui.open_screen(GameUiScreen::pause_menu);
+    input.set_context(InputContext::ui); // The host switches before polling a manually opened screen.
+    tick(InputKey::down);
+    REQUIRE(ui.selected_index() == 1U);
+    tick(InputKey::enter);
+    REQUIRE(state.input_calls == calls && state.restarts == 1 && state.activated == 2);
+    session.stop(nullptr, &bridge);
+    REQUIRE(state.saturation == 1.F);
+}
+
 void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
     // CLI flags --main-menu and --locale
     const std::array<const char*, 4U> argv{{
@@ -928,6 +1369,35 @@ void test_cli_dialogue_behavior_runtime_mcp_and_compatibility() {
     REQUIRE(!custom_session.game_ui().config().auto_pause_enabled);
     REQUIRE(!custom_session.game_ui().config().show_default_hud);
     custom_session.stop();
+
+    // Configuration survives start/reset, and menus render even though the
+    // simulation and ordinary HUD callback are skipped. Unload detaches the DLL.
+    int menu_draws = 0;
+    custom_session.configure_game_ui({.start_in_main_menu = true});
+    custom_session.game_ui().set_menu_callbacks({
+        &menu_draws,
+        [](void*, const nane::GameUiMenuView&, nane::GameUiMenuLayout& layout) noexcept {
+            layout.rows[0] = {{4, 8}, {128, 60}};
+            return true;
+        },
+        [](void* data, const nane::GameUiMenuView& menu, const nane::GameUiMenuLayout& layout,
+           nane::GameOverlayCanvas& target) noexcept {
+            ++*static_cast<int*>(data);
+            REQUIRE(menu.screen == nane::GameUiScreen::main_menu && menu.localization);
+            REQUIRE(menu.viewport_px.x == target.viewport_width());
+            const auto& rect = layout.rows[0];
+            target.draw_rect(rect.min, rect.max, 0xFFFFFFFFU);
+        }});
+    REQUIRE_MSG(custom_session.start(scene, scene.build_render_view(cubes, models, lights),
+                                     startup_cam, output_cam, error), error);
+    input.begin_frame(.02F);
+    REQUIRE(custom_session.update_headless({}, .02F, scene, output_cam, {}, {}, {1234, 720}, nullptr, &input));
+    REQUIRE(input.context() == nane::InputContext::ui && custom_session.game_ui().blocks_gameplay_simulation());
+    REQUIRE(menu_draws == 1 && custom_session.overlay_canvas().vertex_count() == 6U);
+    nane::LoadedGameModule{}.unload(&custom_session);
+    REQUIRE(custom_session.update_headless({}, .02F, scene, output_cam));
+    REQUIRE(menu_draws == 1 && custom_session.overlay_canvas().vertex_count() > 6U);
+    custom_session.stop();
 }
 
 } // namespace
@@ -938,6 +1408,9 @@ int main() {
     test_ui_scaler_anchors_and_world_projection();
     test_localization_system();
     test_ui_marker_scene_prefab_duplicate_and_shipping();
+    test_project_menu_layout_and_navigation();
+    test_game_mouse_capture();
+    test_project_menu_input_and_items();
     test_cli_dialogue_behavior_runtime_mcp_and_compatibility();
     if (g_failures != 0) {
         std::cerr << g_failures << " test check(s) failed.\n";

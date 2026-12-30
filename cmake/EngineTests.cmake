@@ -218,6 +218,9 @@ if(TARGET nane_editor)
         set_target_properties(nane_storage_tests PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
         nane_apply_cxx_warning_flags(nane_storage_tests)
         add_dependencies(nane_storage_tests nane_headless)
+        if(WIN32)
+            add_dependencies(nane_storage_tests nane_content_cooker)
+        endif()
         add_test(NAME nane_storage_tests COMMAND nane_storage_tests)
     endif()
     add_executable(nane_project_tests tests/project_tests.cpp)
@@ -411,6 +414,9 @@ if(WIN32 AND TARGET nane_editor)
             add_test(NAME nane_dev_model_switch COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_model_switch.py" "$<TARGET_FILE:nane>")
             set_tests_properties(nane_dev_model_switch PROPERTIES TIMEOUT 120)
+            add_test(NAME nane_dev_material_bindings COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_material_bindings.py" "$<TARGET_FILE:nane>")
+            set_tests_properties(nane_dev_material_bindings PROPERTIES TIMEOUT 180)
         endif()
         if(TARGET nane_content_cooker AND TARGET nane_asset_lod_cooker AND TARGET nane_headless)
             add_test(NAME nane_dev_asset_tree COMMAND "${Python3_EXECUTABLE}" -B
@@ -422,6 +428,10 @@ if(WIN32 AND TARGET nane_editor)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_scene_save.py"
                 "$<TARGET_FILE:nane_editor>" "$<TARGET_FILE:nane_content_cooker>")
             set_tests_properties(nane_editor_scene_save PROPERTIES TIMEOUT 120)
+            add_test(NAME nane_dev_vfs_mcp COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_vfs_mcp.py"
+                "$<TARGET_FILE:nane_editor>" "$<TARGET_FILE:nane_content_cooker>")
+            set_tests_properties(nane_dev_vfs_mcp PROPERTIES TIMEOUT 180)
         endif()
         find_program(NANE_TEST_GLSLANG glslangValidator HINTS "$ENV{VULKAN_SDK}/Bin")
         find_program(NANE_TEST_SPIRV_VAL spirv-val HINTS "$ENV{VULKAN_SDK}/Bin")

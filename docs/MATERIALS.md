@@ -23,6 +23,12 @@ Choose `standard` for direct and environment lighting, `unlit` for linear base c
 
 Base-color and emissive maps use sRGB decoding. Normal maps use a linear view with the model tangent basis. Cooked FBX/OBJ geometry preserves the original UVs. Published model manifests retain per-submesh material assignments. See [Emission](MATERIAL_EMISSION.md) for emissive texture factors and exposure.
 
+## Material residency
+
+Runtime MCP exposes `render.resident_models` and `render.material_bindings` in `debug.get_state`. These count resident model entries (including retained LOD predecessors) and unique immutable bindings since the last asset cache reset. Repeated instances can share both. The renderer resolves the five sampled textures and compares all six vectors of shader constants before sharing a binding. Color, roughness, other instance data and the submesh's material path stay independent.
+
+The Vulkan pools grow automatically at asset publication. The material capacity follows the scene record limit, device storage-buffer range and 24-bit static draw offset. Mesh and texture byte budgets still apply. Existing mip feedback shaders track the first 4096 bindings. When a visible binding falls outside that range, streaming requests its full texture detail and the diagnostic trace leaves unobserved mip samples unconfirmed.
+
 ## Silhouette parallax occlusion mapping
 
 Set a linear `textures.displacement` map and enable **Silhouette Parallax Occlusion Mapping (SPOM)** in the material editor. The red channel runs from the deepest point at 0 to the highest point at 1. A cooked brick material can use these fields.

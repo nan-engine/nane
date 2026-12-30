@@ -1,4 +1,5 @@
 #include "runtime_assets.hpp"
+#include "scene_io.hpp"
 #include "storage_build.hpp"
 #include "local_storage.hpp"
 
@@ -25,7 +26,14 @@ struct Watch final : DevUpdates {
     std::mutex lock;
     std::atomic<bool> pending{};
     std::shared_ptr<AssetVfs> replacement;
-    std::string diagnostic;
+    std::string diagnostic,tracked;
+    std::uint64_t baseline{},prepared_hash{};
+    std::shared_ptr<SceneDocument> prepared;
+    void track_scene(std::string key,std::uint64_t hash) override {
+        std::lock_guard guard(lock);
+        tracked=std::move(key);
+        baseline=hash;
+    }
     std::jthread worker;
     explicit Watch(const RuntimeAssetRoot& project):root(project.project_root) {
         auto handle=CreateFileW(root.c_str(),FILE_LIST_DIRECTORY,FILE_SHARE_READ|FILE_SHARE_DELETE|FILE_SHARE_WRITE,
@@ -40,7 +48,22 @@ struct Watch final : DevUpdates {
         if (worker.joinable()) worker.join();
     }
     void notify(std::shared_ptr<AssetVfs> view,std::string error) {
+        std::string key;
+        std::uint64_t previous{};
+        {
+            std::lock_guard guard(lock);
+            key=tracked;
+            previous=baseline;
+        }
+        std::shared_ptr<SceneDocument> candidate;
+        const auto* entry=view && !key.empty() ? view->lookup(key) : nullptr;
+        if (entry && entry->hash!=previous && entry->kind=="scene") {
+            candidate=std::make_shared<SceneDocument>();
+            if (!load_scene_entry(*view,*entry,*candidate,error)) candidate.reset();
+        }
         std::lock_guard guard(lock);
+        prepared=std::move(candidate);
+        prepared_hash=entry ? entry->hash : 0;
         replacement=std::move(view);
         diagnostic=std::move(error);
         pending.store(true,std::memory_order_release);
@@ -50,6 +73,8 @@ struct Watch final : DevUpdates {
         std::lock_guard guard(lock);
         pending.store(false,std::memory_order_relaxed);
         error=std::move(diagnostic);
+        scene=std::move(prepared);
+        scene_hash=prepared_hash;
         return std::move(replacement);
     }
     void run() noexcept try {

@@ -20,6 +20,15 @@ layout(std430, set = 0, binding = 6) readonly buffer ExposureState
 layout(set = 0, binding = 7) uniform sampler3D gradingLut32;
 layout(set = 0, binding = 8) uniform sampler3D gradingLut64;
 
+// Apply only to the final display-linear scene. Keep temporal history, HDR
+// intermediates, exposure and the subsequent overlay passes in full color.
+vec3 sceneSaturation(vec3 color, float saturation)
+{
+    if (saturation >= 1.0) return color;
+    float luminance = dot(color, vec3(0.2126, 0.7152, 0.0722));
+    return mix(vec3(luminance), color, saturation);
+}
+
 vec3 tetrahedralLut(sampler3D lut, vec3 color)
 {
     const ivec3 size = textureSize(lut, 0);

@@ -1,6 +1,7 @@
 #include "asset_vfs.hpp"
 #include "local_storage.hpp"
 #include "editor_application.hpp"
+#include "sdl_input_bridge.hpp"
 #include "light_emitter.hpp"
 #include "editor_bindings.hpp"
 #include "animation_controller.hpp"
@@ -31,6 +32,8 @@
 #include <filesystem>
 #include <iostream>
 #include <limits>
+#include <set>
+#include <unordered_map>
 #include <nlohmann/json.hpp>
 #include <string>
 #include <utility>
@@ -40,26 +43,83 @@ namespace {
 
 using Json = nlohmann::json;
 
-// Dev publishes a fresh catalog even for a save of the open scene. The live
-// document already drives rendering. Compare the whole non-scene inventory
-// because the watcher can coalesce a scene save with another asset edit.
-bool only_scene_documents_changed(const AssetIndex& before, const AssetIndex& after) {
-    if (before.build != after.build || before.binary != after.binary ||
-        before.profile != after.profile || before.rules != after.rules) return false;
-    auto a = before.assets.begin(), b = after.assets.begin();
-    for (;;) {
-        while (a != before.assets.end() && a->second.kind == "scene") ++a;
-        while (b != after.assets.end() && b->second.kind == "scene") ++b;
-        if (a == before.assets.end() || b == after.assets.end())
-            return a == before.assets.end() && b == after.assets.end();
-        const auto& old_entry = a->second;
-        const auto& new_entry = b->second;
-        if (a->first != b->first || old_entry.kind != new_entry.kind ||
-            old_entry.hash != new_entry.hash || old_entry.derived != new_entry.derived ||
-            old_entry.size != new_entry.size || old_entry.dependencies != new_entry.dependencies) return false;
-        ++a;
-        ++b;
+// Compare logical payloads. Segment compaction, repacking and unrelated
+// publications never retire the renderer's resident group.
+struct EditorChanges {
+    bool bindings{};
+    std::vector<std::string> render;
+    std::vector<std::string> materials;
+};
+
+EditorChanges editor_changes(const AssetVfs& before,const AssetVfs& after) {
+    EditorChanges result;
+    std::set<std::string,std::less<>> changed;
+    const auto inspect=[&](const std::string& name,const ContentEntry* a,const ContentEntry* b) {
+        if (a && b && a->kind==b->kind && a->hash==b->hash && a->dependencies==b->dependencies) return;
+        const auto* entry=b ? b : a;
+        if (!entry) return;
+        const auto& kind=entry->kind;
+        if (kind=="scene" || kind=="prefab") return;
+        if (name=="config/bindings.json") {
+            result.bindings=true;
+            return;
+        }
+        if (name.starts_with("config/bindings/") && name.ends_with(".bindings.json")) {
+            auto model=name.substr(std::string_view("config/bindings/").size());
+            model.resize(model.size()-std::string_view(".bindings.json").size());
+            changed.insert(model+".json");
+        }
+        if (a && b && name.ends_with(".nanematerial.json") && a->kind=="meta" && b->kind=="meta" &&
+            a->size<=(1U<<20) && b->size<=(1U<<20)) {
+            auto left=Json::from_msgpack(before.read_all(*a,1U<<20));
+            auto right=Json::from_msgpack(after.read_all(*b,1U<<20));
+            if (left.contains("pbr") && right.contains("pbr") && left["pbr"].is_object() && right["pbr"].is_object()) {
+                for (auto* field:{"base_color","roughness","metallic","ambient_occlusion"}) {
+                    left["pbr"].erase(field);
+                    right["pbr"].erase(field);
+                }
+                if (left==right) {
+                    result.materials.push_back(name);
+                    return;
+                }
+            }
+        }
+        changed.insert(name);
+    };
+    const auto& old=before.index().assets;
+    const auto& current=after.index().assets;
+    auto a=old.begin(), b=current.begin();
+    while (a!=old.end() || b!=current.end()) {
+        if (b==current.end() || (a!=old.end() && a->first<b->first)) {
+            inspect(a->first,&a->second,nullptr);
+            ++a;
+        } else if (a==old.end() || b->first<a->first) {
+            inspect(b->first,nullptr,&b->second);
+            ++b;
+        } else {
+            inspect(a->first,&a->second,&b->second);
+            ++a;
+            ++b;
+        }
     }
+    if (changed.empty()) return result;
+    // Include both sides so removing a dependency is observable. The visited
+    // set also bounds traversal for catalogs containing cycles.
+    std::unordered_multimap<std::string_view,std::string_view> owners;
+    for (const auto* entries:{&old,&current})
+        for (const auto& [name,entry]:*entries) {
+            if (entry.kind=="scene" || entry.kind=="prefab") continue;
+            for (const auto& dep:entry.dependencies) owners.emplace(dep,name);
+        }
+    std::vector<std::string_view> work(changed.begin(),changed.end());
+    while (!work.empty()) {
+        const auto [first,last]=owners.equal_range(work.back());
+        work.pop_back();
+        for (auto it=first;it!=last;++it)
+            if (auto [key,added]=changed.emplace(it->second);added) work.push_back(*key);
+    }
+    result.render.assign(changed.begin(),changed.end());
+    return result;
 }
 
 [[nodiscard]] std::string_view scene_kind_token(
@@ -962,6 +1022,7 @@ void EditorApplication::initialize(const CliOptions& options) {
         options.project_path,
         &gameplay_,
         &edit_animator_preview_);
+    if (dev_updates_) ui_.track_dev_scene(*dev_updates_,scene_);
     plugins_ = std::make_unique<FramePlugins>(FramePluginServices{
         scene_, gameplay_, input_actions_, &renderer_, &audio_engine_});
 #ifdef _WIN32
@@ -1063,21 +1124,48 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
                 renderer_.prepare_editor_viewport(*extent));
         }
 
-        if (dev_updates_ && !renderer_.assets_pending()) {
+        if (dev_updates_ && !renderer_.assets_pending() && ui_.play_state()==EditorPlayState::edit &&
+            !ui_.sequencer_preview_active() && !ui_.agent_edit_in_progress()) {
             std::string error;
-            if (auto next=dev_updates_->take(error);next && next->index().generation!=content_mount_->index().generation) {
-                const bool scenes_only = only_scene_documents_changed(content_mount_->index(), next->index());
-                publish_assets(dev_asset_path_,next);
-                if (scenes_only || plugins.reload_bindings(error)) {
-                    content_mount_=std::move(next);
-                    ui_.storage_generation_changed();
-                    // Preserve unsaved edits. The next Play/scene load sees the new document.
-                    if (!scenes_only) {
-                        if (ui_.play_state()!=EditorPlayState::playing) ui_.model_bindings_changed=true;
-                        submitted_scene_revision_=0;
+            if (auto next=dev_updates_->take(error);next && next->index().generation>content_mount_->index().generation) {
+                try {
+                    auto changes=editor_changes(*content_mount_,*next);
+                    publish_assets(dev_asset_path_,next);
+                    if (changes.bindings && !plugins.reload_bindings(error)) {
+                        publish_assets(dev_asset_path_,content_mount_);
+                    } else {
+                        content_mount_=std::move(next);
+                        ui_.storage_generation_changed();
+                        ui_.merge_publication(scene_,content_mount_,*dev_updates_,error);
+                        ui_.track_dev_scene(*dev_updates_,scene_);
+                        for (const auto& path:changes.materials) {
+                            MaterialEditorSnapshot m;
+                            std::string reason;
+                            if (ui_.inspect_material(std::filesystem::path(std::u8string(path.begin(),path.end())),m,reason) &&
+                                renderer_.apply_editor_material(path,m.material,m.tessellation,std::nullopt)) {
+                                ++editor_material_updates_;
+                                renderer_.invalidate_editor_scene();
+                            } else changes.render.push_back(path);
+                        }
+                        if (!changes.render.empty()) {
+                            std::string reason;
+                            if (std::ranges::any_of(changes.render,[&](const auto& path) {
+                                    return renderer_.find_model_skeleton(path)!=nullptr;
+                                })) {
+                                const auto provider=make_renderer_skeletal_provider(&renderer_);
+                                edit_animator_preview_.clear(&provider);
+                            }
+                            editor_model_updates_+=renderer_.refresh_editor_assets(dev_asset_path_,changes.render,reason);
+                            if (!reason.empty()) error=std::move(reason);
+                        }
+                        if (changes.bindings) submitted_scene_instance_id_=0;
                     }
-                } else publish_assets(dev_asset_path_,content_mount_);
+                } catch (const std::exception& ex) {
+                    publish_assets(dev_asset_path_,content_mount_);
+                    error=ex.what();
+                }
             }
+            dev_updates_->scene.reset();
             if (!error.empty()) ui_.report_asset_error(std::move(error));
         }
         if (renderer_.poll_assets()) {
@@ -1112,7 +1200,7 @@ void EditorApplication::main_loop(FramePlugins& plugins) {
 #endif
             submitted_scene_instance_id_ = 0;
         }
-        if (std::exchange(ui_.model_bindings_changed, false)) {
+        if (std::exchange(ui_.model_bindings_changed, false) && (!dev_updates_ || !content_mount_->index().binary)) {
             // No references to preview clips may survive retirement of the asset cache.
             const auto provider = make_renderer_skeletal_provider(&renderer_);
             edit_animator_preview_.clear(&provider);
@@ -1500,7 +1588,7 @@ void EditorApplication::reset_scene_weather() {
     renderer_.reset_weather(scene_.weather);
 }
 
-void EditorApplication::synchronize_gameplay_state() {
+void EditorApplication::synchronize_gameplay_state(GameplayStart start) {
     const EditorPlayState requested_state = ui_.play_state();
     if (requested_state == observed_play_state_) {
         return;
@@ -1539,7 +1627,7 @@ void EditorApplication::synchronize_gameplay_state() {
         loaded_module_asset_root_.clear();
         gameplay_.set_content_asset_root(ui_.asset_root());
         std::string error;
-        if (!gameplay_.load_project_defaults(scene_, error)) {
+        if (!gameplay_.load_project_defaults(scene_, error, start)) {
             ui_.report_asset_error(std::move(error));
             ui_.stop_play(scene_);
             camera_ = edit_camera_before_play_;
@@ -1638,14 +1726,11 @@ void EditorApplication::update_gameplay(
     const float delta_seconds) {
     if (pending_gameplay_restart_) {
         pending_gameplay_restart_ = false;
-        GameUiConfig cfg = gameplay_.game_ui().config();
-        cfg.start_in_main_menu = false;
         const std::string saved_locale(gameplay_.localization().locale());
         ui_.stop_play(scene_);
         synchronize_gameplay_state();
-        gameplay_.configure_game_ui(cfg);
         ui_.start_play(scene_);
-        synchronize_gameplay_state();
+        synchronize_gameplay_state(GameplayStart::restart);
         if (!saved_locale.empty()) {
             static_cast<void>(gameplay_.localization().set_locale(saved_locale));
         }
@@ -1696,6 +1781,15 @@ void EditorApplication::process_event(
          event.type == SDL_EVENT_WINDOW_RESIZED) &&
         event.window.windowID == main_window_id_) {
         renderer_.request_resize();
+        return;
+    }
+    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F12 &&
+        (event.key.mod & (SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 &&
+        (event.key.windowID == 0 || event.key.windowID == main_window_id_) &&
+        (ImGui::GetCurrentContext() == nullptr || !ImGui::GetIO().WantTextInput) &&
+        !input_key_bound(input_actions_, InputKey::f12) &&
+        renderer_.set_voxel_debug(cycle_voxel_debug(renderer_.voxel_debug(),
+            (event.key.mod & SDL_KMOD_SHIFT) != 0, (event.key.mod & SDL_KMOD_CTRL) != 0))) {
         return;
     }
     if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F4 &&
@@ -2033,7 +2127,10 @@ void EditorApplication::execute_mcp_command(
                 {"protocol_version", "2025-11-25"},
                 {"storage",{{"mounted",bool(content_mount_)},
                             {"generation",content_mount_ ? content_mount_->index().generation : 0U},
-                            {"editor_asset_resets",editor_asset_resets_},{"reads",io.reads},{"opens",io.opens},
+                            {"editor_asset_resets",editor_asset_resets_},{"model_updates",editor_model_updates_},
+                            {"material_updates",editor_material_updates_},{"scene_merges",ui_.scene_merges},
+                            {"changed_scene_slots",ui_.changed_scene_slots},{"external_conflict",ui_.external_conflict},
+                            {"resident_models",renderer_.resident_editor_model_count()},{"reads",io.reads},{"opens",io.opens},
                             {"bytes",io.bytes},{"failed",io.failed},{"repeated",io.repeated},
                             {"served_from_memory",io.served_from_memory}}},
                 {"mode", play_state},
@@ -2060,6 +2157,8 @@ void EditorApplication::execute_mcp_command(
                 {"snow_grid_submitted_triangles", surface.submitted},
                 {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
                 {"impostor_type", impostor_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_type)]},
+                {"voxel_debug", voxel_debug_names[static_cast<unsigned>(renderer_.voxel_debug().view)]},
+                {"voxel_debug_cascade", renderer_.voxel_debug().cascade},
                 {"impostor_debug", impostor_debug_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_debug)]},
                 {"impostor_quality", impostor_quality_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_quality)]},
                 {"impostor_triangles", renderer_.visibility_statistics().impostor_triangles},
@@ -4501,6 +4600,16 @@ void EditorApplication::execute_mcp_command(
         renderer_.set_visibility_settings(settings);
         ui_.commit_snow_mesh_distance(scene_, settings.snow_mesh_distance_m);
         succeed("Snow mesh distance updated", Json{{"distance_m", settings.snow_mesh_distance_m}});
+        return;
+    }
+    case McpCommandType::render_set_voxel_debug: {
+        if (!renderer_.set_voxel_debug(command.voxel_debug)) {
+            fail("SVOGI debug requires a scene with dynamic voxel GI enabled");
+            return;
+        }
+        const auto debug = renderer_.voxel_debug();
+        succeed("SVOGI view updated", Json{{"mode", voxel_debug_names[static_cast<unsigned>(debug.view)]},
+                                            {"cascade", debug.cascade}});
         return;
     }
     case McpCommandType::render_set_impostors:

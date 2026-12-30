@@ -7,7 +7,11 @@
 layout(location=0) in vec2 inUv;
 layout(location=0) out vec4 outColor;
 layout(set=0,binding=0) uniform sampler2D sceneColor;
-layout(push_constant) uniform PostProcessPushConstants {vec2 inverseResolution; uint method; uint displayMappingEnabled; uint exposureMode; float fixedExposure; uint grading; uint lutSize;} postProcess;
+layout(push_constant) uniform PostProcessPushConstants {
+    vec2 inverseResolution; uint method; uint displayMappingEnabled;
+    uint exposureMode; float fixedExposure; uint grading; uint lutSize;
+    layout(offset = 64) float sceneSaturation;
+} postProcess;
 vec3 displayColor(vec3 color) {
     if (postProcess.displayMappingEnabled == 0u) return color;
     return displayMapping(color, postProcess.displayMappingEnabled, postProcess.exposureMode,
@@ -54,5 +58,5 @@ void main() {
     const vec4 raw = texture(sceneColor, inUv);
     vec3 color = displayColor(raw.rgb);
     if ((postProcess.method & 8u) != 0u) color = resolveDetail(raw, color);
-    outColor = vec4(color, 1.0);
+    outColor = vec4(sceneSaturation(color, postProcess.sceneSaturation), 1.0);
 }

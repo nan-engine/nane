@@ -42,7 +42,12 @@ struct RuntimeAssetRoot {
     }
 };
 
+class SceneDocument;
 struct DevUpdates {
+    // The watcher owns the prepared document until take transfers its snapshot.
+    virtual void track_scene(std::string key, std::uint64_t hash)=0;
+    std::shared_ptr<SceneDocument> scene;
+    std::uint64_t scene_hash{};
     virtual ~DevUpdates()=default;
     // No lock, allocation or OS query while there are no pending changes.
     virtual std::shared_ptr<AssetVfs> take(std::string& error)=0;

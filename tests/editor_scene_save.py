@@ -79,7 +79,7 @@ def run(editor, cooker, project):
         assert preview["preview_active"] and preview["playhead_seconds"] == 1.5
         app.tool(control, {"action": "stop_preview"})
 
-        # A binding change arriving alongside a scene save still needs reload.
+        # A project slot published alongside a scene save must retain resident geometry.
         old = app.tool("editor.get_state")["storage"]
         app.tool("editor.scene.create_node", {"kind": "folder", "name": "Mixed"})
         app.tool("editor.scene.save")
@@ -89,7 +89,7 @@ def run(editor, cooker, project):
         while True:
             current = app.tool("editor.get_state")["storage"]
             if current["generation"] >= old["generation"] + 2:
-                assert current["editor_asset_resets"] > old["editor_asset_resets"], current
+                assert current["editor_asset_resets"] == old["editor_asset_resets"], current
                 break
             assert time.monotonic() < deadline, current
             time.sleep(.02)

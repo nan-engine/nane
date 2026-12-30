@@ -10,7 +10,8 @@ if(WIN32)
     nane_install_standard_plugins(bin Engine)
     install(FILES "$<TARGET_FILE:nane_game_host>" DESTINATION bin COMPONENT Engine)
     install(FILES "${CMAKE_BINARY_DIR}/bin/nane-plugin-host.json" "${CMAKE_BINARY_DIR}/bin/nane_plugin.h"
-        src/nane_services.h src/nane_editor_panels.h src/nane_physics.h src/nane_weather.hpp src/nane_snow_cover.hpp src/ocean_settings.hpp src/nane_vegetation.h src/nane_landscape.h
+        src/nane_services.h src/nane_editor_panels.h src/nane_physics.h src/physics_simulation.hpp
+        src/nane_weather.hpp src/nane_snow_cover.hpp src/ocean_settings.hpp src/nane_vegetation.h src/nane_landscape.h
         DESTINATION bin COMPONENT Engine)
     if(MSVC)
         set(CMAKE_INSTALL_SYSTEM_RUNTIME_LIBS_SKIP TRUE)
@@ -52,9 +53,11 @@ install(DIRECTORY "${NANE_ENGINE_SOURCE}/shaders/third_party/" DESTINATION shade
     FILES_MATCHING PATTERN "*.glsl" PATTERN "SMAA.h")
 install(FILES "${NANE_ENGINE_SOURCE}/cmake/NaneEngineSdk.cmake" DESTINATION cmake COMPONENT Engine)
 install(FILES "${NANE_ENGINE_SOURCE}/scripts/compile_project_shaders.py"
+    "${NANE_ENGINE_SOURCE}/scripts/vfs_mcp.py"
+    "${NANE_ENGINE_SOURCE}/scripts/editor_agents_mcp.py"
     "${NANE_ENGINE_SOURCE}/scripts/editor_agent_playtest.py" DESTINATION scripts COMPONENT Engine)
 install(FILES "${NANE_ENGINE_SOURCE}/README.md" DESTINATION . COMPONENT Engine)
-install(FILES "${NANE_ENGINE_SOURCE}/docs/PROJECT_BINDINGS.md" DESTINATION docs COMPONENT Engine)
+install(FILES "${NANE_ENGINE_SOURCE}/docs/PROJECT_BINDINGS.md" "${NANE_ENGINE_SOURCE}/docs/MCP.md" DESTINATION docs COMPONENT Engine)
 set(CPACK_GENERATOR ZIP)
 set(CPACK_PACKAGE_FILE_NAME "nane-${PROJECT_VERSION}-${platform}")
 set(CPACK_INSTALL_CMAKE_PROJECTS "${CMAKE_BINARY_DIR};${PROJECT_NAME};Engine;/")

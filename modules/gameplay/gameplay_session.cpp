@@ -848,7 +848,8 @@ bool GameplaySession::update(
         input_actions);
     if (renderer_bridge.submit_overlay_vertices != nullptr) {
         renderer_bridge.submit_overlay_vertices(
-            renderer_bridge.context, overlay_canvas_.vertices(), overlay_canvas_.batches());
+            renderer_bridge.context, overlay_canvas_.vertices(), overlay_canvas_.batches(),
+            overlay_canvas_.scene_saturation());
     }
     return ok;
 }
@@ -955,6 +956,7 @@ bool GameplaySession::update_internal(
         .mouse_pos_px = input.mouse_pos_px,
         .mouse_left_pressed = input.mouse_left_pressed,
         .mouse_left_down = input.mouse_left_down,
+        .mouse_wheel = input.mouse_wheel,
         .display_fps = input.display_fps,
         .camera_pos = output_camera.position(),
         .camera_forward = output_camera.forward(),
@@ -969,10 +971,19 @@ bool GameplaySession::update_internal(
         .audio_engine = audio_engine,
         .localization = &localization_,
     };
-    game_ui_.update(ui_in);
-    if (game_ui_.blocks_gameplay_simulation()) {
+    const bool was_paused = game_ui_.blocks_gameplay_simulation();
+    const bool consumed = game_ui_.update(ui_in);
+    const bool paused = game_ui_.blocks_gameplay_simulation();
+    if (was_paused && !paused && input_actions) input_actions->consume_menu_buttons();
+    if (ui_audio_paused_ && !paused) {
         if (audio_engine != nullptr && audio_engine->initialized()) {
-            if (!ui_audio_paused_) {
+            audio_engine->set_gameplay_paused(false);
+        }
+        ui_audio_paused_ = false;
+    }
+    if (paused || consumed) {
+        if (audio_engine != nullptr && audio_engine->initialized()) {
+            if (paused && !ui_audio_paused_) {
                 audio_engine->set_gameplay_paused(true);
                 ui_audio_paused_ = true;
             }
@@ -983,17 +994,15 @@ bool GameplaySession::update_internal(
             static_cast<float>(vp_h));
         overlay_canvas_.clear();
         game_ui_.render(overlay_canvas_, ui_in);
-        if (input_actions != nullptr && game_ui_.wants_mouse_cursor() &&
-            input_actions->context() != InputContext::ui) {
-            input_actions->set_context(InputContext::ui);
+        if (input_actions != nullptr) {
+            if (game_ui_.wants_mouse_cursor()) {
+                input_actions->set_context(InputContext::ui);
+            } else if (input_actions->context() == InputContext::ui) {
+                input_actions->set_context(cutscene_player_.captures_input()
+                    ? InputContext::cutscene : player_setup_.initial_input_context);
+            }
         }
         return true;
-    }
-    if (ui_audio_paused_) {
-        if (audio_engine != nullptr && audio_engine->initialized()) {
-            audio_engine->set_gameplay_paused(false);
-        }
-        ui_audio_paused_ = false;
     }
 
     if (gameplay_world_.consume_cutscene_request(pending_cutscene_scratch_)) {
@@ -1520,6 +1529,7 @@ bool GameplaySession::update_internal(
         .mouse_pos_px = input.mouse_pos_px,
         .mouse_left_pressed = input.mouse_left_pressed,
         .mouse_left_down = input.mouse_left_down,
+        .mouse_wheel = input.mouse_wheel,
         .display_fps = input.display_fps,
         .camera_pos = output_camera.position(),
         .camera_forward = output_camera.forward(),
@@ -2016,7 +2026,7 @@ void GameplaySession::stop(
             renderer_bridge->clear_particle_bursts(renderer_bridge->context);
         }
         if (renderer_bridge->submit_overlay_vertices != nullptr) {
-            renderer_bridge->submit_overlay_vertices(renderer_bridge->context, {}, {});
+            renderer_bridge->submit_overlay_vertices(renderer_bridge->context, {}, {}, 1.F);
         }
     }
     gameplay_world_.clear();

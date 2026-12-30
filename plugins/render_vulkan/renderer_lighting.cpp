@@ -105,6 +105,7 @@ bool VulkanRenderer::set_lighting_settings(LightingSettings settings) noexcept {
                                settings.gi_extent != lighting_settings_.gi_extent)))
         invalidate_temporal_history();
     for (auto &cascade : voxel_cascades_) cascade.light_elapsed = 1000;
+    if (!settings.voxel_gi) static_cast<void>(set_voxel_debug({}));
     lighting_settings_ = settings;
     return true;
 }
@@ -967,22 +968,30 @@ void VulkanRenderer::ensure_gi_triangle_capacity(const std::uint64_t required) {
     voxel_triangle_capacity_ = capacity;
     std::clog << "GI triangle cache grew to " << capacity << " triangles\n";
 }
-std::uint32_t VulkanRenderer::append_gi_triangles(std::span<const GiTriangle> triangles) {
+std::uint32_t VulkanRenderer::append_gi_triangles(std::span<const GiTriangle> triangles,bool reuse) {
     if (!gi_provisioned_ || triangles.empty())
         return 0;
     wait_bg_gi_idle();
-    if (triangles.size() > voxel_triangle_capacity_ - voxel_triangle_count_)
+    auto first = voxel_triangle_count_;
+    const auto free_range = !reuse ? retired_gi_ranges_.end() : std::ranges::find_if(retired_gi_ranges_,[&](const auto& range) {
+        return range.second>=triangles.size();
+    });
+    if (free_range!=retired_gi_ranges_.end()) {
+        first=free_range->first;
+        const auto remaining=free_range->second-static_cast<std::uint32_t>(triangles.size());
+        retired_gi_ranges_.erase(free_range);
+        if (remaining) retired_gi_ranges_.emplace(first+static_cast<std::uint32_t>(triangles.size()),remaining);
+    } else if (triangles.size() > voxel_triangle_capacity_ - voxel_triangle_count_)
         fatal("GI triangle cache capacity was not reserved before asset publication");
-    const auto first = voxel_triangle_count_;
     // Shared mesh-local clusters keep large terrain/submesh ranges outside
     // the incoming slabs from spending the per-frame triangle budget.
     const auto end = first + static_cast<std::uint32_t>(triangles.size());
-    voxel_cluster_bounds_.resize((end + gi_cluster_triangles - 1) / gi_cluster_triangles);
+    voxel_cluster_bounds_.resize((std::max(voxel_triangle_count_,end) + gi_cluster_triangles - 1) / gi_cluster_triangles);
     for (unsigned cursor = first; cursor < end;) {
         const unsigned cluster = cursor / gi_cluster_triangles;
         const unsigned next = std::min(end, (cluster + 1) * gi_cluster_triangles);
         glm::vec3 low(triangles[cursor - first].a), high = low;
-        if (cursor % gi_cluster_triangles != 0) {
+        if (cursor % gi_cluster_triangles != 0 || (next==end && end<voxel_triangle_count_ && end%gi_cluster_triangles)) {
             const auto &prior = voxel_cluster_bounds_[cluster];
             low = glm::min(low, prior.center - prior.extent);
             high = glm::max(high, prior.center + prior.extent);
@@ -998,7 +1007,7 @@ std::uint32_t VulkanRenderer::append_gi_triangles(std::span<const GiTriangle> tr
         memory_barrier(asset_upload_.command_buffer(), compute, VK_ACCESS_2_SHADER_STORAGE_READ_BIT,
                        VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     upload_to_device_buffer(voxel_triangles_, std::as_bytes(triangles), sizeof(GiTriangle) * first);
-    voxel_triangle_count_ += static_cast<std::uint32_t>(triangles.size());
+    voxel_triangle_count_ = std::max(voxel_triangle_count_,end);
     lighting_statistics_.mesh_bytes = sizeof(GiTriangle) * voxel_triangle_count_;
     return first;
 }
@@ -2848,6 +2857,7 @@ void VulkanRenderer::destroy_lighting() noexcept {
     voxel_job_since_ = {};
     voxel_job_active_ = false;
     voxel_radiance_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
+    retired_gi_ranges_.clear();
     voxel_triangle_count_ = 0;
     voxel_triangle_capacity_ = 0;
     gi_scene_revision_ = 0;

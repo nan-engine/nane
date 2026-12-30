@@ -6,6 +6,19 @@
 
 namespace nane {
 
+// A development shortcut must leave explicitly bound project controls alone.
+[[nodiscard]] inline bool input_key_bound(const InputActionSystem& input, InputKey key) noexcept {
+    const auto matches = [key](ActionBinding b) { return b.primary_key == key || b.secondary_key == key; };
+    for (const auto& binding : input.bindings())
+        if (matches(binding)) return true;
+    for (const auto& action : input.project_actions()) {
+        if (matches(action.binding)) return true;
+        for (auto extra : action.extra_keys)
+            if (extra == key) return true;
+    }
+    return false;
+}
+
 [[nodiscard]] inline glm::vec2 mouse_wheel_from_sdl(const SDL_MouseWheelEvent& event) noexcept {
     const glm::vec2 delta{event.x, event.y};
     return event.direction == SDL_MOUSEWHEEL_FLIPPED ? -delta : delta;

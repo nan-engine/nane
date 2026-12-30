@@ -493,6 +493,7 @@ void LoadedGameModule::unload(GameplaySession* const session) noexcept {
         bound_session_ != nullptr ? bound_session_ : session;
     if (target_session != nullptr) {
         target_session->set_extension_callbacks({});
+        target_session->game_ui().set_menu_callbacks({});
     }
     bound_session_ = nullptr;
     editor_service_ = nullptr;

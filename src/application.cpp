@@ -266,6 +266,7 @@ void Application::initialize(const CliOptions& options) {
     freeze_startup_profile_=launch_trace && std::string_view(launch_trace)=="1";
     std::unique_ptr<ContentServices> startup_content;
     const auto resolved_root=find_runtime_asset_root(options.project_path,&content_mount_);
+    voxel_debug_shortcuts_ = !options.benchmark && (options.lighting_room || (resolved_root && resolved_root->development));
     if (const auto* preview=SDL_getenv("NANE_PREVIEW_SHIP_BUILD");preview && *preview) {
         if (options.project_path.empty() || !resolved_root || resolved_root->development || !content_mount_ ||
             content_mount_->index().development || std::to_string(content_mount_->index().build)!=preview)
@@ -488,9 +489,8 @@ void Application::initialize(const CliOptions& options) {
     }
     running_ = true;
     if (!options.benchmark) {
-        if (!options.mcp_stdio) {
-            set_mouse_capture(true);
-        }
+        game_mouse_capture_ = GameMouseCapture{!options.mcp_stdio && !offscreen_capture_};
+        sync_game_mouse_capture(gameplay_.active() && gameplay_.game_ui().wants_mouse_cursor());
 #ifdef NANE_TEAM_UI
         if (team_.ui.enabled()) std::cout << "F2: annotate game objects and resume\n";
 #endif
@@ -1071,9 +1071,6 @@ void Application::initialize_gameplay(const SceneRenderView& initial_view) {
     if (!options_.locale.empty()) {
         static_cast<void>(gameplay_.localization().set_locale(options_.locale));
     }
-    if (gameplay_.game_ui().wants_mouse_cursor()) {
-        set_mouse_capture(false);
-    }
 }
 
 void Application::set_lighting_room_roof(bool enabled) {
@@ -1387,7 +1384,6 @@ void Application::main_loop(FramePlugins& plugins) {
 void Application::toggle_team() {
     input_actions_.release_all();
     pending_mouse_delta_x_ = pending_mouse_delta_y_ = 0;
-    mouse_left_down_ = mouse_left_pressed_ = false;
     if (team_.active) {
         if (!team_.ui.api->flush(*team_.ui.session)) return;
         team_.ui.seed.clear();
@@ -1422,6 +1418,8 @@ void Application::process_event(const SDL_Event& event) {
         renderer_.request_resize();
         return;
     }
+    // The annotation overlay can consume this event before gameplay sees it.
+    if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) game_mouse_capture_.focus_lost();
 #ifdef NANE_TEAM_UI
     if (team_.ui.enabled() && event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
         (event.key.key == SDLK_F2 || (team_.active && event.key.key == SDLK_ESCAPE && !ImGui::GetIO().WantTextInput))) {
@@ -1433,6 +1431,13 @@ void Application::process_event(const SDL_Event& event) {
         return;
     }
 #endif
+    if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat && event.key.key == SDLK_F12 &&
+        (event.key.mod & (SDL_KMOD_ALT | SDL_KMOD_GUI)) == 0 && voxel_debug_shortcuts_ &&
+        !input_key_bound(input_actions_, InputKey::f12) &&
+        renderer_.set_voxel_debug(cycle_voxel_debug(renderer_.voxel_debug(),
+            (event.key.mod & SDL_KMOD_SHIFT) != 0, (event.key.mod & SDL_KMOD_CTRL) != 0))) {
+        return;
+    }
     if (event.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         input_actions_.release_all();
         set_mouse_capture(false);
@@ -1472,13 +1477,6 @@ void Application::process_event(const SDL_Event& event) {
                         event.button.x * (static_cast<float>(swap_ext.width) / static_cast<float>(win_w)),
                         event.button.y * (static_cast<float>(swap_ext.height) / static_cast<float>(win_h)));
                 }
-            }
-            if (event.button.button == SDL_BUTTON_LEFT) {
-                const bool down = (event.type == SDL_EVENT_MOUSE_BUTTON_DOWN);
-                if (down && !mouse_left_down_) {
-                    mouse_left_pressed_ = true;
-                }
-                mouse_left_down_ = down;
             }
             const InputKey btn =
                 input_key_from_sdl_mouse_button(event.button.button);
@@ -1521,7 +1519,7 @@ void Application::process_event(const SDL_Event& event) {
 void Application::handle_key_action(
     const McpInputKey key,
     const bool allow_quit) {
-    if (gameplay_.active() && project_keyboard_shortcuts_) return;
+    if (gameplay_.active() && (project_keyboard_shortcuts_ || gameplay_.game_ui().blocks_gameplay_simulation())) return;
     if (gameplay_.active() && !project_keyboard_shortcuts_ &&
         (key == InputKey::f9 || key == InputKey::f10)) {
         if (const auto root = find_runtime_asset_root(options_.project_path)) {
@@ -1539,9 +1537,8 @@ void Application::handle_key_action(
     switch (key) {
     case McpInputKey::escape:
         if (gameplay_.active() && gameplay_.game_ui().handles_escape_key()) {
-            if (mouse_captured_ && !options_.benchmark) {
-                set_mouse_capture(false);
-            }
+            // The UI decides whether to open a menu. Release capture only
+            // once the resulting screen actually requests the pointer.
             break;
         }
         if (gameplay_.active() && gameplay_.cutscene_player().captures_input()) {
@@ -1638,9 +1635,30 @@ void Application::apply_mcp_key(
     }
 }
 
+void Application::sync_game_mouse_capture(const bool wants_cursor) noexcept {
+    const bool target = game_mouse_capture_.target(mouse_captured_, wants_cursor, pending_gameplay_restart_);
+    if (target != mouse_captured_ && running_) set_mouse_capture(target);
+}
+
 void Application::set_mouse_capture(const bool enabled) noexcept {
     if (!window_ || mouse_captured_ == enabled) {
         return;
+    }
+    if (enabled) {
+        if (offscreen_capture_ || SDL_GetKeyboardFocus() != window_.get() ||
+            (SDL_GetWindowFlags(window_.get()) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
+            SDL_SetError("Mouse capture requires a visible, focused window");
+            return;
+        }
+#ifdef _WIN32
+        // A blocking scene restart can outlast the last SDL event pump.
+        const auto* const hwnd = SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window_.get()), SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+        if (!hwnd || GetForegroundWindow() != hwnd) {
+            SDL_SetError("Mouse capture requires the foreground window");
+            return;
+        }
+#endif
     }
     if (!SDL_SetWindowRelativeMouseMode(window_.get(), enabled)) {
         std::fprintf(stderr, "Unable to change relative mouse mode: %s\n",
@@ -1675,9 +1693,7 @@ void Application::update_camera(const float delta_seconds) {
                        input_actions_.context() == InputContext::cutscene) {
                 input_actions_.set_context(InputContext::gameplay);
             }
-            if (ui_wants_cursor && mouse_captured_) {
-                set_mouse_capture(false);
-            }
+            sync_game_mouse_capture(ui_wants_cursor);
         }
         if (mouse_captured_) {
             input_actions_.add_mouse_delta(
@@ -1769,9 +1785,7 @@ void Application::update_camera(const float delta_seconds) {
     if (pending_gameplay_restart_ && !renderer_.assets_pending()) {
         pending_gameplay_restart_ = false;
         restart_gameplay_session();
-    }
-    if (gameplay_.game_ui().wants_mouse_cursor() && mouse_captured_) {
-        set_mouse_capture(false);
+        sync_game_mouse_capture(gameplay_.game_ui().wants_mouse_cursor());
     }
 
     if (!gameplay_.update(
@@ -1789,8 +1803,8 @@ void Application::update_camera(const float delta_seconds) {
             .mouse_delta_x = input.mouse_delta_x,
             .mouse_delta_y = input.mouse_delta_y,
             .mouse_pos_px = mouse_pos_px_,
-            .mouse_left_down = mouse_left_down_,
-            .mouse_left_pressed = std::exchange(mouse_left_pressed_, false),
+            .mouse_left_down = input_actions_.key_down(InputKey::mouse_left),
+            .mouse_left_pressed = input_actions_.key_pressed(InputKey::mouse_left),
             .display_fps = static_cast<float>(
                 renderer_.metrics_snapshot(false).one_second_average_fps),
             .mouse_wheel = input_actions_.mouse_wheel(),
@@ -1804,9 +1818,7 @@ void Application::update_camera(const float delta_seconds) {
         fatal("Gameplay runtime lost its player scene node.");
     }
     renderer_.set_lighting_paused(gameplay_.game_ui().blocks_gameplay_simulation());
-    if (gameplay_.game_ui().wants_mouse_cursor() && mouse_captured_) {
-        set_mouse_capture(false);
-    }
+    sync_game_mouse_capture(gameplay_.game_ui().wants_mouse_cursor());
 }
 
 void Application::complete_mcp_result(
@@ -2104,6 +2116,8 @@ void Application::execute_mcp_command(const McpCommand& command) {
                            {"oldest_geometry_ms",
                             renderer_.lighting_statistics().oldest_geometry_ms}}},
                      {"assets_pending", renderer_.assets_pending()},
+                     {"resident_models", renderer_.resident_editor_model_count()},
+                     {"material_bindings", renderer_.resident_material_binding_count()},
                      {"weighted_transparency_active", renderer_.weighted_transparency_active()},
                      {"texture_budget_bytes", renderer_.texture_budget()},
                      {"texture_resident_bytes", renderer_.editor_texture_gpu_bytes()},
@@ -2126,6 +2140,8 @@ void Application::execute_mcp_command(const McpCommand& command) {
                      {"snow_grid_submitted_triangles", surface.submitted},
                      {"spherical_impostors", renderer_.visibility_settings().spherical_impostors},
                      {"impostor_type", impostor_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_type)]},
+                     {"voxel_debug", voxel_debug_names[static_cast<unsigned>(renderer_.voxel_debug().view)]},
+                     {"voxel_debug_cascade", renderer_.voxel_debug().cascade},
                      {"impostor_debug", impostor_debug_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_debug)]},
                      {"impostor_quality", impostor_quality_names[static_cast<unsigned>(renderer_.visibility_settings().impostor_quality)]},
                      {"impostor_triangles", renderer_.visibility_statistics().impostor_triangles},
@@ -2650,6 +2666,16 @@ void Application::execute_mcp_command(const McpCommand& command) {
         succeed("Snow mesh distance updated", Json{{"distance_m", settings.snow_mesh_distance_m}});
         return;
     }
+    case McpCommandType::render_set_voxel_debug: {
+        if (!renderer_.set_voxel_debug(command.voxel_debug)) {
+            fail("SVOGI debug requires a scene with dynamic voxel GI enabled");
+            return;
+        }
+        const auto debug = renderer_.voxel_debug();
+        succeed("SVOGI view updated", Json{{"mode", voxel_debug_names[static_cast<unsigned>(debug.view)]},
+                                            {"cascade", debug.cascade}});
+        return;
+    }
     case McpCommandType::render_set_impostors:
     case McpCommandType::render_set_spherical_impostors: {
         auto settings = renderer_.visibility_settings();
@@ -2810,6 +2836,16 @@ void Application::execute_mcp_command(const McpCommand& command) {
             {"delta_x", command.mouse_delta_x}, {"delta_y", command.mouse_delta_y}, {"scope", "engine-local"}});
         return;
     case McpCommandType::input_mouse_move:
+        if (gameplay_.active() && gameplay_.game_ui().wants_mouse_cursor()) {
+            const auto extent = renderer_.output_extent();
+            const glm::vec2 limit{static_cast<float>(std::max(1U, extent.width) - 1U),
+                                  static_cast<float>(std::max(1U, extent.height) - 1U)};
+            mouse_pos_px_ = glm::clamp(glm::max(mouse_pos_px_, glm::vec2(0.F)) +
+                glm::vec2(command.mouse_delta_x, command.mouse_delta_y), glm::vec2(0.F), limit);
+            succeed("engine-local UI pointer moved", Json{
+                {"x", mouse_pos_px_.x}, {"y", mouse_pos_px_.y}, {"scope", "engine-local"}});
+            return;
+        }
         pending_mcp_mouse_delta_x_ = std::clamp(
             pending_mcp_mouse_delta_x_ + command.mouse_delta_x,
             -1'000'000.0F,
@@ -2827,9 +2863,12 @@ void Application::execute_mcp_command(const McpCommand& command) {
             });
         return;
     case McpCommandType::input_mouse_button:
-        if (command.mouse_button == McpMouseButton::left &&
-            command.input_action != McpInputAction::up) {
-            set_mouse_capture(true);
+        if (command.mouse_button == McpMouseButton::left) {
+            apply_mcp_key(InputKey::mouse_left, command.input_action);
+            if (command.input_action != McpInputAction::up &&
+                !(gameplay_.active() && gameplay_.game_ui().wants_mouse_cursor())) {
+                set_mouse_capture(true);
+            }
         }
         succeed(
             "engine-local mouse button injected",

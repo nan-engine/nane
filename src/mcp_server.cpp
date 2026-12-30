@@ -78,6 +78,7 @@ constexpr auto runtime_tool_names = std::to_array<std::string_view>({
     "render.set_depth_prepass",
     "render.set_hair",
     "render.set_lod_fade",
+    "render.set_voxel_debug",
     "render.set_impostors",
     "render.set_spherical_impostors",
     "render.set_foliage_alpha",
@@ -114,6 +115,7 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "render.set_anti_aliasing",
     "render.set_vegetation_aa",
     "render.set_mesh_shaders",
+    "render.set_voxel_debug",
     "render.set_impostors",
     "render.set_spherical_impostors",
     "render.set_foliage_alpha",
@@ -505,6 +507,15 @@ void append_weather_tools(Json& tools) {
         false, false, true);
 }
 
+[[nodiscard]] Json voxel_debug_tool() {
+    return tool_definition("render.set_voxel_debug", "Inspect SVOGI",
+        "Temporary surface grid, cascade weights or occupied voxel view. Cascade 0 is automatic. "
+        "Voxels temporarily run GI on the graphics queue.",
+        object_schema(Json{{"mode", {{"type", "string"}, {"enum", voxel_debug_names}}},
+                           {"cascade", {{"type", "integer"}, {"minimum", 0}, {"maximum", gi_cascade_count}}}},
+                      Json::array({"mode"})), false, false, true);
+}
+
 [[nodiscard]] Json impostors_tool() {
     return tool_definition("render.set_impostors", "Set impostor type and diagnostics",
         "Select a baked representation and configure its projected switch diameter or temporary diagnostic view.",
@@ -570,6 +581,7 @@ void append_performance_tools(Json& tools) {
     append_weather_tools(tools);
     append_performance_tools(tools);
     tools.push_back(vegetation_aa_tool());
+    tools.push_back(voxel_debug_tool());
     tools.push_back(impostors_tool());
     tools.push_back(spherical_impostors_tool());
     tools.push_back(foliage_alpha_tool());
@@ -853,7 +865,7 @@ void append_performance_tools(Json& tools) {
     tools.push_back(tool_definition(
         "input.mouse_move",
         "Emulate relative mouse movement",
-        "Inject relative mouse deltas directly into the fly-camera input path.",
+        "Move the visible game UI pointer in output pixels, or inject relative camera deltas.",
         object_schema(
             Json{
                 {"delta_x", Json{{"type", "number"}}},
@@ -877,7 +889,7 @@ void append_performance_tools(Json& tools) {
     tools.push_back(tool_definition(
         "input.mouse_button",
         "Emulate a mouse button",
-        "Inject the left mouse button; pressing it captures the window mouse.",
+        "Inject a left click into the game UI or capture the mouse for gameplay.",
         object_schema(
             Json{
                 {"button", Json{
@@ -950,6 +962,7 @@ void append_performance_tools(Json& tools) {
     append_weather_tools(tools);
     append_performance_tools(tools);
     tools.push_back(vegetation_aa_tool());
+    tools.push_back(voxel_debug_tool());
     tools.push_back(impostors_tool());
     tools.push_back(spherical_impostors_tool());
     tools.push_back(foliage_alpha_tool());
@@ -5456,6 +5469,19 @@ void append_performance_tools(Json& tools) {
         }
         command.type = McpCommandType::render_set_snow_mesh;
         command.snow_mesh_distance_m = *distance;
+        return true;
+    }
+    if (name == "render.set_voxel_debug") {
+        const auto mode = get_string(arguments, "mode").value_or("");
+        const auto it = std::find(voxel_debug_names.begin(), voxel_debug_names.end(), mode);
+        const auto level = arguments.contains("cascade")
+            ? get_u32(arguments, "cascade", 0U, gi_cascade_count) : std::optional{0U};
+        if (!only_keys(arguments, {"mode", "cascade"}) || it == voxel_debug_names.end() || !level) {
+            error = "Invalid SVOGI debug mode or cascade";
+            return false;
+        }
+        command.type = McpCommandType::render_set_voxel_debug;
+        command.voxel_debug = {static_cast<VoxelDebugView>(it - voxel_debug_names.begin()), *level};
         return true;
     }
     if (name == "render.set_impostors") {

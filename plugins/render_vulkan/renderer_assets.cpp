@@ -30,8 +30,164 @@ namespace {
 
 } // namespace
 
+std::size_t VulkanRenderer::refresh_editor_assets(const std::filesystem::path& root,
+    std::span<const std::string> changed,std::string& error) {
+    if (!authored_scene_enabled_ || assets_pending() || changed.empty()) return 0;
+    std::unordered_set<std::string_view> dirty(changed.begin(),changed.end());
+    std::vector<std::uint32_t> affected;
+    for (std::uint32_t i=0;i<editor_model_assets_.size();++i) {
+        const auto& model=editor_model_assets_[i];
+        if (!model.ready || model.relative_path.empty()) continue;
+        if (dirty.contains(model.relative_path) || std::ranges::any_of(model.submeshes,[&](const auto& part) {
+                if (dirty.contains(part.material_relative_path)) return true;
+                return std::ranges::any_of(part.sampled_maps,[&](auto index) {
+                    return index<editor_texture_assets_.size() && dirty.contains(editor_texture_assets_[index].relative_path);
+                });
+            })) affected.push_back(i);
+    }
+    // A scene can reference a model one publication before its import completes.
+    const auto retry=std::erase_if(asset_requests_,[&](const auto& request) {
+        return request.done && dirty.contains(request.path);
+    });
+    if (retry) invalidate_editor_scene();
+    if (affected.empty()) return 0;
+
+    // This frame has not begun submission yet. Only the two previous submissions
+    // and the background GI reader can still use these buffers or descriptors.
+    wait_bg_gi_idle();
+    for (const auto& frame:frames_) if (frame.fence!=VK_NULL_HANDLE)
+        VK_CHECK(vkWaitForFences(context_->device(),1,&frame.fence,VK_TRUE,UINT64_MAX));
+
+    std::unordered_set<std::string> refreshed;
+    std::size_t count=0;
+    for (const auto slot:affected) {
+        const auto path=editor_model_assets_[slot].relative_path;
+        auto resident=resident_editor_texture_paths();
+        std::erase_if(resident,[&](const auto& key) {return dirty.contains(key) && !refreshed.contains(key);});
+        auto prepared=prepare_model_asset(root,path,resident,cluster_lod_enabled_,mesh_shader_mode_);
+        if (!prepared.model) {
+            error=path+": "+prepared.error;
+            continue;
+        }
+        bool valid=true;
+        for (const auto& texture:prepared.textures) {
+            if (!texture.texture) {
+                error=texture.path+": "+texture.error;
+                valid=false;
+                break;
+            }
+            const auto old=find_editor_texture_asset_index(texture.path);
+            if (!old || !dirty.contains(texture.path) || refreshed.contains(texture.path)) continue;
+            if (texture.deferred.mount || editor_texture_assets_[*old].deferred.mount) {
+                error="Cannot replace a streaming mip chain in an editing session: "+texture.path;
+                valid=false;
+                break;
+            }
+            // Reuse the index, including in cached bindings not currently drawn.
+            auto key=editor_texture_asset_lookup_.extract(texture.path);
+            const auto bytes=editor_texture_assets_[*old].gpu_bytes;
+            editor_texture_gpu_bytes_-=bytes;
+            asset_upload_.begin(*context_,prepared.upload_bytes);
+            const auto added=find_or_load_editor_texture(texture,error);
+            asset_upload_.submit();
+            asset_upload_.wait();
+            if (!added) {
+                editor_texture_asset_lookup_.insert(std::move(key));
+                editor_texture_gpu_bytes_+=bytes;
+                valid=false;
+                break;
+            }
+            auto& image=editor_texture_assets_[*added].texture;
+            const VkDescriptorImageInfo info{image.sampler(),image.view(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            for (const auto& [binding,record]:material_bindings_) {
+                for (unsigned map=0;map<binding.maps.size();++map) if (binding.maps[map]==*old) {
+                    const auto replace=[&](VkDescriptorSet set) {
+                        if (!set) return;
+                        const VkWriteDescriptorSet write{.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                            .dstSet=set,.dstBinding=map,.descriptorCount=1,
+                            .descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,.pImageInfo=&info};
+                        vkUpdateDescriptorSets(context_->device(),1,&write,0,nullptr);
+                    };
+                    replace(record.set);
+                    if (record.slot<detail_by_record_.size() && detail_by_record_[record.slot]!=UINT32_MAX)
+                        for (auto set:material_views_[detail_by_record_[record.slot]].versions) replace(set);
+                }
+            }
+            std::swap(editor_texture_assets_[*added],editor_texture_assets_[*old]);
+            editor_texture_asset_lookup_.at(texture.path)=*old;
+            editor_texture_assets_.pop_back();
+            refreshed.insert(texture.path);
+        }
+        if (!valid) continue;
+        auto key=editor_model_asset_lookup_.extract(path);
+        const auto old_meshlets=editor_model_assets_[slot].meshlet_buffer.size();
+        const auto old_bytes=editor_model_assets_[slot].gpu_bytes-old_meshlets;
+        editor_model_gpu_bytes_-=old_bytes;
+        meshlet_gpu_bytes_-=old_meshlets;
+        const auto added=upload_editor_model_sync(prepared,error);
+        if (!added) {
+            editor_model_asset_lookup_.insert(std::move(key));
+            editor_model_gpu_bytes_+=old_bytes;
+            meshlet_gpu_bytes_+=old_meshlets;
+            continue;
+        }
+        auto& previous=editor_model_assets_[slot];
+        if (previous.skin_asset_set) {
+            spare_skin_sets_.push_back(previous.skin_asset_set);
+            clear_skinned_model_poses();
+        }
+        for (const auto& part:previous.submeshes) {
+            if (part.tessellation.enabled() && spom_material_count_) --spom_material_count_;
+            if (part.gi_count) {
+                const auto end=part.gi_first+part.gi_count+part.gi_coarse_count;
+                auto first=part.gi_first;
+                auto next=retired_gi_ranges_.lower_bound(first);
+                if (next!=retired_gi_ranges_.begin()) {
+                    auto prior=std::prev(next);
+                    if (prior->first+prior->second==first) {
+                        first=prior->first;
+                        retired_gi_ranges_.erase(prior);
+                    }
+                }
+                auto length=end-first;
+                if (next!=retired_gi_ranges_.end() && next->first==end) {
+                    length+=next->second;
+                    retired_gi_ranges_.erase(next);
+                }
+                retired_gi_ranges_.emplace(first,length);
+            }
+        }
+        std::swap(previous,editor_model_assets_[*added]);
+        editor_model_asset_lookup_.at(path)=slot;
+        editor_model_assets_.pop_back();
+        ++count;
+    }
+    if (count || !refreshed.empty()) {
+        invalidate_editor_scene();
+        gpu_packet_revision_=0;
+        packet_document_revision_=0;
+        static_shadow_valid_=static_shadow_clean_live_mask_=0;
+        point_shadow_valid_.fill(false);
+        ++caster_revision_;
+        sky_occluders_dirty_=true;
+        gi_scene_revision_=0;
+        voxel_scene_.clear();
+        voxel_job_active_=voxel_job_start_=voxel_job_finishes_=false;
+        voxel_cascades_={};
+        for (auto& frame:frames_) frame.visibility.scene_revision=0;
+    }
+    return count;
+}
+
+void VulkanRenderer::reserve_asset_requests() {
+    const auto demand = asset_requests_.size() + cold_models_.size() + deferred_models_.size();
+    asset_requests_.reserve(std::min<std::size_t>(maximum_editor_model_assets, demand));
+}
+
 void VulkanRenderer::enable_async_assets() {
-    asset_requests_.reserve(1024);
+    // Requests are moved into the work list from the visibility path.
+    // Reserve their storage at scene publication, outside the frame loop.
+    reserve_asset_requests();
     asset_preparation_.start();
     async_assets_ = true;
 }
@@ -55,8 +211,8 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_model(const std
             error = request->error;
             return {};
         }
-        if (asset_requests_.size() >= 1024) {
-            error = "Asset request cache reached its 1024-entry limit";
+        if (asset_requests_.size() >= maximum_editor_model_assets) {
+            error = "Asset requests exceed the scene record limit";
             return {};
         }
         asset_requests_.push_back({root, std::string(path)});
@@ -163,7 +319,6 @@ void VulkanRenderer::preload_editor_models_batch(
 
         std::size_t projected_model_count = editor_model_assets_.size();
         VkDeviceSize projected_model_gpu_bytes = editor_model_gpu_bytes_;
-        std::uint32_t projected_material_descriptors = editor_material_descriptor_count_;
         std::uint64_t projected_gi_tris = voxel_triangle_count_;
 
         for (std::size_t mi = 0U; mi < prepared.models.size(); ++mi) {
@@ -227,16 +382,11 @@ void VulkanRenderer::preload_editor_models_batch(
                 continue;
             }
             if (projected_model_count >= maximum_editor_model_assets) {
-                fail_model("The editor model cache reached its bounded 1024-asset limit.");
+                fail_model("Resident models exceed the scene record limit.");
                 continue;
             }
-            const std::size_t descriptor_count = std::max<std::size_t>(model.materials.size(), 1U);
-            if (descriptor_count > maximum_editor_material_descriptors - projected_material_descriptors) {
-                fail_model("Model '" + entry.path +
-                           "' exceeds the bounded editor material descriptor cache.");
-                continue;
-            }
-
+            // Resolve shared bindings only after the texture uploads and
+            // fallbacks are known, in the common publication path.
             std::size_t model_staging = 0U;
             bool staging_ok = true;
             const auto add_aligned_stage = [&](const std::size_t raw_bytes) {
@@ -321,7 +471,6 @@ void VulkanRenderer::preload_editor_models_batch(
 
             ++projected_model_count;
             projected_model_gpu_bytes += gpu_bytes;
-            projected_material_descriptors += static_cast<std::uint32_t>(descriptor_count);
             projected_gi_tris += model_gi_tris;
             valid_models.push_back(std::move(vm));
         }
@@ -520,7 +669,7 @@ void VulkanRenderer::select_cold_groups(const SceneDocument& scene,const SceneRe
 }
 
 void VulkanRenderer::request_visible_geometry() {
-    if (!async_assets_ || asset_requests_pending_>=2 || asset_requests_.size()>=1024) return;
+    if (!async_assets_ || asset_requests_pending_>=2 || asset_requests_.size() >= maximum_editor_model_assets) return;
     const auto& vp=previous_unjittered_view_projection_;
     const glm::vec3 direction=glm::normalize(glm::vec3(vp[0].w,vp[1].w,vp[2].w));
     const ViewFrustum camera(vp);
@@ -575,7 +724,7 @@ void VulkanRenderer::request_finer_model(unsigned index,unsigned level) noexcept
 }
 
 void VulkanRenderer::pump_geometry() {
-    if (!async_assets_ || asset_requests_pending_>=2 || asset_requests_.size()>=1024) return;
+    if (!async_assets_ || asset_requests_pending_>=2 || asset_requests_.size() >= maximum_editor_model_assets) return;
     for (auto it=deferred_models_.begin();it!=deferred_models_.end();++it) {
         const auto current=find_editor_model_asset_index(it->path);
         if (!current || !editor_model_assets_[*current].finer_requested) continue;

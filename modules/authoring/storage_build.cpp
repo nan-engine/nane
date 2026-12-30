@@ -1,5 +1,6 @@
 #include "gameplay_framework.hpp"
 #include "storage_build.hpp"
+#include "segment_replacement.hpp"
 #include "binary_store.hpp"
 #include "dev_asset_tree.hpp"
 #include "project_shaders.hpp"
@@ -23,6 +24,8 @@
 #include <iostream>
 #include <set>
 #include <stdexcept>
+#define XXH_INLINE_ALL
+#include <xxhash.h>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -1052,23 +1055,37 @@ BuildSummary cook(const fs::path& root,const ProjectManifest& manifest,const Sou
     summary.generation=index.generation;
     return summary;
 }
-bool edit_document(const fs::path& path,Json doc,bool erase,std::string& error) {
-    try {
-        const auto file=fs::absolute(path).lexically_normal();
-        auto assets=file.parent_path();
-        while (!assets.empty() && assets!=assets.root_path() && assets.filename()!="assets")
-            assets=assets.parent_path();
-        const auto root=assets.parent_path();
-        check(assets.filename()=="assets" && binary_store(root) && !linked(assets) && !linked(assets/"store.nane"),
-              "Expected a binary project asset");
-        const auto name=content_name(file.lexically_relative(assets));
+std::shared_ptr<AssetVfs> publish_documents(const fs::path& assets, std::span<DocumentEdit> edits,
+                                             bool guarded, bool erase) {
+    const auto root=assets.parent_path();
+    check(assets.filename()=="assets" && binary_store(root) && !linked(assets) && !linked(assets/"store.nane"),
+          "Expected a binary project asset");
+    check(!edits.empty(),"Empty document transaction");
+    WriterLock lock(root,".nane/work/ddc.lock");
+    const auto view=AssetVfs::open(root,true);
+    auto index=view->index();
+    auto rules=Json::from_msgpack(index.rules);
+    const auto checkpoint=index_path(root,true);
+    struct Pending { std::string name; ContentEntry entry; Bytes data; };
+    std::vector<Pending> pending;
+    Strings removed;
+    std::set<std::string> names;
+    for (const auto& edit:edits) {
+        const auto& name=edit.path;
         check(canonical_asset_name(name) && !slot(name) && distributable(name) &&
               (name.ends_with(".json") || name.ends_with(".nanecanvas")),"Invalid document name: "+name);
-        WriterLock lock(root,".nane/work/ddc.lock");
-        const auto view=AssetVfs::open(root,true);
-        auto index=view->index();
-        auto rules=Json::from_msgpack(index.rules);
+        check(names.insert(name).second,"Duplicate document in transaction: "+name);
+        // Discover references to documents created in this same batch.
+        index.assets.try_emplace(name);
+    }
+    for (auto& edit:edits) {
+        const auto& name=edit.path;
+        auto& doc=edit.value;
         const auto previous=view->lookup(name);
+        if (guarded) {
+            const auto current=previous ? std::optional{previous->hash} : std::nullopt;
+            check(current==edit.expected,"VFS_CONFLICT: "+name+" changed. Read the current revision before retrying.");
+        }
         const auto format=doc.is_object() && doc.contains("format") && doc.at("format").is_string()
             ? doc.at("format").get<std::string>() : std::string{};
         const bool scene=format=="nane_scene";
@@ -1083,10 +1100,9 @@ bool edit_document(const fs::path& path,Json doc,bool erase,std::string& error) 
         check(!name.ends_with(".nanetexture.json") && !name.ends_with(".naneasset.json"),
               "Changing a model or texture requires importing the associated payload");
         check(index.generation<UINT64_MAX,"Out of catalog generations");
-        const auto checkpoint=index_path(root,true);
         if (erase) {
             check(previous && author_only,"Cannot erase a runtime document");
-            index.assets.erase(name);
+            removed.push_back(name);
             rules["_author_only"].erase(name);
         } else {
             std::set<std::string> deps;
@@ -1102,29 +1118,63 @@ bool edit_document(const fs::path& path,Json doc,bool erase,std::string& error) 
             auto data=scene || prefab ? compile_document(std::move(doc),entry) : Json::to_msgpack(doc);
             entry.derived=asset_hash(data);
             if (previous && previous->hash==entry.derived && previous->dependencies==entry.dependencies &&
-                view->read_all(*previous,1ULL<<31)==data) return true;
-            index.assets.erase(name);
-            SegmentWriter writer(checkpoint.parent_path(),index,true,256U<<10,rules.at("_segment_epoch").get<std::uint64_t>());
-            writer.add(name,std::move(entry),std::move(data));
-            writer.finish();
+                view->read_all(*previous,1ULL<<31)==data) continue;
+            pending.push_back({name,std::move(entry),std::move(data)});
             if (author_only) rules["_author_only"][name]=true;
         }
-        ++index.generation;
-        index.rules=Json::to_msgpack(rules);
-        validate_rules(index,rules);
-        auto bytes=encode_index(index);
-        auto published=AssetVfs::preview_dev(root,bytes);
-        if (!erase) {
-            const auto& saved=published->index().assets.at(name);
-            check(asset_hash(published->read_all(saved,1ULL<<31))==saved.hash,"Edited payload did not verify");
+    }
+    if (pending.empty() && removed.empty()) return view;
+    for (const auto& name:removed) index.assets.erase(name);
+    SegmentWriter writer(checkpoint.parent_path(),index,true,256U<<10,rules.at("_segment_epoch").get<std::uint64_t>());
+    for (auto& item:pending) {
+        index.assets.erase(item.name);
+        writer.add(item.name,std::move(item.entry),std::move(item.data));
+    }
+    writer.finish();
+    ++index.generation;
+    index.rules=Json::to_msgpack(rules);
+    validate_rules(index,rules);
+    auto bytes=encode_index(index);
+    auto published=AssetVfs::preview_dev(root,bytes);
+    for (const auto& item:pending) {
+        const auto& saved=published->index().assets.at(item.name);
+        check(asset_hash(published->read_all(saved,1ULL<<31))==saved.hash,"Edited payload did not verify");
+    }
+    save(checkpoint,bytes);
+    if (auto mount=mounted_assets(assets); mount && mount->index().binary)
+        mount->pending_edit.store(published);
+    return published;
+}
+
+bool edit_document(const fs::path& path,Json doc,bool erase,std::string& error) {
+    try {
+        const auto file=fs::absolute(path).lexically_normal();
+        auto assets=file.parent_path();
+        while (!assets.empty() && assets!=assets.root_path() && assets.filename()!="assets")
+            assets=assets.parent_path();
+        const auto root=assets.parent_path();
+        check(assets.filename()=="assets" && binary_store(root) && !linked(assets) && !linked(assets/"store.nane"),
+              "Expected a binary project asset");
+        DocumentEdit edit{content_name(file.lexically_relative(assets)),std::move(doc),{}};
+        // A mounted writer must not silently overwrite another process' newer version.
+        const auto mount=mounted_assets(assets);
+        if (mount) {
+            const auto pending=mount->pending_edit.load();
+            if (const auto* entry=(pending ? pending : mount)->lookup(edit.path)) edit.expected=entry->hash;
         }
-        save(checkpoint,bytes);
-        if (auto mount=mounted_assets(assets); mount && mount->index().binary)
-            mount->pending_edit.store(std::move(published));
+        publish_documents(assets,std::span(&edit,1),bool(mount),erase);
         return true;
     } catch (const std::exception& ex) { error=ex.what(); return false; }
 }
 } // namespace
+
+std::shared_ptr<AssetVfs> commit_documents(const fs::path& assets, std::span<DocumentEdit> edits,
+                                           std::string& error) {
+    error.clear();
+    try {
+        return publish_documents(fs::absolute(assets).lexically_normal(),edits,true,false);
+    } catch (const std::exception& ex) {error=ex.what();return {};}
+}
 
 bool store_document(const fs::path& file,Json doc,std::string& error) {
     return edit_document(file,std::move(doc),false,error);
@@ -1140,6 +1190,11 @@ std::string binary_package_revision(const AssetVfs& view,std::string_view entry)
 }
 
 namespace {
+void erase_package_member(AssetIndex& index,Json& rules,const std::string& name) {
+    index.assets.erase(name);
+    for (const auto* key:{"_outputs","_cutoffs","_texture_views","_render_bounds","_author_only"})
+        if (rules.contains(key)) rules.at(key).erase(name);
+}
 void replace_package(AssetIndex& index,Json& rules,const AssetIndex& incoming,const BinaryPackageUpdate& update) {
     check(incoming.assets.contains(update.entry) && parse_scene_uuid(update.revision) &&
           update.revision!=update.previous,"Invalid package entry or revision: "+update.entry);
@@ -1154,9 +1209,7 @@ void replace_package(AssetIndex& index,Json& rules,const AssetIndex& incoming,co
             check(old!=index.assets.end() && hash==old->second.hash,"Package asset changed: "+name);
             if (auto next=incoming.assets.find(name); next!=incoming.assets.end())
                 check(next->second.kind==old->second.kind,"Cannot change asset type: "+name);
-            index.assets.erase(old);
-            for (const auto* key:{"_outputs","_cutoffs","_texture_views","_render_bounds","_author_only"})
-                if (rules.contains(key)) rules.at(key).erase(name);
+            erase_package_member(index,rules,name);
         }
         for (const auto& [name,e]:index.assets)
             for (const auto& dep:e.dependencies)
@@ -1964,7 +2017,276 @@ Json migrate_binary(const fs::path& root,const ProjectManifest& manifest) {
     fs::rename(dir,root/"assets/store.nane");
     return receipt;
 }
+
+using RemovalRanges=std::map<std::uint32_t,std::map<std::uint64_t,std::uint64_t>>;
+
+void verify_member(const AssetVfs& view,const std::string& name,const ContentEntry& entry) {
+    // A member can be much larger than a block. Check its complete published
+    // hash in logical order, in addition to the per-block CRCs checked by VFS.
+    XXH3_state_t state{};
+    check(XXH3_64bits_reset(&state)==XXH_OK,"Cannot initialize member hash");
+    Bytes bytes;
+    for (const auto& block:entry.blocks) {
+        bytes.resize(block.size);
+        view.read_range(entry,block.logical,bytes);
+        check(XXH3_64bits_update(&state,bytes.data(),bytes.size())==XXH_OK,"Cannot hash package member");
+    }
+    check(XXH3_64bits_digest(&state)==entry.hash,"Package payload changed: "+name);
+}
+
+void check_removal_references(const AssetVfs& view,const AssetIndex& next,const Json& rules,
+                              const std::set<std::string>& removed) {
+    auto reject=[&](const std::string& owner,const std::string& dep) {
+        if (removed.contains(dep)) throw std::runtime_error("Package asset is still referenced: "+owner+" -> "+dep);
+    };
+    for (const auto& [name,entry]:next.assets)
+        for (const auto& dep:entry.dependencies) reject(name,dep);
+    // Some references (audio, sublevels, authoring metadata, and imports made
+    // against a private staging tree) are intentionally absent from the DAG.
+    auto scan=[&](const std::string& owner,const Json& doc,const fs::path& parent={}) {
+        std::set<std::string> found;
+        refs(doc,removed,parent,found);
+        if (!found.empty()) reject(owner,*found.begin());
+    };
+    for (const auto* key:{"_outputs","_cutoffs","_texture_views"})
+        if (rules.contains(key)) scan(key,rules.at(key));
+    for (const auto& [name,entry]:next.assets) {
+        if (entry.kind!="meta" && entry.kind!="scene" && entry.kind!="prefab") continue;
+        auto parent=path_of(name).parent_path();
+        if (parent.filename()=="materials" || parent.filename()=="textures") parent=parent.parent_path();
+        if (entry.kind=="meta") {
+            scan(name,Json::from_msgpack(view.read_all(entry,1ULL<<31)),parent);
+        } else if (entry.sections.size()>1 && entry.sections.at(1).kind=="hierarchy") {
+            Json globals;
+            PreparedRows rows(view,entry,globals);
+            scan(name,globals,parent);
+            PreparedRows::Node node;
+            for (std::uint32_t i=0;i<rows.count;++i) {
+                rows.next(node);
+                scan(name,node.properties,parent);
+            }
+        } else scan(name,restore_document(view,entry),parent);
+    }
+}
+
+RemovalRanges retire_packages(const AssetVfs& view,AssetIndex& next,Json& rules,
+                              const std::set<std::string>& selection,Json& report) {
+    check(rules.contains("_packages") && rules.at("_packages").is_object(),"No published Dev packages");
+    auto& packages=rules.at("_packages");
+    std::set<std::string> removed;
+    std::set<std::uint64_t> startup_keys;
+    RemovalRanges retired;
+    for (const auto& entry:selection) {
+        check(packages.contains(entry),"Unknown package entry: "+entry);
+        const auto& package=packages.at(entry);
+        const auto version=package.at("revision").get<std::string>();
+        const auto& members=package.at("members");
+        check(parse_scene_uuid(version).has_value() && members.is_object() && members.contains(entry),
+              "Invalid package revision or inventory: "+entry);
+        auto& summary=report["packages"][entry];
+        summary["revision"]=version;
+        for (const auto& [name,hash]:members.items()) {
+            const auto asset=view.index().assets.find(name);
+            check(removed.insert(name).second,"Duplicate package ownership: "+name);
+            check(asset!=view.index().assets.end() && hash.is_number_unsigned() &&
+                  hash.get<std::uint64_t>()==asset->second.hash,"Package asset changed: "+name);
+            verify_member(view,name,asset->second);
+            summary["members"][name]=std::to_string(asset->second.hash);
+            for (const auto& block:asset->second.blocks) {
+                retired[block.volume].emplace(block.offset,block.size);
+                startup_keys.insert(startup_block_key(asset->second,block));
+            }
+            erase_package_member(next,rules,name);
+        }
+        packages.erase(entry);
+    }
+    for (const auto& [owner,package]:packages.items()) {
+        const auto& members=package.at("members");
+        check(members.is_object() && members.contains(owner),"Invalid package inventory: "+owner);
+        for (const auto& [name,hash]:members.items())
+            if (removed.contains(name)) throw std::runtime_error("Package member also owned by "+owner+": "+name);
+    }
+    check_removal_references(view,next,rules,removed);
+    // The VFS parser already rejects partial overlaps and unequal aliases.
+    // Subtract the union of all surviving extents before merging adjacent ones.
+    std::uint64_t shared=0;
+    for (const auto& [name,entry]:next.assets) {
+        for (const auto& block:entry.blocks) {
+            const auto volume=retired.find(block.volume);
+            if (volume!=retired.end() && volume->second.erase(block.offset)) shared+=block.size;
+            if (!startup_keys.empty()) startup_keys.erase(startup_block_key(entry,block));
+        }
+    }
+    for (const auto* key:{"_startup_io","_startup_editor"}) {
+        if (!rules.contains(key)) continue;
+        auto& layout=rules.at(key).get_ref<Json::array_t&>();
+        std::erase_if(layout,[&](const Json& id){return startup_keys.contains(id.get<std::uint64_t>() & ~startup_reused);});
+    }
+    std::erase_if(retired,[](const auto& pair){return pair.second.empty();});
+    for (auto& [volume,ranges]:retired) {
+        for (auto it=ranges.begin();it!=ranges.end();) {
+            auto following=std::next(it);
+            if (following!=ranges.end() && it->first+it->second==following->first) {
+                it->second+=following->second;
+                ranges.erase(following);
+            } else ++it;
+        }
+    }
+    report["member_count"]=removed.size();
+    report["shared_bytes_preserved"]=shared;
+    return retired;
+}
+
+void verify_survivors(const AssetVfs& view,const AssetIndex& next,const RemovalRanges& retired) {
+    Bytes bytes;
+    for (const auto& [name,entry]:next.assets) {
+        for (const auto& block:entry.blocks) {
+            const auto segment=retired.find(block.volume);
+            if (segment==retired.end()) continue;
+            const auto& ranges=segment->second;
+            const auto end=ranges.lower_bound(block.offset+block.size);
+            if (end!=ranges.begin()) {
+                const auto& [offset,length]=*std::prev(end);
+                check(offset+length<=block.offset,"Retired extent overlaps live data: "+name);
+            }
+            bytes.resize(block.size);
+            view.read_range(entry,block.logical,bytes);
+        }
+    }
+}
 } // namespace
+
+Json remove_dev_packages(const fs::path& project,std::span<const std::string> entries,const DevPackageRemoval& options) {
+#ifdef _WIN32
+    check(!project.empty(),"Missing Dev project");
+    std::set<std::string> selection;
+    check(!entries.empty(),"Expected at least one exact Dev package entry");
+    for (const auto& entry:entries) {
+        check(canonical_asset_name(entry),"Invalid package entry: "+entry);
+        check(selection.insert(entry).second,"Duplicate package entry: "+entry);
+    }
+    const auto root=fs::absolute(project).lexically_normal();
+    const auto checkpoint=index_path(root,true);
+    const auto dir=checkpoint.parent_path();
+    check(binary_store(root) && !linked(root) && !linked(root/"assets") && !linked(dir) && !linked(checkpoint),
+          "Removal requires an existing binary Dev V2 store");
+    std::optional<WriterLock> writer;
+    if (options.apply) writer.emplace(root,".nane/work/ddc.lock");
+    else if (fs::exists(root/".nane/work/ddc.lock")) throw StorageWriterBusy{};
+    const auto original=bytes_of(checkpoint);
+    auto next=AssetVfs::preview_dev(root,original)->index();
+    auto rules=Json::from_msgpack(next.rules);
+    check(next.binary && next.generation<UINT64_MAX && rules.at("_segment_epoch").is_number_unsigned(),
+          "Invalid binary Dev catalog or generation");
+    const auto epoch=rules.at("_segment_epoch").get<std::uint64_t>();
+    const auto segment=[&](std::uint32_t id){return dir/dev_volume_name(dir,epoch,id);};
+    auto stamp=[&] {
+        // An interrupted paired publication uses this revision to recover
+        // its source archive. Never erase that evidence during recovery.
+        for (const auto& name:selection) {
+            const auto folder=root/".assets.nane-studio-exports"/path_of(name);
+            check(!fs::exists(folder/".publish.lock") && !fs::exists(folder/".work/pending.json"),
+                  "Active or unfinished package publication: "+name);
+        }
+        Json state=Json::array({asset_hash(original),selection,options.purge_data,
+                               asset_hash(bytes_of(root/project_manifest_filename)),fingerprint(root,{})});
+        for (std::uint32_t i=0;i<next.volumes;++i) state.push_back(revision(segment(i)));
+        return std::to_string(asset_hash(Json::to_msgpack(state)));
+    };
+    const auto token=stamp();
+    check(options.expected.empty() || options.expected==token,"Stale removal token. Run --dry-run again.");
+    // Open the handles used for payload verification after sampling the file
+    // identities. A rename during validation will invalidate the final stamp.
+    const auto view=AssetVfs::preview_dev(root,original);
+    ProjectManifest manifest;
+    std::string error;
+    if (!load_project_manifest(root/project_manifest_filename,manifest,error)) throw std::runtime_error(error);
+    check(manifest.storage==StorageMode::dev,"Package removal requires a Dev V2 project");
+    Json report={{"mode",options.apply?"apply":"dry-run"},{"token",token},{"purge_data",options.purge_data},
+                 {"previous_generation",next.generation},{"generation",next.generation+1},
+                 {"segments",Json::array()},{"purged_bytes",0}};
+    const auto retired=retire_packages(*view,next,rules,selection,report);
+    check(next.assets.contains(manifest.startup_scene) && next.assets.at(manifest.startup_scene).kind=="scene",
+          "Missing or selected startup scene: "+manifest.startup_scene);
+    const auto project_rules=plan_rules(root,manifest);
+    auto check_project_rules=[&](const Json& settings) {
+        validate_rules(next,settings);
+        for (const auto& name:settings.value("include",Strings{}))
+            check(!view->index().assets.contains(name) || next.assets.contains(name),"Referenced by pack_rules.json: "+name);
+        if (settings.contains("profiles"))
+            for (const auto& profile:settings.at("profiles"))
+                if (profile.contains("texture_first_mip"))
+                    for (const auto& [name,mip]:profile.at("texture_first_mip").items())
+                        check(!view->index().assets.contains(name) || next.assets.contains(name),"Referenced by profile: "+name);
+    };
+    check_project_rules(rules);
+    check_project_rules(project_rules);
+    if (fs::exists(root/"ship_files.json"))
+        for (const auto& name:document(root/"ship_files.json").at("files").get<Strings>())
+            check(!view->index().assets.contains(name) || next.assets.contains(name),"Referenced by ship_files.json: "+name);
+    ++next.generation;
+    next.rules=Json::to_msgpack(rules);
+    const auto candidate=encode_index(next);
+    AssetVfs::preview_dev(root,candidate);
+    std::uint64_t unique=0,staging=0;
+    for (const auto& [id,ranges]:retired) {
+        const auto file=segment(id);
+        const auto size=fs::file_size(file);
+        check(size<=UINT64_MAX-staging,"Segment sizes overflow");
+        staging+=size;
+        Json intervals=Json::array();
+        for (const auto& [offset,length]:ranges) {
+            intervals.push_back({{"offset",offset},{"length",length}});
+            unique+=length;
+        }
+        report["segments"].push_back({{"file",content_name(file.filename())},{"size",size},{"ranges",std::move(intervals)}});
+    }
+    report["unique_bytes"]=unique;
+    report["staging_bytes"]=options.purge_data ? staging : 0;
+    std::map<std::uint32_t,storage::SegmentReplacement> replacements;
+    if (options.purge_data) {
+        const auto available=fs::space(dir).available;
+        report["available_bytes"]=available;
+        if (options.apply)
+            check(available>=staging && available-staging>=candidate.size(),"Insufficient free space for affected segments");
+        for (const auto& [id,ranges]:retired)
+            replacements.try_emplace(id,segment(id));
+        verify_survivors(*view,next,retired);
+        if (options.apply)
+            for (auto& [id,replacement]:replacements) replacement.prepare(retired.at(id));
+    }
+    check(token==stamp() && bytes_of(checkpoint)==original,"Project changed while preparing package removal");
+    if (!options.apply) return report;
+
+    // Commit the entire logical removal once. Only the new snapshot is allowed
+    // to observe replacement files, each of which is valid for that snapshot.
+    replace_if_unchanged(checkpoint,original,candidate);
+    try {
+        check(encode_index(AssetVfs::open(root,true)->index())==candidate,"Published Dev catalog did not verify");
+    } catch (...) {
+        replace_if_unchanged(checkpoint,candidate,original);
+        throw;
+    }
+    try {
+        for (auto& [id,replacement]:replacements) replacement.install();
+        auto published=AssetVfs::open(root,true);
+        check(encode_index(published->index())==candidate,"Unexpected Dev catalog after package removal");
+        if (options.purge_data) {
+            for (auto& [id,replacement]:replacements) replacement.verify_zeroes(retired.at(id));
+            verify_survivors(*published,published->index(),retired);
+            report["purged_bytes"]=unique;
+        }
+        if (auto mount=mounted_assets(root/"assets"); mount && mount->index().binary)
+            mount->pending_edit.store(std::move(published));
+    } catch (const std::exception& ex) {
+        // Never roll back a catalog to point at an already retired range.
+        throw std::runtime_error("Dev catalog committed, physical cleanup or verification incomplete: "+std::string(ex.what()));
+    }
+    return report;
+#else
+    throw std::runtime_error("Dev package removal requires Windows");
+#endif
+}
 
 bool manage_storage(const fs::path& project,std::string_view action,std::string_view id,std::string& report) {
     return manage_storage(project,action,id,report,{});

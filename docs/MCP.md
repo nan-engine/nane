@@ -53,6 +53,7 @@ user's permissions. See [Project plugins](PROJECT_PLUGINS.md) for version and li
 | --- | --- |
 | Query support and performance | `debug.get_capabilities`, `debug.get_state`, `debug.get_metrics`, `debug.reset_metrics` |
 | Move the camera | `input.key` with `{"key":"w","action":"down"}`, `input.mouse_move` with `{"delta_x":120,"delta_y":-25}`, then `input.key` with `action:"up"` |
+| Use the player menu | While the game UI requests a cursor, `input.mouse_move` moves it in output pixels and returns the clamped `x` and `y`. Use `input.mouse_button` with `{"button":"left","action":"press"}` to click without capturing the mouse. Use `down` and `up` for a drag. |
 | Scroll horizontally or vertically | `input.mouse_wheel` with `{"delta_x":0,"delta_y":0.5}` adds fractional steps for the next frame. Positive X scrolls right and positive Y scrolls up. |
 | Release input | `input.release_all` clears held controls. Escape releases mouse capture. |
 | Change rendering | The `render` tools control mode, instance count, workload, presentation, shadows, exposure, AA and motion blur. Inspect state for the actual mode. |
@@ -71,7 +72,7 @@ Use `editor.selection.set` and `editor.camera.focus_selection` to frame a node. 
 
 Call `editor.scene.save` to write the canonical scene and then the workspace. In stdio sessions the editor reads and writes `imgui.ini` in the working directory. Use a separate working directory per test project. A workspace write error reports that the scene was saved and allows a retry.
 
-For Dev projects, `editor.get_state` reports the mounted catalog in `storage.generation`. After a changed scene is saved, wait for this value to advance before checking the effect of the file watcher. `storage.editor_asset_resets` counts full cache resets requested by the editor after changes to assets or model bindings. A scene-only save keeps that counter unchanged.
+For Dev projects, `editor.get_state` reports the mounted catalog in `storage.generation`. After a changed scene is saved, wait for this value to advance before checking the effect of the file watcher. `storage.editor_asset_resets` counts full cache resets. In binary Dev projects, watch `scene_merges`, `changed_scene_slots`, `material_updates`, `model_updates`, `resident_models` and `external_conflict` to distinguish partial updates from a reset.
 
 To click a visible surface, call `editor.selection.set` with `{"viewport_x":0.5,"viewport_y":0.5}` for the center of Scene View. Coordinates run from 0 to 1, starting at the top left of the scene image. Omit `id` and ray arguments. The response includes the visible `hit` (null on background), the resulting selection and an optional scatter `placement`. With `"extend":true`, clicking a selected node removes it from the group.
 
@@ -86,6 +87,53 @@ To click a visible surface, call `editor.selection.set` with `{"viewport_x":0.5,
 In 0.1.9 the editor reports the effective Weather panel state in `weather.get` as
 `editor_panel_open`. Inspect `providers` for the active services. `editor.weather.preview`
 requires Weather. `weather.simulate` requires Weather, Clouds and Storm.
+
+## Edit binary Dev V2 resources
+
+Start the local stdio adapter with Windows Python and a built `nane_content_cooker.exe`.
+
+```bat
+python -B scripts\vfs_mcp.py --projects-root "%USERPROFILE%\Documents\nane\Projects"
+```
+
+Pass the direct project folder name as `project` on every call. For one project, start the adapter
+with `--project <project-directory>` instead and omit `project` from requests. Use `--cooker <exe>`
+to select a build. The adapter works without a running editor. It reads saved resources through
+the native VFS and publishes through the Dev writer. Unsaved UI edits stay in the editor.
+
+| Tool | Arguments and result |
+| --- | --- |
+| `vfs.list` | Filter by `prefix`, `search` or `kind`. Use `offset` and `limit` (1 to 1000). Paths are relative to the virtual assets root. |
+| `vfs.read_json` | Supply `path` and optionally a node `uuid` or JSON `pointer`. Read `value`, `revision` and `generation`. For large scenes page through `pointer: "/nodes"` with `limit`. |
+| `vfs.diff` | Supply the same scope and a proposed `value`. Returns a JSON Patch relative to the document or selected node, including any pointer prefix. |
+| `vfs.patch_json` | Apply up to 1024 JSON Patch operations (`test`, `add`, `replace`, `remove`) with `expected`. |
+| `vfs.write_json` | Replace a document or selected node with `value`. Use `expected: null` only for a new document. |
+| `vfs.transaction` | Pass 1 to 256 edits in `edits`. Each needs `path`, `expected`, either `patch` or `value`, and optionally `uuid`. All changes publish in one catalog generation or none do. |
+
+Use `vfs.read_json` on one node before changing it.
+
+```json
+{"project":"demo","path":"scenes/main.json","uuid":"311aea7e-dcef-4ad5-9865-4ae5ae07f7c8"}
+```
+
+Copy the returned `revision` into `expected` for `vfs.patch_json`. The token below is illustrative.
+
+```json
+{"project":"demo","path":"scenes/main.json","uuid":"311aea7e-dcef-4ad5-9865-4ae5ae07f7c8","expected":"n:123456","patch":[{"op":"replace","path":"/name","value":"Bridge"}]}
+```
+
+Node revisions (`n:`) let different agents change different UUIDs in the same scene or prefab.
+Use a document revision (`d:`) for structural changes, including adding, deleting or reparenting nodes.
+Keep parent indices and other references valid. Supply stable UUIDs for new nodes. A pointer narrows
+the returned value while retaining the selected scope's revision. On `VFS_CONFLICT`, reread the scope,
+compare the new value and reapply only the intended changes. Never retry an old replacement with a fresh token.
+Scene, prefab and metadata documents support JSON editing. Import models and textures with their payloads.
+
+In Edit mode the editor reconciles the open scene by UUID and preserves surviving handles and selection.
+Play, active edits, preview and pending asset uploads can delay application. Independent local edits
+are kept as one undo step against the new saved scene. Earlier undo and redo history is cleared on an
+external scene merge. A conflicting edit leaves local work in place and blocks an outdated save.
+Use **Save Scene As** to preserve a separate copy or reopen the saved scene.
 
 ## Inspect a saved scene without launching the editor
 

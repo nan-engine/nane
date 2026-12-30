@@ -206,6 +206,63 @@ bool check_world(const nane::GameModuleHostContext& host) {
 }
 ```
 
+#### Externally stepped rigid bodies
+
+The standard `jolt` DLL also publishes `NaneRigidBodiesV1` as `nane.rigid_bodies` version 1.
+An existing `NanePhysicsV1` provider can continue to run without this table.
+Enable Jolt in **File → Project plugins** or set `standard.jolt` to `true` in
+`nane.plugins.json` and reopen the project. An external pin for `jolt` takes precedence.
+Refresh any bundled runtime so its private DLL and catalog match.
+
+Construct a [RigidBodyWorld](../src/physics_simulation.hpp) during module configuration or later.
+Keep one instance for all bodies that should interact. Use one owner thread per world and
+release it before the host unloads the DLL.
+
+```cpp
+#include "physics_simulation.hpp"
+
+bool simulate(NaneServices services, NaneRigidBodyState& result) {
+    nane::RigidBodyWorld world(services);
+    if (!world || !world.set_gravity({0, 0, 0})) return false;
+    NaneDynamicBox box{};
+    box.state.rotation = {0, 0, 0, 1};
+    box.state.linear_velocity = {1, 0, 0};
+    box.half_extent = {.5f, .3f, .4f};
+    box.mass = 2;
+    box.friction = .4f;
+    box.restitution = .25f;
+    box.allowed_dofs = NANE_DOF_TRANSLATION_X | NANE_DOF_TRANSLATION_Z | NANE_DOF_ROTATION_Y;
+    box.ccd = 1;
+    const auto id = world.add_box(box);
+    if (id == world.invalid) return false;
+    auto input = box.state;
+    input.angular_velocity.y = .5f;
+    return world.set_state(id, input) && world.step(1.f / 480.f) &&
+           world.get_state(id, result) && world.remove(id);
+}
+```
+
+Each positive step calls Jolt once with the given seconds. The caller owns time accumulation.
+Check the result before consuming a step. A solver capacity failure can occur after simulation
+has advanced. There is no automatic retry. Dynamic boxes use zero damping and stay awake.
+The standard provider supports 1024 live bodies per world and uses Jolt's default speed limits
+(500 m/s and 15π rad/s). It rejects writes above those limits.
+
+Supply a nonzero quaternion in XYZW order. The provider normalizes it. The mask controls
+world-space velocities and simulation axes. Explicit pose writes can reposition a locked axis.
+Use `NANE_DOF_ALL` for free motion. Set each local principal moment in `box.inertia` in kg·m²
+or leave that component zero for a uniform solid box. A nonzero `ccd` selects Jolt linear casts.
+Handles are local to the creating world and expire on removal.
+
+The C ABI is in [nane_physics.h](../src/nane_physics.h). A native test can load
+`bin/plugins/jolt/nane_jolt.dll` by absolute path and call the `nane_plugin_v2` export.
+The standard Jolt plugin has no startup callback. Check `NanePluginV2::bytes` and search
+its `service_count` entries for `NANE_RIGID_BODIES_SERVICE`, version 1 and at least
+`sizeof(NaneRigidBodiesV1)` bytes. Cast that entry's `table` to `const NaneRigidBodiesV1*`,
+call `create()` and pass the returned world to the table functions. Call `destroy(world)`
+before unloading the DLL. The [provider test](../tests/provider_tests.cpp) exercises the
+same API through the normal project host and standard catalog.
+
 #### Character clothing
 
 The optional `add_curtain` and `cloth_vertices` functions support a rectangular grid with a pinned

@@ -8,6 +8,8 @@
 namespace nane {
 namespace {
 using Json = nlohmann::json;
+constexpr std::string_view editor_menu_slot = "nane.ui.editor_start_in_main_menu";
+
 struct Defaults {
     GameplayPlayerSetup player{};
     ThirdPersonCameraConfig camera{};
@@ -95,16 +97,16 @@ struct Defaults {
     template<class T>
     static constexpr const char* kind() {
         if constexpr (std::is_same_v<T,bool>) return "bool";
-        if constexpr (std::is_same_v<T,float>) return "float";
-        return "text";
+        else if constexpr (std::is_same_v<T,float>) return "float";
+        else return "text";
     }
 
     // Called only after the generic slot validator has checked types and finiteness.
-    bool read(const Json& slots, std::string& error) {
+    bool read(const Json& slots, std::string& error, GameplayStart start) {
         error.clear();
         const auto first = slots.get_ref<const Json::object_t&>().lower_bound("nane.");
         if (first == slots.get_ref<const Json::object_t&>().end() || !first->first.starts_with("nane.")) return true;
-        visit([&]<class T>(std::string_view key, T& field, float low = 0.F, float high = 0.F) {
+        const auto read_field = [&]<class T>(std::string_view key, T& field, float low = 0.F, float high = 0.F) {
             if (!error.empty()) return;
             const auto it = slots.find(key);
             if (it == slots.end()) return;
@@ -112,11 +114,16 @@ struct Defaults {
                 error = std::string(key) + " requires a " + kind<T>() + " slot.";
                 return;
             }
-            has_ui |= key.starts_with("nane.ui.");
+            // An editor-only start choice must not opt custom modules into the default HUD or auto-pause.
+            has_ui |= key.starts_with("nane.ui.") && key != editor_menu_slot;
             field = it->at("value").get<T>();
             if constexpr (std::is_same_v<T,float>)
                 if (field < low || field > high) error = "Out of range: " + std::string(key);
-        });
+        };
+        visit(read_field);
+        // Keep the optional override out of generated defaults so missing means inherit.
+        if (start == GameplayStart::editor_play)
+            read_field(editor_menu_slot, ui.start_in_main_menu);
         if (!error.empty()) return false;
         const auto& movement = player.animated_character_config.movement;
         const auto& animation = player.animated_character_config.animation;
@@ -136,7 +143,8 @@ struct Defaults {
 } // namespace
 
 bool validate_gameplay_defaults(const Json& slots, std::string& error) {
-    return Defaults{}.read(slots, error);
+    // Editor Play includes the shared fields and the optional editor setting.
+    return Defaults{}.read(slots, error, GameplayStart::editor_play);
 }
 
 bool add_gameplay_defaults(Json& slots, std::string_view prefix) {
@@ -155,13 +163,17 @@ bool add_gameplay_defaults(Json& slots, std::string_view prefix) {
 }
 
 bool GameplaySession::load_project_defaults(const SceneDocument& scene, std::string& error, bool restarting) {
+    return load_project_defaults(scene, error, restarting ? GameplayStart::restart : GameplayStart::standalone);
+}
+
+bool GameplaySession::load_project_defaults(const SceneDocument& scene, std::string& error, GameplayStart start) {
     error.clear();
     if (active_) { error = "Stop gameplay before loading defaults."; return false; }
     Defaults next;
     if (!content_asset_root_.empty()) {
         ProjectBindings bindings;
         if (!bindings.load(content_asset_root_, {}, error) ||
-            !next.read(bindings.document().at("slots"), error)) return false;
+            !next.read(bindings.document().at("slots"), error, start)) return false;
     }
     if (!next.node.empty()) {
         auto& setup = next.player;
@@ -176,7 +188,7 @@ bool GameplaySession::load_project_defaults(const SceneDocument& scene, std::str
             glm::length(glm::vec3((*world)[0])), glm::length(glm::vec3((*world)[1])),
             glm::length(glm::vec3((*world)[2]))};
     }
-    if (restarting) next.ui.start_in_main_menu = false;
+    if (start == GameplayStart::restart) next.ui.start_in_main_menu = false;
     player_setup_ = std::move(next.player);
     camera_ = ThirdPersonCamera(next.camera);
     default_camera_look_enabled_ = next.look;

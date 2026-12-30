@@ -302,6 +302,8 @@ public:
     void add_mouse_wheel(glm::vec2 delta) noexcept;
     void set_synthetic_gamepad(std::optional<GamepadState> state) noexcept;
     void release_all() noexcept;
+    // Drop the closing click/confirm, including held buttons until release.
+    void consume_menu_buttons() noexcept;
 
     // Evaluates all raw inputs against the active InputContext, updates edge
     // transitions, composite analog axes, and gamepad rumble motor timers.
@@ -314,6 +316,10 @@ public:
     [[nodiscard]] bool key_pressed(InputKey key) const noexcept {
         const auto index = static_cast<std::size_t>(key);
         return index < input_key_count && key_presses_[index];
+    }
+    [[nodiscard]] bool key_down(InputKey key) const noexcept {
+        const auto index = static_cast<std::size_t>(key);
+        return index < input_key_count && keys_down_[index];
     }
     [[nodiscard]] bool action_pressed(InputAction action) const noexcept;
     [[nodiscard]] bool action_released(InputAction action) const noexcept;

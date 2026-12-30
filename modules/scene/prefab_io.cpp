@@ -1049,7 +1049,7 @@ bool save_prefab_file(
     }
 }
 
-bool instantiate_prefab_file(
+static bool instantiate_document(const Json* supplied,
     SceneDocument& scene,
     const std::filesystem::path& asset_root,
     const std::string_view prefab_relative_path,
@@ -1086,28 +1086,32 @@ bool instantiate_prefab_file(
             error = "Invalid prefab asset path.";
             return false;
         }
-        auto view = mounted_assets(asset_root);
-        if (view) {
-            if (auto pending = view->pending_edit.load()) view = std::move(pending);
-        } else view = binary_view(asset_root);
-        if (view) {
-            auto* entry = view->lookup(prefab_relative_path);
-            if (!entry || entry->kind != "prefab" || entry->size > maximum_prefab_file_bytes) {
-                error = "Invalid V2 prefab";
-                return false;
-            }
-            if (entry->sections.size()>1 && entry->sections[1].kind=="hierarchy")
-                rows.emplace(*view,*entry,root);
-            else root=restore_document(*view,*entry);
+        if (supplied) {
+            root = *supplied;
         } else {
-            std::filesystem::path source_file;
-            if (!resolve_sandboxed_prefab_path(asset_root, prefab_relative_path, false, source_file, error)) return false;
-            if (std::filesystem::file_size(source_file) > maximum_prefab_file_bytes) {
-                error = "Prefab file exceeds 32 MiB.";
-                return false;
+            auto view = mounted_assets(asset_root);
+            if (view) {
+                if (auto pending = view->pending_edit.load()) view = std::move(pending);
+            } else view = binary_view(asset_root);
+            if (view) {
+                auto* entry = view->lookup(prefab_relative_path);
+                if (!entry || entry->kind != "prefab" || entry->size > maximum_prefab_file_bytes) {
+                    error = "Invalid V2 prefab";
+                    return false;
+                }
+                if (entry->sections.size()>1 && entry->sections[1].kind=="hierarchy")
+                    rows.emplace(*view,*entry,root);
+                else root=restore_document(*view,*entry);
+            } else {
+                std::filesystem::path source_file;
+                if (!resolve_sandboxed_prefab_path(asset_root, prefab_relative_path, false, source_file, error)) return false;
+                if (std::filesystem::file_size(source_file) > maximum_prefab_file_bytes) {
+                    error = "Prefab file exceeds 32 MiB.";
+                    return false;
+                }
+                std::ifstream input(source_file, std::ios::binary);
+                root = Json::parse(input, nullptr, false);
             }
-            std::ifstream input(source_file, std::ios::binary);
-            root = Json::parse(input, nullptr, false);
         }
         if (root.is_discarded() ||
             !root.is_object() ||
@@ -1952,6 +1956,17 @@ bool instantiate_prefab_file(
     result.instantiated_nodes =
         static_cast<std::uint32_t>(parsed_nodes.size());
     return true;
+}
+
+bool instantiate_prefab_file(SceneDocument& scene, const std::filesystem::path& assets,
+    std::string_view path, const PrefabInstantiateOptions& options, PrefabInstantiateResult& result, std::string& error) {
+    return instantiate_document(nullptr,scene,assets,path,options,result,error);
+}
+
+bool validate_prefab_json(const Json& doc, std::string_view path, std::string& error) {
+    SceneDocument scene;
+    PrefabInstantiateResult result;
+    return instantiate_document(&doc,scene,{},path,{},result,error);
 }
 
 } // namespace nane

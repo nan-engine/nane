@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cli_options.hpp"
+#include "voxel_debug.hpp"
 #include "cooked_model_asset.hpp"
 #include "cooked_texture_asset.hpp"
 #include "hair_rendering.hpp"
@@ -47,6 +48,7 @@ enum class McpCommandType : std::uint8_t {
     render_set_depth_prepass,
     render_set_hair,
     render_set_lod_fade,
+    render_set_voxel_debug,
     render_set_impostors,
     render_set_spherical_impostors,
     render_set_foliage_alpha,
@@ -325,6 +327,7 @@ struct McpCommand {
     HairRenderSettings hair{};
     std::optional<ImpostorType> impostor_type{};
     std::optional<ImpostorQuality> impostor_quality{};
+    VoxelDebugSettings voxel_debug{};
     std::optional<ImpostorDebug> impostor_debug{};
     std::optional<float> impostor_diameter_pixels{};
     FoliageAlphaMode foliage_alpha_mode = FoliageAlphaMode::always;

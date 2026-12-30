@@ -7,6 +7,12 @@
 
 namespace nane {
 
+class AssetVfs;
+struct ContentEntry;
+[[nodiscard]] bool encode_scene_json(const SceneDocument&, nlohmann::json&, std::string& error);
+[[nodiscard]] bool load_scene_json(nlohmann::json, SceneDocument&, std::string& error);
+[[nodiscard]] bool load_scene_entry(const AssetVfs&, const ContentEntry&, SceneDocument&, std::string& error);
+
 inline constexpr std::uint32_t scene_file_version = 1U;
 inline constexpr std::uintmax_t maximum_scene_file_bytes =
     128U * 1024U * 1024U;

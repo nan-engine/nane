@@ -77,7 +77,24 @@ std::string_view control_label(const InputActionSystem* input, std::size_t i) no
     return id;
 }
 
-constexpr std::size_t page_rows = 14;
+constexpr std::size_t page_rows = GameUiMenuLayout::rows_per_page;
+constexpr GameUiMenuItem main_items[]{
+    {"ui.menu.continue", GameUiMenuAction::resume},
+    {"ui.menu.new_game", GameUiMenuAction::new_game},
+    {"ui.menu.settings", GameUiMenuAction::settings},
+    {"ui.menu.quit", GameUiMenuAction::quit},
+};
+constexpr GameUiMenuItem pause_items[]{
+    {"ui.pause.resume", GameUiMenuAction::resume},
+    {"ui.pause.restart", GameUiMenuAction::restart},
+    {"ui.pause.settings", GameUiMenuAction::settings},
+    {"ui.pause.main_menu", GameUiMenuAction::main_menu},
+    {"ui.pause.quit", GameUiMenuAction::quit},
+};
+constexpr std::array<std::string_view, GameUiMenuLayout::tab_count> tab_keys{
+    "ui.settings.tab.graphics", "ui.settings.tab.audio",
+    "ui.settings.tab.controls", "ui.settings.tab.interface"};
+
 [[nodiscard]] std::uint32_t apply_alpha(const std::uint32_t rgba8, const float alpha_factor) noexcept {
     const float src_a = static_cast<float>((rgba8 >> 24U) & 0xFFU);
     const auto a = static_cast<std::uint32_t>(
@@ -140,10 +157,33 @@ constexpr std::size_t lod_slider_row = 8;
 constexpr std::size_t impostor_slider_row = 10;
 constexpr std::size_t foliage_mode_row = 11;
 constexpr std::size_t foliage_distance_row = 12;
+static_assert(lod_slider_row < page_rows && impostor_slider_row < page_rows && foliage_distance_row < page_rows);
 [[nodiscard]] UiRect lod_slider_track(const UiScaler& scaler, const UiRect& row) noexcept {
     const float y = row.center().y;
     return {{row.min.x + (row.max.x - row.min.x) * .54F, y - scaler.px(2.F)},
             {row.max.x - scaler.px(86.F), y + scaler.px(2.F)}};
+}
+
+[[nodiscard]] GameUiMenuLayout default_menu_layout(
+    const UiScaler& scaler, const bool is_settings, const std::size_t row_count) noexcept {
+    GameUiMenuLayout layout{};
+    layout.panel = compute_menu_panel_rect(scaler, is_settings);
+    if (is_settings) {
+        for (std::size_t t = 0; t < layout.tabs.size(); ++t)
+            layout.tabs[t] = compute_settings_tab_rect(scaler, layout.panel, t);
+    }
+    const auto count = std::min(row_count, page_rows);
+    for (std::size_t i = 0; i < count; ++i) {
+        layout.rows[i] = compute_menu_row_rect(scaler, layout.panel, is_settings, i, count);
+        if (is_settings && (i == lod_slider_row || i == impostor_slider_row || i == foliage_distance_row))
+            layout.sliders[i] = lod_slider_track(scaler, layout.rows[i]);
+    }
+    return layout;
+}
+
+[[nodiscard]] bool valid_hit_rect(const UiRect& rect) noexcept {
+    const glm::vec2 extent = rect.size();
+    return extent.x > 0.F && extent.y > 0.F && std::isfinite(extent.x) && std::isfinite(extent.y);
 }
 
 [[nodiscard]] UiRect compute_dialogue_panel_rect(const UiScaler& scaler) noexcept {
@@ -201,6 +241,13 @@ constexpr std::size_t foliage_distance_row = 12;
 
 } // namespace
 
+// Each formatted value needs independent storage until layout/draw returns.
+struct GameUiRuntime::MenuContent {
+    std::array<std::string_view, GameUiMenuLayout::tab_count> tabs{};
+    std::array<GameUiMenuRow, page_rows> rows{};
+    std::array<std::array<char, 160U>, page_rows> values{};
+};
+
 GameUiRuntime::GameUiRuntime() {
     projected_markers_.reserve(64U);
     world_pos_cache_.reserve(256U);
@@ -218,6 +265,8 @@ void GameUiRuntime::configure(const GameUiConfig& config) {
 }
 
 void GameUiRuntime::reset_session_state() noexcept {
+    dragging_slider_row_.reset();
+    menu_mouse_pos_px_ = {-1.0F, -1.0F};
     screen_ = config_.start_in_main_menu ? GameUiScreen::main_menu : GameUiScreen::in_game;
     settings_return_screen_ = config_.start_in_main_menu ? GameUiScreen::main_menu : GameUiScreen::pause_menu;
     settings_tab_ = GameUiSettingsTab::graphics;
@@ -578,12 +627,23 @@ const DialogueNode* GameUiRuntime::current_dialogue_node() const noexcept {
     return &g.nodes[active_dialogue_node_];
 }
 
+std::span<const GameUiMenuItem> GameUiRuntime::menu_items() const noexcept {
+    if (screen_ == GameUiScreen::main_menu) {
+        if (!menu_callbacks_.main_items.empty()) return menu_callbacks_.main_items;
+        return std::span{main_items}.subspan(has_started_gameplay_ ? 0U : 1U);
+    }
+    if (screen_ == GameUiScreen::pause_menu) {
+        if (!menu_callbacks_.pause_items.empty()) return menu_callbacks_.pause_items;
+        return pause_items;
+    }
+    return {};
+}
+
 std::size_t GameUiRuntime::current_menu_row_count(const InputActionSystem* input) const noexcept {
     switch (screen_) {
     case GameUiScreen::main_menu:
-        return has_started_gameplay_ ? 4U : 3U; // Continue(opt), New Game, Settings, Quit
     case GameUiScreen::pause_menu:
-        return 5U; // Resume, Restart, Settings, Main Menu, Quit
+        return menu_items().size();
     case GameUiScreen::settings:
         switch (settings_tab_) {
         case GameUiSettingsTab::graphics:
@@ -784,74 +844,37 @@ void GameUiRuntime::update_rebind_capture(const GameUiUpdateInput& in) noexcept 
     (void)in.input_actions->set_binding(id,binding);
 }
 
-void GameUiRuntime::activate_menu_item(
-    const GameUiUpdateInput& in,
-    const std::size_t row,
-    const int adjust_dir) noexcept {
-    (void)in;
-    if (screen_ == GameUiScreen::main_menu) {
-        if (adjust_dir != 0) {
-            return;
-        }
-        std::size_t idx = row;
-        if (!has_started_gameplay_) {
-            ++idx; // Skip Continue
-        }
-        switch (idx) {
-        case 0U: // Continue
-            screen_ = GameUiScreen::in_game;
-            break;
-        case 1U: // New Game
-            has_started_gameplay_ = true;
-            screen_ = GameUiScreen::in_game;
-            if (callbacks_.on_new_game != nullptr) {
-                callbacks_.on_new_game(callbacks_.user_data);
-            }
-            break;
-        case 2U: // Settings
-            open_screen(GameUiScreen::settings);
-            break;
-        case 3U: // Quit
-            quit_requested_ = true;
-            if (callbacks_.on_quit_requested != nullptr) {
-                callbacks_.on_quit_requested(callbacks_.user_data);
-            }
-            break;
-        default:
-            break;
-        }
-        return;
-    }
+void GameUiRuntime::activate_menu_item(const std::size_t row) noexcept {
+    const auto items = menu_items();
+    if (row < items.size()) perform_menu_action(items[row].action, items[row].id);
+}
 
-    if (screen_ == GameUiScreen::pause_menu) {
-        if (adjust_dir != 0) {
-            return;
-        }
-        switch (row) {
-        case 0U: // Resume
-            screen_ = GameUiScreen::in_game;
-            break;
-        case 1U: // Restart
-            screen_ = GameUiScreen::in_game;
-            if (callbacks_.on_restart_game != nullptr) {
-                callbacks_.on_restart_game(callbacks_.user_data);
-            }
-            break;
-        case 2U: // Settings
-            open_screen(GameUiScreen::settings);
-            break;
-        case 3U: // Main Menu
-            open_screen(GameUiScreen::main_menu);
-            break;
-        case 4U: // Quit
-            quit_requested_ = true;
-            if (callbacks_.on_quit_requested != nullptr) {
-                callbacks_.on_quit_requested(callbacks_.user_data);
-            }
-            break;
-        default:
-            break;
-        }
+void GameUiRuntime::perform_menu_action(const GameUiMenuAction action, const std::string_view id) noexcept {
+    switch (action) {
+    case GameUiMenuAction::custom:
+        if (menu_callbacks_.activate) menu_callbacks_.activate(menu_callbacks_.user_data, *this, id);
+        break;
+    case GameUiMenuAction::resume:
+        open_screen(GameUiScreen::in_game);
+        break;
+    case GameUiMenuAction::new_game:
+        has_started_gameplay_ = true;
+        open_screen(GameUiScreen::in_game);
+        if (callbacks_.on_new_game) callbacks_.on_new_game(callbacks_.user_data);
+        break;
+    case GameUiMenuAction::restart:
+        open_screen(GameUiScreen::in_game);
+        request_restart();
+        break;
+    case GameUiMenuAction::settings:
+        open_screen(GameUiScreen::settings);
+        break;
+    case GameUiMenuAction::main_menu:
+        open_screen(GameUiScreen::main_menu);
+        break;
+    case GameUiMenuAction::quit:
+        request_quit();
+        break;
     }
 }
 
@@ -1117,30 +1140,44 @@ void GameUiRuntime::handle_dialogue_input(const GameUiUpdateInput& in) noexcept 
     }
 }
 
-void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept {
-    if (callbacks_.query_host_state != nullptr) {
-        callbacks_.query_host_state(callbacks_.user_data, host_state_);
-    }
+bool GameUiRuntime::handle_menu_pointer(const GameUiUpdateInput& in, const std::size_t row_count) noexcept {
+    const bool mouse_moved = menu_mouse_pos_px_ != in.mouse_pos_px;
+    menu_mouse_pos_px_ = in.mouse_pos_px;
+    if (!in.mouse_left_down && !in.mouse_left_pressed) dragging_slider_row_.reset();
+    const bool mouse_visible = in.mouse_pos_px.x >= 0.F && in.mouse_pos_px.y >= 0.F;
+    if (!mouse_visible && !dragging_slider_row_) return false;
 
     const glm::vec2 viewport_f(
         static_cast<float>(std::max(in.viewport_extent.x, 1U)),
         static_cast<float>(std::max(in.viewport_extent.y, 1U)));
-    UiScaler scaler(viewport_f, config_.scale_config);
+    const UiScaler scaler(viewport_f, config_.scale_config);
     const bool is_settings = (screen_ == GameUiScreen::settings);
-    const UiRect panel = compute_menu_panel_rect(scaler, is_settings);
-    const std::size_t row_count = std::max<std::size_t>(current_menu_row_count(in.input_actions), 1U);
-    if (selected_index_ >= row_count) {
-        selected_index_ = 0U;
+    GameUiMenuLayout layout{};
+    bool custom = false;
+    if (menu_callbacks_.layout) {
+        MenuContent content;
+        const auto view = menu_view(scaler, in, content);
+        custom = menu_callbacks_.layout(menu_callbacks_.user_data, view, layout);
     }
+    if (!custom) layout = default_menu_layout(scaler, is_settings, row_count);
 
-    if (!in.mouse_left_down && !in.mouse_left_pressed) dragging_slider_row_.reset();
+    const auto hit = [&](const UiRect& rect) noexcept {
+        return mouse_visible && valid_hit_rect(rect) && rect.contains(in.mouse_pos_px);
+    };
     if (is_settings && settings_tab_ == GameUiSettingsTab::graphics) {
         const auto drag_slider = [&](std::size_t index, bool enabled, float low, float high, float step,
                                      float& current, auto set_value) {
-            if (!enabled) return false;
-            const UiRect row = compute_menu_row_rect(scaler, panel, true, index, row_count);
-            const UiRect track = lod_slider_track(scaler, row);
-            if (in.mouse_left_pressed && row.contains(in.mouse_pos_px) && in.mouse_pos_px.x >= track.min.x)
+            const UiRect& track = layout.sliders[index];
+            if (!enabled || !valid_hit_rect(track) || !std::isfinite(in.mouse_pos_px.x)) {
+                if (dragging_slider_row_ == index) dragging_slider_row_.reset();
+                return false;
+            }
+            // A project track can be outside its row. Keep the stock handle's
+            // larger click target only for the stock layout.
+            const bool over_track = custom ? hit(track)
+                : hit(layout.rows[index]) && in.mouse_pos_px.x >= track.min.x;
+            if (custom && mouse_moved && over_track && !dragging_slider_row_) selected_index_ = index;
+            if (in.mouse_left_pressed && over_track)
                 dragging_slider_row_ = index;
             if (dragging_slider_row_ != index) return false;
             selected_index_ = index;
@@ -1159,46 +1196,52 @@ void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept
                         1.F, host_state_.impostor_diameter_pixels, callbacks_.set_impostor_diameter_pixels) ||
             drag_slider(foliage_distance_row, host_state_.foliage_alpha.mode == FoliageAlphaMode::distance && callbacks_.set_foliage_alpha,
                         min_foliage_alpha_distance_m, max_foliage_alpha_distance_m, 1.F, host_state_.foliage_alpha.distance_m,
-                        [&](void* ud, float meters) { callbacks_.set_foliage_alpha(ud, {FoliageAlphaMode::distance, meters}); })) return;
+                        [&](void* ud, float meters) { callbacks_.set_foliage_alpha(ud, {FoliageAlphaMode::distance, meters}); })) return true;
     }
-    // Mouse hover + click on Settings tabs and Menu/Settings rows
-    if (in.mouse_pos_px.x >= 0.0F && in.mouse_pos_px.y >= 0.0F) {
-        if (is_settings) {
-            for (std::size_t t = 0U; t < 4U; ++t) {
-                if (compute_settings_tab_rect(scaler, panel, t).contains(in.mouse_pos_px) &&
-                    in.mouse_left_pressed) {
-                    open_settings_tab(static_cast<GameUiSettingsTab>(t));
-                    return;
-                }
-            }
-        }
-        if (row_count>page_rows && in.input_actions && panel.contains(in.mouse_pos_px)) {
-            const auto delta = in.input_actions->mouse_wheel().y;
-            if (delta<0.F) selected_index_ = std::min(selected_index_+page_rows,row_count-1);
-            if (delta>0.F) selected_index_ = selected_index_>=page_rows ? selected_index_-page_rows : 0;
-        }
-        const auto first = selected_index_/page_rows*page_rows;
-        for (auto r=first; r<std::min(first+page_rows,row_count); ++r) {
-            const UiRect row_rect = compute_menu_row_rect(scaler, panel, is_settings, r-first, std::min(row_count,page_rows));
-            if (row_rect.contains(in.mouse_pos_px) && (row_count<=page_rows || in.mouse_left_pressed)) {
-                selected_index_ = r;
-                if (in.mouse_left_pressed) {
-                    if (is_settings) {
-                        const float mid_x = (row_rect.min.x + row_rect.max.x) * 0.5F;
-                        const int dir = (in.mouse_pos_px.x >= mid_x + scaler.px(40.0F)) ? 1 : 0;
-                        activate_settings_item(in, r, dir);
-                    } else {
-                        activate_menu_item(in, r, 0);
-                    }
-                    return;
-                }
-            }
+    if (!mouse_visible) return false;
+    if (is_settings && in.mouse_left_pressed) {
+        const auto tab = std::ranges::find_if(layout.tabs, hit);
+        if (tab != layout.tabs.end()) {
+            open_settings_tab(static_cast<GameUiSettingsTab>(tab - layout.tabs.begin()));
+            return true;
         }
     }
+    const auto first = selected_index_ / page_rows * page_rows;
+    if (row_count > page_rows && in.input_actions && hit(layout.panel)) {
+        const auto delta = in.input_actions->mouse_wheel().y;
+        if (delta < 0.F) selected_index_ = std::min(selected_index_ + page_rows, row_count - 1U);
+        if (delta > 0.F) selected_index_ = selected_index_ >= page_rows ? selected_index_ - page_rows : 0U;
+        // These rectangles still describe the page before scrolling.
+        if (first != selected_index_ / page_rows * page_rows) return false;
+    }
+    // In project menus a stationary pointer must not override keyboard/gamepad selection.
+    const bool project_items = (screen_ == GameUiScreen::main_menu && !menu_callbacks_.main_items.empty()) ||
+                               (screen_ == GameUiScreen::pause_menu && !menu_callbacks_.pause_items.empty());
+    const bool hover = (custom || project_items) ? mouse_moved : row_count <= page_rows;
+    if (!hover && !in.mouse_left_pressed) return false;
+    const auto visible = std::span{layout.rows}.first(std::min(row_count - first, page_rows));
+    const auto row = std::ranges::find_if(visible, hit);
+    if (row == visible.end()) return false;
+    selected_index_ = first + static_cast<std::size_t>(row - visible.begin());
+    if (!in.mouse_left_pressed) return false;
+    if (is_settings) {
+        const int dir = !custom && in.mouse_pos_px.x >= row->center().x + scaler.px(40.F) ? 1 : 0;
+        activate_settings_item(in, selected_index_, dir);
+    } else {
+        activate_menu_item(selected_index_);
+    }
+    return true;
+}
 
-    if (in.input_actions == nullptr) {
-        return;
+void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept {
+    if (callbacks_.query_host_state != nullptr) {
+        callbacks_.query_host_state(callbacks_.user_data, host_state_);
     }
+    const bool is_settings = screen_ == GameUiScreen::settings;
+    const std::size_t row_count = current_menu_row_count(in.input_actions);
+    if (row_count == 0U) return;
+    if (selected_index_ >= row_count) selected_index_ = 0U;
+    if (handle_menu_pointer(in, row_count) || in.input_actions == nullptr) return;
 
     const glm::vec2 nav = in.input_actions->ui_navigation_step();
     if (in.input_actions->action_pressed(InputAction::ui_up) || nav.y > 0.5F) {
@@ -1212,7 +1255,7 @@ void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept
     constexpr std::string_view next_tab = "nane.ui.next_tab";
     if (is_settings && (in.input_actions->project_action(next_tab)
             ? in.input_actions->action_pressed(next_tab) : in.input_actions->key_pressed(InputKey::tab))) {
-        const std::size_t t = (static_cast<std::size_t>(settings_tab_) + 1U) % 4U;
+        const std::size_t t = (static_cast<std::size_t>(settings_tab_) + 1U) % tab_keys.size();
         open_settings_tab(static_cast<GameUiSettingsTab>(t));
         return;
     }
@@ -1235,7 +1278,7 @@ void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept
         if (is_settings) {
             activate_settings_item(in, selected_index_, 0);
         } else {
-            activate_menu_item(in, selected_index_, 0);
+            activate_menu_item(selected_index_);
         }
         return;
     }
@@ -1250,25 +1293,32 @@ void GameUiRuntime::handle_menu_navigation(const GameUiUpdateInput& in) noexcept
     }
 }
 
-void GameUiRuntime::update(const GameUiUpdateInput& in) noexcept {
+bool GameUiRuntime::update(const GameUiUpdateInput& in) noexcept {
     update_subtitles_and_toast(in.delta_seconds);
+
+    if (menu_callbacks_.input && menu_callbacks_.input(menu_callbacks_.user_data, *this, in)) {
+        dragging_slider_row_.reset();
+        menu_mouse_pos_px_ = in.mouse_pos_px;
+        return true;
+    }
 
     if (awaiting_rebind_) {
         update_rebind_capture(in);
-        return;
+        return false;
     }
 
     if (screen_ == GameUiScreen::main_menu ||
         screen_ == GameUiScreen::pause_menu ||
         screen_ == GameUiScreen::settings) {
         handle_menu_navigation(in);
-        return;
+        // A click or confirm that closes the menu still belongs to the UI.
+        return !blocks_gameplay_simulation();
     }
 
     if (screen_ == GameUiScreen::dialogue) {
         handle_dialogue_input(in);
         update_world_markers(in);
-        return;
+        return false;
     }
 
     // In-game HUD mode
@@ -1276,7 +1326,7 @@ void GameUiRuntime::update(const GameUiUpdateInput& in) noexcept {
         (in.input_actions->action_pressed(InputAction::pause) ||
          in.input_actions->action_pressed(InputAction::ui_cancel))) {
         open_screen(GameUiScreen::pause_menu);
-        return;
+        return false;
     }
 
     update_world_markers(in);
@@ -1293,11 +1343,11 @@ void GameUiRuntime::update(const GameUiUpdateInput& in) noexcept {
                 const std::string_view sub_txt(m.subtitle_text.data());
                 const std::string_view lbl_txt(m.label.data());
                 if (!dlg_id.empty() && start_dialogue(dlg_id)) {
-                    return;
+                    return false;
                 }
                 if (!sub_txt.empty()) {
                     static_cast<void>(start_inline_dialogue(lbl_txt, sub_txt));
-                    return;
+                    return false;
                 }
             }
         }
@@ -1311,7 +1361,7 @@ void GameUiRuntime::update(const GameUiUpdateInput& in) noexcept {
         const std::string_view sub_txt(m.subtitle_text.data());
         const std::string_view lbl_txt(m.label.data());
         if (!dlg_id.empty() && start_dialogue(dlg_id)) {
-            return;
+            return false;
         }
         if (!sub_txt.empty()) {
             if (m.kind == UiMarkerKind::speaker && config_.auto_trigger_marker_dialogue) {
@@ -1321,6 +1371,7 @@ void GameUiRuntime::update(const GameUiUpdateInput& in) noexcept {
             }
         }
     }
+    return false;
 }
 
 void GameUiRuntime::refresh_markers(const GameUiUpdateInput& in) noexcept {
@@ -1717,142 +1768,70 @@ void GameUiRuntime::render_dialogue(
         false);
 }
 
-void GameUiRuntime::render_menu_overlay(
-    GameOverlayCanvas& canvas,
-    const UiScaler& scaler,
-    const GameUiUpdateInput& in) const noexcept {
-    // Full-screen dim backdrop
-    canvas.draw_rect(glm::vec2(0.0F, 0.0F), scaler.viewport(), kColorBgBackdrop);
-
-    const bool is_settings = (screen_ == GameUiScreen::settings);
-    const UiRect panel = compute_menu_panel_rect(scaler, is_settings);
-    canvas.draw_rounded_panel(
-        panel.min, panel.max, kColorPanelFill, kColorPanelBorder, scaler.px(2.0F));
-
+GameUiMenuView GameUiRuntime::menu_view(
+    const UiScaler& scaler, const GameUiUpdateInput& in, MenuContent& content) const noexcept {
+    const bool is_settings = screen_ == GameUiScreen::settings;
     const std::string_view title_key =
         screen_ == GameUiScreen::main_menu ? std::string_view(config_.title_text)
         : screen_ == GameUiScreen::pause_menu ? std::string_view("ui.pause.title")
                                               : std::string_view("ui.settings.title");
-    const std::string_view title = resolve_loc(in.localization, title_key);
-    const float title_h = scaler.px(28.0F);
-    const glm::vec2 tsz = canvas.measure_text_px(title, title_h);
-    canvas.draw_text_px(
-        glm::vec2(panel.center().x - tsz.x * 0.5F, panel.min.y + scaler.px(20.0F)),
-        title,
-        title_h,
-        kColorTextPrimary,
-        true);
-
-    if (screen_ == GameUiScreen::main_menu && !config_.subtitle_text.empty()) {
-        const std::string_view sub = resolve_loc(in.localization, config_.subtitle_text);
-        const float sub_h = scaler.px(14.0F);
-        const glm::vec2 ssz = canvas.measure_text_px(sub, sub_h);
-        canvas.draw_text_px(
-            glm::vec2(panel.center().x - ssz.x * 0.5F, panel.min.y + scaler.px(56.0F)),
-            sub,
-            sub_h,
-            kColorAccent,
-            true);
-    }
-
     if (is_settings) {
-        constexpr std::array<std::string_view, 4U> kTabKeys{{
-            "ui.settings.tab.graphics",
-            "ui.settings.tab.audio",
-            "ui.settings.tab.controls",
-            "ui.settings.tab.interface",
-        }};
-        for (std::size_t t = 0U; t < 4U; ++t) {
-            const UiRect tr = compute_settings_tab_rect(scaler, panel, t);
-            const bool active_tab = (static_cast<std::size_t>(settings_tab_) == t);
-            canvas.draw_rounded_panel(
-                tr.min,
-                tr.max,
-                active_tab ? kColorAccentFill : kColorItemBg,
-                active_tab ? kColorAccent : kColorPanelBorder,
-                active_tab ? scaler.px(2.0F) : 1.0F);
-            const std::string_view tab_lbl = resolve_loc(in.localization, kTabKeys[t]);
-            const float th = scaler.px(16.0F);
-            const glm::vec2 lsz = canvas.measure_text_px(tab_lbl, th);
-            canvas.draw_text_px(
-                tr.center() - lsz * 0.5F,
-                tab_lbl,
-                th,
-                active_tab ? kColorTextPrimary : kColorTextMuted,
-                false);
-        }
+        for (std::size_t t = 0; t < tab_keys.size(); ++t)
+            content.tabs[t] = resolve_loc(in.localization, tab_keys[t]);
     }
 
     const std::size_t row_count = current_menu_row_count(in.input_actions);
+    const auto items = menu_items();
     const std::string_view on_str = resolve_loc(in.localization, "ui.common.on");
     const std::string_view off_str = resolve_loc(in.localization, "ui.common.off");
     auto bool_str = [&](const bool v) noexcept { return v ? on_str : off_str; };
 
-    std::array<char, 160U> val_buf{};
-    const auto first = selected_index_<row_count ? selected_index_/page_rows*page_rows : 0U;
-    if (row_count>page_rows) {
-        std::snprintf(val_buf.data(),val_buf.size(),"%zu / %zu",first/page_rows+1,(row_count+page_rows-1)/page_rows);
-        canvas.draw_text_px({panel.min.x+scaler.px(32.F),panel.max.y-scaler.px(28.F)},val_buf.data(),
-                            scaler.px(13.F),kColorTextMuted,false);
-    }
-    for (auto r=first; r<std::min(first+page_rows,row_count); ++r) {
-        const UiRect rr = compute_menu_row_rect(scaler, panel, is_settings, r-first, std::min(row_count,page_rows));
-        const bool selected = (r == selected_index_);
-        canvas.draw_rounded_panel(
-            rr.min,
-            rr.max,
-            selected ? kColorAccentFill : kColorItemBg,
-            selected ? kColorAccent : kColorPanelBorder,
-            selected ? scaler.px(2.0F) : 1.0F);
-
-        std::string_view left_lbl{};
-        std::string_view right_val{};
-
-        if (screen_ == GameUiScreen::main_menu) {
-            const std::size_t mapped = has_started_gameplay_ ? r : (r + 1U);
-            constexpr std::array<std::string_view, 4U> kKeys{{
-                "ui.menu.continue", "ui.menu.new_game", "ui.menu.settings", "ui.menu.quit"}};
-            left_lbl = resolve_loc(in.localization, kKeys[mapped]);
-        } else if (screen_ == GameUiScreen::pause_menu) {
-            constexpr std::array<std::string_view, 5U> kKeys{{
-                "ui.pause.resume", "ui.pause.restart", "ui.pause.settings",
-                "ui.pause.main_menu", "ui.pause.quit"}};
-            left_lbl = resolve_loc(in.localization, kKeys[r]);
+    const auto selected = selected_index_ < row_count ? selected_index_ : 0U;
+    const auto first = selected / page_rows * page_rows;
+    const auto visible = std::min(row_count - first, page_rows);
+    for (std::size_t i = 0; i < visible; ++i) {
+        const std::size_t r = first + i;
+        auto& val_buf = content.values[i];
+        auto& row = content.rows[i];
+        row.index = r;
+        row.selected = r == selected;
+        if (!is_settings) {
+            row.id = items[r].id;
         } else if (settings_tab_ == GameUiSettingsTab::graphics) {
             switch (r) {
             case 0U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.present_mode");
-                right_val = std::string_view(host_state_.present_mode_label.data());
+                row.id = "ui.settings.present_mode";
+                row.value = component_detail::fixed_cstr_view(host_state_.present_mode_label);
                 break;
             case 1U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.fullscreen");
-                right_val = bool_str(host_state_.fullscreen);
+                row.id = "ui.settings.fullscreen";
+                row.value = bool_str(host_state_.fullscreen);
                 break;
             case 2U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.anti_aliasing");
-                right_val = std::string_view(host_state_.anti_aliasing_label.data());
+                row.id = "ui.settings.anti_aliasing";
+                row.value = component_detail::fixed_cstr_view(host_state_.anti_aliasing_label);
                 break;
             case 3U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.shadows");
-                right_val = bool_str(host_state_.dynamic_shadows);
+                row.id = "ui.settings.shadows";
+                row.value = bool_str(host_state_.dynamic_shadows);
                 break;
             case 4U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.shadow_res");
+                row.id = "ui.settings.shadow_res";
                 std::snprintf(val_buf.data(), val_buf.size(), "%u", host_state_.shadow_resolution);
-                right_val = val_buf.data();
+                row.value = val_buf.data();
                 break;
             case 5U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.sky");
-                right_val = bool_str(host_state_.sky_enabled);
+                row.id = "ui.settings.sky";
+                row.value = bool_str(host_state_.sky_enabled);
                 break;
             case 6U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.exposure");
+                row.id = "ui.settings.exposure";
                 std::snprintf(val_buf.data(), val_buf.size(), "%+.2f EV", static_cast<double>(host_state_.exposure_ev));
-                right_val = val_buf.data();
+                row.value = val_buf.data();
                 break;
             case 7U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.bloom");
-                right_val = bool_str(host_state_.bloom_enabled);
+                row.id = "ui.settings.bloom";
+                row.value = bool_str(host_state_.bloom_enabled);
                 break;
             case lod_slider_row:
             case impostor_slider_row:
@@ -1862,49 +1841,48 @@ void GameUiRuntime::render_menu_overlay(
                 float high = max_lod_error_pixels;
                 const char* format = "%.1f px";
                 if (r == foliage_distance_row) {
-                    left_lbl = resolve_loc(in.localization, "ui.settings.foliage_alpha_distance");
-                    if (host_state_.foliage_alpha.mode != FoliageAlphaMode::distance) { right_val = "-"; break; }
+                    row.id = "ui.settings.foliage_alpha_distance";
+                    if (host_state_.foliage_alpha.mode != FoliageAlphaMode::distance) { row.value = "-"; break; }
                     value = host_state_.foliage_alpha.distance_m;
                     low = min_foliage_alpha_distance_m;
                     high = max_foliage_alpha_distance_m;
                     format = "%.0f m";
                 } else if (r == impostor_slider_row) {
-                    left_lbl = resolve_loc(in.localization, "ui.settings.impostor_diameter");
-                    if (!host_state_.spherical_impostors && host_state_.impostor_type == ImpostorType::off) { right_val = bool_str(false); break; }
+                    row.id = "ui.settings.impostor_diameter";
+                    if (!host_state_.spherical_impostors && host_state_.impostor_type == ImpostorType::off) { row.value = bool_str(false); break; }
                     value = host_state_.impostor_diameter_pixels;
                     low = min_impostor_diameter_pixels;
                     high = max_impostor_diameter_pixels;
                     format = "%.0f px";
                 } else {
-                    left_lbl = resolve_loc(in.localization, "ui.settings.lod_reduction");
-                    if (!host_state_.cluster_lod) { right_val = "Mesh LOD"; break; }
+                    row.id = "ui.settings.lod_reduction";
+                    if (!host_state_.cluster_lod) { row.value = "Mesh LOD"; break; }
                 }
                 std::snprintf(val_buf.data(), val_buf.size(), format, static_cast<double>(value));
-                right_val = val_buf.data();
-                const UiRect track = lod_slider_track(scaler, rr);
+                row.value = val_buf.data();
                 const float bounded = std::clamp(value, low, high);
-                const float t = r == foliage_distance_row ? std::log(bounded / low) / std::log(high / low) : (bounded - low) / (high - low);
-                const float x = std::lerp(track.min.x, track.max.x, t);
-                canvas.draw_rect(track.min, track.max, kColorPanelBorder);
-                canvas.draw_rect(track.min, {x, track.max.y}, kColorAccent);
-                const glm::vec2 handle(scaler.px(3.F), scaler.px(8.F));
-                canvas.draw_rect(glm::vec2(x, rr.center().y) - handle, glm::vec2(x, rr.center().y) + handle, kColorTextPrimary);
+                row.slider_fraction = r == foliage_distance_row
+                    ? std::log(bounded / low) / std::log(high / low)
+                    : (bounded - low) / (high - low);
                 break;
             }
-            case 9U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.spherical_impostors");
-                right_val = callbacks_.set_impostor_type ? impostor_labels[static_cast<unsigned>(host_state_.impostor_type)] : bool_str(host_state_.spherical_impostors);
+            case 9U: {
+                row.id = "ui.settings.spherical_impostors";
+                const auto type = static_cast<std::size_t>(host_state_.impostor_type);
+                row.value = callbacks_.set_impostor_type && type < impostor_labels.size()
+                    ? impostor_labels[type] : bool_str(host_state_.spherical_impostors);
                 break;
+            }
             case foliage_mode_row:
-                left_lbl = resolve_loc(in.localization, "ui.settings.foliage_alpha");
+                row.id = "ui.settings.foliage_alpha";
                 switch (host_state_.foliage_alpha.mode) {
-                case FoliageAlphaMode::always: right_val = resolve_loc(in.localization, "ui.settings.foliage_alpha_always"); break;
-                case FoliageAlphaMode::distance: right_val = resolve_loc(in.localization, "ui.settings.foliage_alpha_near"); break;
-                case FoliageAlphaMode::off: right_val = bool_str(false); break;
+                case FoliageAlphaMode::always: row.value = resolve_loc(in.localization, "ui.settings.foliage_alpha_always"); break;
+                case FoliageAlphaMode::distance: row.value = resolve_loc(in.localization, "ui.settings.foliage_alpha_near"); break;
+                case FoliageAlphaMode::off: row.value = bool_str(false); break;
                 }
                 break;
             case 13U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.back");
+                row.id = "ui.settings.back";
                 break;
             default:
                 break;
@@ -1916,37 +1894,38 @@ void GameUiRuntime::render_menu_overlay(
                 return val_buf.data();
             };
             switch (r) {
-            case 0U: left_lbl = resolve_loc(in.localization, "ui.settings.master_volume"); right_val = fmt_bus(AudioBusId::master); break;
-            case 1U: left_lbl = resolve_loc(in.localization, "ui.settings.sfx_volume"); right_val = fmt_bus(AudioBusId::sfx); break;
-            case 2U: left_lbl = resolve_loc(in.localization, "ui.settings.voice_volume"); right_val = fmt_bus(AudioBusId::voice); break;
-            case 3U: left_lbl = resolve_loc(in.localization, "ui.settings.music_volume"); right_val = fmt_bus(AudioBusId::music); break;
-            case 4U: left_lbl = resolve_loc(in.localization, "ui.settings.ui_volume"); right_val = fmt_bus(AudioBusId::ui); break;
+            case 0U: row.id = "ui.settings.master_volume"; row.value = fmt_bus(AudioBusId::master); break;
+            case 1U: row.id = "ui.settings.sfx_volume"; row.value = fmt_bus(AudioBusId::sfx); break;
+            case 2U: row.id = "ui.settings.voice_volume"; row.value = fmt_bus(AudioBusId::voice); break;
+            case 3U: row.id = "ui.settings.music_volume"; row.value = fmt_bus(AudioBusId::music); break;
+            case 4U: row.id = "ui.settings.ui_volume"; row.value = fmt_bus(AudioBusId::ui); break;
             case 5U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.mute_all");
-                right_val = bool_str(in.audio_engine != nullptr && in.audio_engine->bus_muted(AudioBusId::master));
+                row.id = "ui.settings.mute_all";
+                row.value = bool_str(in.audio_engine != nullptr && in.audio_engine->bus_muted(AudioBusId::master));
                 break;
-            case 6U: left_lbl = resolve_loc(in.localization, "ui.settings.back"); break;
+            case 6U: row.id = "ui.settings.back"; break;
             default: break;
             }
         } else if (settings_tab_ == GameUiSettingsTab::controls) {
             const GamepadConfig gp = in.input_actions != nullptr ? in.input_actions->gamepad_config() : GamepadConfig{};
             if (r == 0U) {
-                left_lbl = resolve_loc(in.localization, "ui.settings.look_sensitivity");
+                row.id = "ui.settings.look_sensitivity";
                 std::snprintf(val_buf.data(), val_buf.size(), "%.0f", static_cast<double>(gp.look_speed_pixels_per_sec));
-                right_val = val_buf.data();
+                row.value = val_buf.data();
             } else if (r == 1U) {
-                left_lbl = resolve_loc(in.localization, "ui.settings.gamepad_deadzone");
+                row.id = "ui.settings.gamepad_deadzone";
                 std::snprintf(val_buf.data(), val_buf.size(), "%.2f", static_cast<double>(gp.stick_inner_deadzone));
-                right_val = val_buf.data();
+                row.value = val_buf.data();
             } else if (r == 2U) {
-                left_lbl = resolve_loc(in.localization, "ui.settings.invert_y");
-                right_val = bool_str(gp.invert_look_y);
+                row.id = "ui.settings.invert_y";
+                row.value = bool_str(gp.invert_look_y);
             } else if (r >= 3U && r < 3U + control_count(in.input_actions)) {
                 const std::size_t ai = r - 3U;
-                left_lbl = resolve_loc(in.localization, control_label(in.input_actions,ai));
-                const auto act = control_id(in.input_actions,ai);
+                const auto act = control_id(in.input_actions, ai);
+                row.id = act;
+                row.label = resolve_loc(in.localization, control_label(in.input_actions, ai));
                 if (awaiting_rebind_ && selected_index_ == r) {
-                    right_val = resolve_loc(in.localization, "ui.settings.press_key_prompt");
+                    row.value = resolve_loc(in.localization, "ui.settings.press_key_prompt");
                 } else if (in.input_actions != nullptr) {
                     const ActionBinding b = in.input_actions->binding(act);
                     const std::string_view k = to_token(b.primary_key);
@@ -1959,48 +1938,170 @@ void GameUiRuntime::render_menu_overlay(
                         k.data(),
                         static_cast<int>(g.size()),
                         g.data());
-                    right_val = val_buf.data();
+                    row.value = val_buf.data();
                 }
             } else if (r == 3U + control_count(in.input_actions)) {
-                left_lbl = resolve_loc(in.localization, "ui.settings.reset_bindings");
+                row.id = "ui.settings.reset_bindings";
             } else {
-                left_lbl = resolve_loc(in.localization, "ui.settings.back");
+                row.id = "ui.settings.back";
             }
         } else if (settings_tab_ == GameUiSettingsTab::interface_loc) {
             switch (r) {
             case 0U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.language");
+                row.id = "ui.settings.language";
                 if (in.localization != nullptr) {
                     const std::string_view dn = in.localization->display_name(in.localization->locale());
-                    right_val = !dn.empty() ? dn : in.localization->locale();
+                    row.value = !dn.empty() ? dn : in.localization->locale();
                 } else {
-                    right_val = "en";
+                    row.value = "en";
                 }
                 break;
             case 1U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.scale_mode");
-                right_val = resolve_loc(in.localization, scale_mode_loc_key(config_.scale_config.mode));
+                row.id = "ui.settings.scale_mode";
+                row.value = resolve_loc(in.localization, scale_mode_loc_key(config_.scale_config.mode));
                 break;
             case 2U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.ui_scale");
+                row.id = "ui.settings.ui_scale";
                 std::snprintf(val_buf.data(), val_buf.size(), "%.2fx", static_cast<double>(config_.scale_config.user_scale));
-                right_val = val_buf.data();
+                row.value = val_buf.data();
                 break;
-            case 3U:
-                left_lbl = resolve_loc(in.localization, "ui.settings.safe_area");
-                std::snprintf(val_buf.data(), val_buf.size(), "%.0f%%", static_cast<double>(config_.scale_config.safe_area_fraction * 100.0F));
-                right_val = val_buf.data();
+            case 3U: {
+                row.id = "ui.settings.safe_area";
+                const float percent = config_.scale_config.safe_area_fraction * 100.F;
+                std::snprintf(val_buf.data(), val_buf.size(), "%.0f%%", static_cast<double>(percent));
+                row.value = val_buf.data();
                 break;
-            case 4U: left_lbl = resolve_loc(in.localization, "ui.settings.show_hud"); right_val = bool_str(config_.show_default_hud); break;
-            case 5U: left_lbl = resolve_loc(in.localization, "ui.settings.show_crosshair"); right_val = bool_str(config_.show_crosshair); break;
-            case 6U: left_lbl = resolve_loc(in.localization, "ui.settings.show_fps"); right_val = bool_str(config_.show_fps); break;
-            case 7U: left_lbl = resolve_loc(in.localization, "ui.settings.show_subtitles"); right_val = bool_str(config_.show_subtitles); break;
-            case 8U: left_lbl = resolve_loc(in.localization, "ui.settings.show_markers"); right_val = bool_str(config_.show_world_markers); break;
-            case 9U: left_lbl = resolve_loc(in.localization, "ui.settings.back"); break;
+            }
+            case 4U: row.id = "ui.settings.show_hud"; row.value = bool_str(config_.show_default_hud); break;
+            case 5U: row.id = "ui.settings.show_crosshair"; row.value = bool_str(config_.show_crosshair); break;
+            case 6U: row.id = "ui.settings.show_fps"; row.value = bool_str(config_.show_fps); break;
+            case 7U: row.id = "ui.settings.show_subtitles"; row.value = bool_str(config_.show_subtitles); break;
+            case 8U: row.id = "ui.settings.show_markers"; row.value = bool_str(config_.show_world_markers); break;
+            case 9U: row.id = "ui.settings.back"; break;
             default: break;
             }
         }
 
+        if (row.label.empty()) row.label = resolve_loc(in.localization, row.id);
+    }
+
+    return {
+        .scaler = scaler,
+        .host_state = host_state_,
+        .localization = in.localization,
+        .viewport_px = scaler.viewport(),
+        .mouse_pos_px = in.mouse_pos_px,
+        .mouse_left_down = in.mouse_left_down,
+        .dragging_slider_row = dragging_slider_row_,
+        .delta_seconds = in.delta_seconds,
+        .screen = screen_,
+        .settings_return_screen = settings_return_screen_,
+        .settings_tab = settings_tab_,
+        .has_started_gameplay = has_started_gameplay_,
+        .awaiting_rebind = awaiting_rebind_,
+        .selected_index = selected,
+        .row_count = row_count,
+        .page_index = first / page_rows,
+        .page_count = (row_count + page_rows - 1U) / page_rows,
+        .first_row = first,
+        .title = resolve_loc(in.localization, title_key),
+        .subtitle = screen_ == GameUiScreen::main_menu
+            ? resolve_loc(in.localization, config_.subtitle_text) : std::string_view{},
+        .hint = resolve_loc(in.localization, "ui.hint.menu_nav"),
+        .tabs = std::span{content.tabs}.first(is_settings ? content.tabs.size() : 0U),
+        .rows = std::span{content.rows}.first(visible),
+    };
+}
+
+void GameUiRuntime::render_menu_overlay(
+    GameOverlayCanvas& canvas,
+    const UiScaler& scaler,
+    const GameUiUpdateInput& in) const noexcept {
+    MenuContent content;
+    const auto view = menu_view(scaler, in, content);
+    GameUiMenuLayout layout{};
+    if (menu_callbacks_.layout && menu_callbacks_.layout(menu_callbacks_.user_data, view, layout)) {
+        menu_callbacks_.draw(menu_callbacks_.user_data, view, layout, canvas);
+        return;
+    }
+
+    const bool is_settings = screen_ == GameUiScreen::settings;
+    layout = default_menu_layout(scaler, is_settings, view.row_count);
+    const UiRect& panel = layout.panel;
+    canvas.draw_rect(glm::vec2(0.0F), scaler.viewport(), kColorBgBackdrop);
+    canvas.draw_rounded_panel(
+        panel.min, panel.max, kColorPanelFill, kColorPanelBorder, scaler.px(2.0F));
+
+    const auto title = view.title;
+    const float title_h = scaler.px(28.0F);
+    const glm::vec2 tsz = canvas.measure_text_px(title, title_h);
+    canvas.draw_text_px(
+        glm::vec2(panel.center().x - tsz.x * 0.5F, panel.min.y + scaler.px(20.0F)),
+        title,
+        title_h,
+        kColorTextPrimary,
+        true);
+
+    if (!view.subtitle.empty()) {
+        const std::string_view sub = view.subtitle;
+        const float sub_h = scaler.px(14.0F);
+        const glm::vec2 ssz = canvas.measure_text_px(sub, sub_h);
+        canvas.draw_text_px(
+            glm::vec2(panel.center().x - ssz.x * 0.5F, panel.min.y + scaler.px(56.0F)),
+            sub,
+            sub_h,
+            kColorAccent,
+            true);
+    }
+
+    for (std::size_t t = 0; t < view.tabs.size(); ++t) {
+        const UiRect& tr = layout.tabs[t];
+        const bool active_tab = (static_cast<std::size_t>(settings_tab_) == t);
+        canvas.draw_rounded_panel(
+            tr.min,
+            tr.max,
+            active_tab ? kColorAccentFill : kColorItemBg,
+            active_tab ? kColorAccent : kColorPanelBorder,
+            active_tab ? scaler.px(2.0F) : 1.0F);
+        const std::string_view tab_lbl = view.tabs[t];
+        const float th = scaler.px(16.0F);
+        const glm::vec2 lsz = canvas.measure_text_px(tab_lbl, th);
+        canvas.draw_text_px(
+            tr.center() - lsz * 0.5F,
+            tab_lbl,
+            th,
+            active_tab ? kColorTextPrimary : kColorTextMuted,
+            false);
+    }
+
+    if (view.page_count > 1U) {
+        std::array<char, 48U> page{};
+        std::snprintf(page.data(), page.size(), "%zu / %zu", view.page_index + 1U, view.page_count);
+        canvas.draw_text_px({panel.min.x + scaler.px(32.F), panel.max.y - scaler.px(28.F)},
+                            page.data(), scaler.px(13.F), kColorTextMuted, false);
+    }
+    for (std::size_t i = 0; i < view.rows.size(); ++i) {
+        const UiRect& rr = layout.rows[i];
+        const auto& row = view.rows[i];
+        const bool selected = row.selected;
+        canvas.draw_rounded_panel(
+            rr.min,
+            rr.max,
+            selected ? kColorAccentFill : kColorItemBg,
+            selected ? kColorAccent : kColorPanelBorder,
+            selected ? scaler.px(2.0F) : 1.0F);
+
+        if (row.slider_fraction) {
+            const UiRect& track = layout.sliders[i];
+            const float x = std::lerp(track.min.x, track.max.x, *row.slider_fraction);
+            canvas.draw_rect(track.min, track.max, kColorPanelBorder);
+            canvas.draw_rect(track.min, {x, track.max.y}, kColorAccent);
+            const glm::vec2 handle(scaler.px(3.F), scaler.px(8.F));
+            canvas.draw_rect(glm::vec2(x, rr.center().y) - handle, glm::vec2(x, rr.center().y) + handle, kColorTextPrimary);
+        }
+
+        const auto left_lbl = row.label;
+        const auto right_val = row.value;
         const float item_h = scaler.px(is_settings ? 16.0F : 20.0F);
         if (right_val.empty() && !is_settings) {
             const glm::vec2 lsz = canvas.measure_text_px(left_lbl, item_h);
@@ -2029,7 +2130,7 @@ void GameUiRuntime::render_menu_overlay(
         }
     }
 
-    const std::string_view hint = resolve_loc(in.localization, "ui.hint.menu_nav");
+    const std::string_view hint = view.hint;
     const float hint_h = scaler.px(12.0F);
     const glm::vec2 hsz = canvas.measure_text_px(hint, hint_h);
     canvas.draw_text_px(

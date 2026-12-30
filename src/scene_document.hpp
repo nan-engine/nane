@@ -323,6 +323,10 @@ class SceneDocument final {
 public:
     SceneDocument();
 
+    // Apply a validated publication without replacing this document or changing
+    // the handle of a surviving UUID. Returns the number of touched slots.
+    std::size_t apply_external_scene(SceneDocument&& incoming);
+
     // Explicit opt-in preserves legacy documents containing placeholder camera nodes.
     std::vector<SublevelReference> sublevels{};
     SceneNodeId startup_camera{};

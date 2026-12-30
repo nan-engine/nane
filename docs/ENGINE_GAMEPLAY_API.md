@@ -99,7 +99,7 @@ data.morph_weights[0] = weight; // material channel 1
 return ctx.set_surface_data(data);
 ```
 
-Weights default to one. Every submission supplies all four finite weights in [0, 1]. If also using project surface data, set the weights on that same header submission. Empty streams retain their usual map and tile clearing behavior. In a preview callback publish the new snapshot with `map_changed` when a weight changes. The renderer uses the previous rendered weights for temporal motion. Rebuild modules against ABI stamp 32 and refresh any custom vertex or mesh stage overrides from the matching SDK.
+Weights default to one. Every submission supplies all four finite weights in [0, 1]. If also using project surface data, set the weights on that same header submission. Empty streams retain their usual map and tile clearing behavior. In a preview callback publish the new snapshot with `map_changed` when a weight changes. The renderer uses the previous rendered weights for temporal motion. Rebuild modules against the [current SDK](#8-c-game-module-abi-v2--sdk) and refresh any custom vertex or mesh stage overrides from the matching SDK.
 
 To vary one shared mesh by entity, add `"morph_value": 2` beside `morph_y` or `morph_xyz` on each relevant LOD material. The integer is a zero-based index from 0 through 6 into [EntityMaterialParameters::values](../src/entity_material.hpp). The three binding bits reserve one code for unbound materials. The final weight is `clamp(channel_weight * multiplier, 0, 1)`. An unbound material, anonymous placement, missing entry or short span uses a multiplier of one. `morph_hide_zero` tests the final weight.
 
@@ -114,7 +114,7 @@ entries[1] = {.entity = second, .values = values[1]};
 output = {.entries = entries, .revision = revision};
 ```
 
-The C++ module ABI uses stamp 32. Deploy the matching engine and SPIR-V together. Projects overriding model geometry stages must refresh those stages from the SDK. The regular scene set reserves storage binding 11 for current and previous multipliers. Spot depth uses binding 2 in its own set.
+Deploy the matching engine and SPIR-V together. Projects overriding model geometry stages must refresh those stages from the SDK. The regular scene set reserves storage binding 11 for current and previous multipliers. Spot depth uses binding 2 in its own set.
 
 ### Snow cover in Weather
 
@@ -184,7 +184,7 @@ static const NaneService service{
 - Read a component with `node.component("sample.interaction")`. An absent component returns null and an attached component without overrides returns an empty object. Use `scene.set_component(id,type,properties)` and `scene.remove_component(id,type)` to edit the document from C++. Each node can carry one instance per type. The module implements behavior and applies values to its own simulation and preview.
 - Scene and prefab files store keyed property objects under `components.project`. A reference is encoded as `{"$entity":"<uuid>"}` with an empty string for None. Copies and prefab instances remap internal targets and retain external ones. Unknown components and properties survive saves when a provider is unavailable.
 
-Public scene, animation and runtime layouts require C++ module ABI stamp 32. Per-object mesh fades changed the stride of `SceneModelInstance` in game and editor callbacks. See [Per-object mesh transitions](GEOMETRY_LOD.md#per-object-mesh-transitions). Rebuild older modules once against the matching SDK. Editing property values requires only a scene save.
+Per-object mesh fades changed the stride of `SceneModelInstance` in game and editor callbacks. See [Per-object mesh transitions](GEOMETRY_LOD.md#per-object-mesh-transitions). Rebuild older modules once against the matching SDK. Editing property values requires only a scene save.
 
 ## Editor panel contributions
 
@@ -378,6 +378,7 @@ Headers: [`src/physics_world.hpp`](../src/physics_world.hpp), [`src/input_action
 
 - **PhysicsWorld**: rigid-body dynamics and raycasts (`apply_central_force`, `apply_force_at_point`, `apply_torque`, `apply_impulse_at_point`, `point_velocity`, `set_body_enabled`, adaptive CFL substeps, and `ignored_node` raycasts) reusable by arbitrary custom game controllers inside game modules.
 - Construct `nane::PhysicsSimulation world(host.services)` with [physics_simulation.hpp](../src/physics_simulation.hpp). Check `if (!world)` before using it. Use `NaneVector3` for positions. The [Jolt DLL](../plugins/jolt) supplies boxes, spheres and pinned cloth at 120 Hz. Each world is independent of the session's `PhysicsWorld`. Register body nodes with the transform registry and submit cloth positions through the mesh skinning palette.
+- For externally controlled dynamic boxes, use [`nane::RigidBodyWorld`](PROJECT_PLUGINS.md#externally-stepped-rigid-bodies). The caller supplies the exact step duration, body state, mass, material, allowed axes, optional local inertia and continuous collision detection. Each instance owns a separate Jolt world.
 - Construct `nane::CardHair` with `host.services` and three `NaneGuide` values in head space. Check availability, then pass the world head pose to `update`. Apply its local offsets after skeletal animation. Call `reset` when reusing the groom. Destroy worlds and grooms before game unload. See [replacing physics](PROJECT_PLUGINS.md#replace-physics).
 - Use `--project PATH --benchmark-gameplay --warmup 3 --duration 7` to include game callbacks, animation, physics and rendering in the same benchmark. The final log includes the module's debug state.
 - **InputActionSystem**: context-isolated action/axis mapping (`InputContext::gameplay`, `InputContext::ui`, `InputContext::cutscene`, `InputContext::secondary`) with analog trigger/button values (`action_value(InputAction)`), normalized `move_axis()`, secondary-context 2D `secondary_axis()`, `look_delta()`, rumble motors, conflict detection, and JSON persistence.
@@ -427,7 +428,7 @@ Each triangle uses three vertices. Positions are in output pixels with the origi
 
 The canvas copies the span during the call and preserves draw order with text and shapes. Only adjacent draws using the same texture merge. An unavailable path, an empty or incomplete triangle list, non-finite coordinates or insufficient vertex capacity returns `false` without submitting any part of the image. Capacity failures also set `truncated()`. All overlay draws share `game_ui_max_vertices` per frame.
 
-The renderer loads each distinct path once at startup through the same texture loader in Dev and Ship. Missing or incompatible textures produce a startup diagnostic. No manifest is needed for text and shapes alone. After changing the list or its textures, restart the host and rebuild any Ship package. Rebuild C++ game modules against the matching SDK for ABI revision 30.
+The renderer loads each distinct path once at startup through the same texture loader in Dev and Ship. Missing or incompatible textures produce a startup diagnostic. No manifest is needed for text and shapes alone. After changing the list or its textures, restart the host and rebuild any Ship package. Rebuild C++ game modules against the matching SDK.
 
 ---
 
@@ -450,7 +451,7 @@ Validates `version == 1` schemas (`asset_manifest.json`, `scene_layout.json`, `a
 
 Headers/CMake: [`src/game_module_api.hpp`](../src/game_module_api.hpp), [`src/game_module_loader.hpp`](../src/game_module_loader.hpp), [`cmake/NaneEngineSdk.cmake`](../cmake/NaneEngineSdk.cmake)
 
-- **ABI v2 Contract**: Game DLLs export `nane_get_game_module_api_v2` with `api_version == NANE_GAME_MODULE_API_VERSION` (`2U`) and `abi_stamp == nane_current_module_abi_stamp()`, verifying pointer size, iterator debug level, and MSVC Debug/Release CRT compatibility across the DLL boundary.
+- Game DLLs export `nane_get_game_module_api` via `NANE_DEFINE_GAME_MODULE`. The API version remains 2. The C++ ABI stamp revision is **34** for menu input, menu items and scene saturation in the embedded canvas and renderer bridge. Rebuild game DLLs and native runtime component providers with the matching headers, engine library and CRT configuration, even if they use the built-in menus. The host checks `nane_current_module_abi_stamp()` before invoking game code.
 - **Cross-DLL Error Reporting**: `configure_session(id, host, error_buf, error_buf_size)` writes UTF-8 diagnostics into caller-owned storage instead of returning heap-allocated `std::string` across CRT heaps.
 - **Configuration-Matched SDK Linking**: `nane_engine` uses `DEBUG_POSTFIX "d"` (`nane_engined.dll` / `nane_engined.lib` in Debug, `nane_engine.dll` / `nane_engine.lib` in Release/ASan), and `NaneEngineSdk.cmake` selects the configuration-matched binaries strictly while setting `DEBUG_POSTFIX ""` on game module targets.
 - **Shadow-Copy Hardening**: `LoadedGameModule::load` rejects non-regular files and symlinks on both the source DLL and temporary shadow-copy directories, and binds `bound_session_` cleanup to unload/failure paths before `FreeLibrary`.
@@ -479,6 +480,81 @@ Headers: [`src/game_overlay.hpp`](../src/game_overlay.hpp), [`src/localization.h
 - **3D World Markers & Editor / MCP Integration**:
   - `UiMarkerComponent` (`objective`, `waypoint`, `interact`, `speaker`, `hazard`, `info`) projects 3D entity positions via `project_world_indicator` with off-screen edge clamping, distance fading, optional health bars, subtitles, and `dialogue_id` triggers (`"dialogue"` default gameplay behavior).
   - Editor tools: `Inspector -> UI Marker` section with undo support, docked `UI & Localization` panel, Play viewport hover/click cursor tracking, shipping validation (`ship_project` for `.naneloc.json`, `.nanedlg.json`, `.nanefont.json` + `.png`), and MCP tools `editor_set_ui_marker`, `editor_remove_ui_marker`, and `editor_configure_ui`.
+
+### Project menu input and actions
+
+Register any combination of input, item lists and presentation with one call to `session.game_ui().set_menu_callbacks`. The following example keeps the built-in layout and settings. A project that draws a nested page can keep its state in the module and use the same registration for layout and drawing.
+
+```cpp
+using namespace nane;
+using Action = GameUiMenuAction;
+static constexpr GameUiMenuItem pause[]{
+    {"ui.pause.resume", Action::resume},
+    {"project.help", Action::custom},
+    {"ui.pause.settings", Action::settings},
+    {"ui.pause.main_menu", Action::main_menu},
+};
+session.game_ui().set_menu_callbacks({
+    .user_data = this,
+    .input = [](void* data, GameUiRuntime& ui, const GameUiUpdateInput& in) noexcept {
+        return static_cast<MyGame*>(data)->handle_ui_input(ui, in);
+    },
+    .pause_items = pause,
+    .activate = [](void* data, GameUiRuntime& ui, std::string_view id) noexcept {
+        static_cast<MyGame*>(data)->activate_item(ui, id);
+    },
+});
+```
+
+- The synchronous `input` hook runs once before built-in input handling on every screen, including `in_game`, frozen menus and rebinding. Return `false` for normal navigation and settings. Return `true` to consume the update, including the gameplay tick, while still drawing the resulting screen. Use `ui.open_screen(GameUiScreen::pause_menu)` to freeze simulation. Keep that screen open for a nested page and consume its input, including the frame that closes the page. The next Escape can then resume normally.
+- Read `in.mouse_pos_px` in output pixels, `mouse_left_pressed`, `mouse_left_down`, `mouse_wheel` and the optional `in.input_actions`. Use `key_pressed` / `key_down` for raw keys and mouse buttons, `action_pressed(InputAction::pause)` during gameplay and `action_pressed(InputAction::ui_cancel)` in menus. Project actions follow their input context. Registering `input` routes Escape to the UI even with automatic pause disabled. A closing click or confirm is consumed through release. Set `project_keyboard_shortcuts` for ownership of the player's other in-game shortcuts.
+- Nonempty `main_items` and `pause_items` replace the corresponding list. The module owns the arrays and ID strings through replacement or unload. Each ID doubles as a localization key or literal label. The runtime uses the same rows for drawing, hover, paging and activation. Empty spans select the original lists, including the conditional Continue item. Settings retain their own rows.
+- Confirm or a click on `custom` calls `activate` with the item ID. A missing handler leaves the screen unchanged. Other actions are `resume`, `new_game`, `restart`, `settings`, `main_menu` and `quit`. A handler can also call `ui.perform_menu_action(action, id = {})` to use the same dispatch, including the host's new-game and restart callbacks.
+- The standalone player suspends relative mouse input while `wants_mouse_cursor()` is true. Returning to `in_game` restores a previous capture or the initial capture deferred by the startup menu. New Game and Restart wait for the replacement session. Losing window focus cancels the pending capture. A left click in gameplay can capture again. MCP, offscreen and benchmark runs skip automatic capture.
+- In `draw` or a gameplay overlay callback, call `canvas.set_scene_saturation(value)`. Zero gives grayscale, one preserves the scene, and `clear()` resets it to one each frame. Saturation affects the display-linear world before UI blending. It leaves temporal history and UI colors intact. Custom renderer bridges pass the fourth `float scene_saturation` parameter of `submit_overlay_vertices` through to `Renderer::set_game_overlay_vertices`, even for an empty canvas.
+- Deploy the matching host and SPIR-V together. For projects with a tone mapper library, rebuild its display stages with `python scripts/compile_project_shaders.py <project> --tone-mappers`. Custom replacements for final display stages need the same float at push constant offset 64 and the final scene saturation operation.
+
+### Project-drawn system menus
+
+A C++ module can supply the entire presentation of `main_menu`, `pause_menu` and `settings`. The session still handles pause, audio, the mouse cursor, input contexts, keyboard and gamepad navigation, settings actions, sliders, Back, paging and rebinding. These screens run before gameplay and `on_camera_audio_overlay`. The HUD and dialogue path is unchanged.
+
+Register during `configure_module` using static functions or non-capturing lambdas. For example, a module with `layout_menu` and `draw_menu` instance methods can register them this way.
+
+```cpp
+auto& session = *host.session;
+session.game_ui().set_menu_callbacks({
+    .user_data = this,
+    .layout = [](void* data, const nane::GameUiMenuView& view,
+                 nane::GameUiMenuLayout& out) noexcept {
+        return static_cast<MyGame*>(data)->layout_menu(view, out);
+    },
+    .draw = [](void* data, const nane::GameUiMenuView& view,
+               const nane::GameUiMenuLayout& layout, nane::GameOverlayCanvas& canvas) noexcept {
+        static_cast<MyGame*>(data)->draw_menu(view, layout, canvas);
+    },
+});
+```
+
+- Return `true` from `layout_menu` for a custom screen. Returning `false` or omitting either presentation callback selects the built-in layout and drawing. The input hook and item lists work independently. Calling `set_menu_callbacks({})` restores all built-in behavior. Registration leaves host callbacks and project UI configuration intact.
+- Layout starts empty and can run multiple times per frame for pointer input and drawing. Make it deterministic for the supplied view. Keep animation updates, actions and changes to UI state out of layout. The draw callback receives the final view after input, including any screen or page change. It owns all menu drawing, including the background. Use the project font and [overlay images](#full-colour-overlay-images) on the supplied canvas.
+- Use output pixels relative to the top left. `view.viewport_px` and `view.scaler` describe the viewport and project scaling. Set `layout.panel` for wheel paging, `layout.tabs[i]` for each settings tab and `layout.rows[i]` for each visible row. Empty or invalid rectangles have no hit area. A project row click acts like Confirm anywhere in the rectangle. Keyboard and gamepad adjustment still use Left and Right.
+- `view.title`, `subtitle`, `hint`, `tabs` and row `label` / `value` are ready to display. Use `view.localization` for project strings. `row.id` is the label key or the input action ID for a binding. Use this ID for icons and placement across languages, including menus where Continue is absent.
+- `row.index` and `view.selected_index` are absolute. Layout slot `i` corresponds to `view.rows[i]` on the current page, with absolute index `view.first_row + i`. Page indices are zero-based. `row_count` and `page_count` describe the full list. Only iterate the visible spans. `view.settings_tab`, `settings_return_screen`, `has_started_gameplay`, `awaiting_rebind` and `host_state` expose the menu state. During rebinding the selected value contains the capture prompt.
+- When `row.slider_fraction` has a value, set `layout.sliders[i]` to its horizontal track. The same rectangle supplies the exact initial hit area and the 0 to 1 range, even outside the row. Dragging continues beyond its ends until release. `view.dragging_slider_row` uses the absolute index. Draw using the supplied fraction to preserve logarithmic scales.
+- Callbacks are synchronous on the session thread. The module owns `user_data` and must keep it valid until unregistering or unloading. All callback arguments and referenced text are borrowed for that call. The loader clears registrations before destroying the instance, including after failed configuration. Session reset keeps the registration.
+
+Set the initial menu choice in the `slots` object of `config/bindings.json`. This example starts standalone Dev and Ship in the main menu and opens Editor Play directly in gameplay.
+
+```json
+{
+  "nane.ui.start_in_main_menu": { "type": "bool", "value": true },
+  "nane.ui.editor_start_in_main_menu": { "type": "bool", "value": false }
+}
+```
+
+Only Editor Play uses the optional second slot. Set it to `true` to open the menu in Play or omit it to inherit the shared choice. The standalone `--main-menu` flag remains available for testing. Both hosts clear the startup flag before configuring the module on New Game or Restart. Forcing it back on in every configuration would reopen the menu.
+
+For a module with custom gameplay hooks, explicitly call `session.configure_game_ui` with a copy of the current config to opt into automatic pause if no UI settings have been authored. See the [native menu tests](../tests/game_ui_localization_tests.cpp) for a working layout and input sequence.
 
 ---
 

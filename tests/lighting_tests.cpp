@@ -1,5 +1,6 @@
 #include "provider_project.hpp"
 #include "lighting.hpp"
+#include "voxel_debug.hpp"
 #include "shadow_coverage.hpp"
 #include "spot_depth_cache.hpp"
 #include "spot_receiver.hpp"
@@ -747,6 +748,24 @@ int main(int argc, char** argv) {
     settings.gi_extent = 0;
     expect(!valid_lighting_settings(settings), "reject zero volume");
     settings.gi_extent = 54;
+    {
+        auto debug = cycle_voxel_debug({}, false, false);
+        expect(debug.view == VoxelDebugView::grid && !debug.cascade, "F12 opens the automatic grid");
+        for (unsigned level = 1; level <= gi_cascade_count; ++level) {
+            debug = cycle_voxel_debug(debug, true, false);
+            expect(debug.cascade == level && debug.view == VoxelDebugView::grid, "isolate each GI level");
+        }
+        expect(cycle_voxel_debug(debug, true, false).cascade == 0, "cascade wraps to automatic");
+        debug = cycle_voxel_debug(debug, false, false);
+        expect(debug.view == VoxelDebugView::cascades && debug.cascade == gi_cascade_count, "keep isolation");
+        debug = cycle_voxel_debug(debug, false, false);
+        expect(debug.view == VoxelDebugView::voxels, "raw occupied cells follow blend weights");
+        for (bool reset : {false, true}) {
+            const auto closed = cycle_voxel_debug(debug, reset, reset);
+            expect(closed.view == VoxelDebugView::off && !closed.cascade, "closing clears isolation");
+        }
+        expect(cycle_voxel_debug({}, true, false).cascade == 1, "Shift+F12 opens C1");
+    }
     expect(gi_effective_distance(settings) == 324 && gi_cascades_for_distance(54, 324) == 5,
            "Valdoro uses five cascades without reducing its near resolution");
     expect(gi_cascades_for_distance(54, 13.5F) == 1 &&

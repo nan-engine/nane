@@ -43,6 +43,28 @@ const NanePhysicsV1 physics{
         return points && count <= 4096 && static_cast<const World*>(w)->cloth_vertices(id, {points, count});
     }
 };
+const NaneRigidBodiesV1 rigid_bodies{
+    physics.create, physics.destroy,
+    [](void* w, V acceleration) noexcept -> int {
+        try { return w && static_cast<World*>(w)->set_gravity(acceleration); } catch (...) { return 0; }
+    },
+    [](void* w, const NaneDynamicBox* box) noexcept -> uint64_t {
+        try { return w && box ? static_cast<World*>(w)->add_box(*box) : UINT64_MAX; }
+        catch (...) { return UINT64_MAX; }
+    },
+    [](void* w, uint64_t id) noexcept -> int {
+        try { return w && static_cast<World*>(w)->remove(id); } catch (...) { return 0; }
+    },
+    [](void* w, uint64_t id, const NaneRigidBodyState* state) noexcept -> int {
+        try { return w && state && static_cast<World*>(w)->set_state(id, *state); } catch (...) { return 0; }
+    },
+    [](const void* w, uint64_t id, NaneRigidBodyState* state) noexcept -> int {
+        try { return w && state && static_cast<const World*>(w)->get_state(id, *state); } catch (...) { return 0; }
+    },
+    [](void* w, float seconds) noexcept -> int {
+        try { return w && static_cast<World*>(w)->step(seconds); } catch (...) { return 0; }
+    }
+};
 const NaneHairV1 hair{
     [](const NaneGuide* g) noexcept -> void* {
         if (!g) return nullptr;
@@ -64,10 +86,12 @@ const NaneHairV1 hair{
 };
 const NaneService services[]{
     {NANE_PHYSICS_SERVICE, 1, sizeof(physics), &physics},
-    {NANE_HAIR_SERVICE, 1, sizeof(hair), &hair}
+    {NANE_HAIR_SERVICE, 1, sizeof(hair), &hair},
+    {NANE_RIGID_BODIES_SERVICE, 1, sizeof(rigid_bodies), &rigid_bodies}
 };
 }
 extern "C" const NanePluginV2* nane_plugin_v2() {
-    static const NanePluginV2 plugin{sizeof(NanePluginV2), "jolt", PLUGIN_VERSION, 2, services};
+    static const NanePluginV2 plugin{sizeof(NanePluginV2), "jolt", PLUGIN_VERSION,
+                                     static_cast<uint32_t>(std::size(services)), services};
     return &plugin;
 }

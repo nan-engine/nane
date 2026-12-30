@@ -796,12 +796,12 @@ template <typename T>
 
 } // namespace
 
-bool save_scene_file(
+static bool encode_scene(nlohmann::json* result,
     const SceneDocument& scene,
     const std::filesystem::path& destination,
     std::string& error) {
     error.clear();
-    if (destination.empty()) {
+    if (!result && destination.empty()) {
         error = "Scene destination is empty.";
         return false;
     }
@@ -815,7 +815,7 @@ bool save_scene_file(
         error = "Cannot edit a read-only content package.";
         return false;
     }
-    const bool binary = mount ? mount->index().binary : !binary_scene_root(destination).empty();
+    const bool binary = result || (mount ? mount->index().binary : !binary_scene_root(destination).empty());
     if (!binary && !parent.empty()) {
         std::filesystem::create_directories(
             parent, filesystem_error);
@@ -1271,6 +1271,10 @@ bool save_scene_file(
             return false;
         }
     }
+    if (result) {
+        *result = std::move(metadata);
+        return true;
+    }
     if (binary) return store_document(destination, std::move(metadata), error);
     output << "]}\n";
     output.flush();
@@ -1303,6 +1307,14 @@ bool save_scene_file(
     }
 }
 
+bool save_scene_file(const SceneDocument& scene, const std::filesystem::path& destination, std::string& error) {
+    return encode_scene(nullptr, scene, destination, error);
+}
+
+bool encode_scene_json(const SceneDocument& scene, Json& result, std::string& error) {
+    return encode_scene(&result, scene, {}, error);
+}
+
 bool load_startup_scene(
     const std::filesystem::path& source,
     SceneDocument& output,
@@ -1328,6 +1340,27 @@ bool load_startup_scene(
     return true;
 }
 
+static bool decode_scene(Json root, std::optional<PreparedRows> rows, SceneDocument& output, std::string& error);
+
+bool load_scene_json(Json root, SceneDocument& output, std::string& error) {
+    return decode_scene(std::move(root), {}, output, error);
+}
+
+bool load_scene_entry(const AssetVfs& view, const ContentEntry& entry, SceneDocument& output, std::string& error) {
+    try {
+        if (entry.kind != "scene") throw std::runtime_error("Expected a scene");
+        Json root;
+        std::optional<PreparedRows> rows;
+        if (entry.sections.size()>1 && entry.sections[1].kind=="hierarchy")
+            rows.emplace(view,entry,root);
+        else root=restore_document(view,entry);
+        return decode_scene(std::move(root),std::move(rows),output,error);
+    } catch (const std::exception& ex) {
+        error = ex.what();
+        return false;
+    }
+}
+
 bool load_scene_file(
     const std::filesystem::path& source,
     SceneDocument& output,
@@ -1335,16 +1368,13 @@ bool load_scene_file(
     error.clear();
     try {
         Json root;
-        std::optional<PreparedRows> rows;
         if (auto [view,name] = scene_content(source); view) {
             auto* entry = view->lookup(name);
             if (!entry || entry->kind != "scene") {
                 error = "Missing V2 scene: " + name;
                 return false;
             }
-            if (entry->sections.size()>1 && entry->sections[1].kind=="hierarchy")
-                rows.emplace(*view,*entry,root);
-            else root=restore_document(*view,*entry);
+            return load_scene_entry(*view,*entry,output,error);
         } else {
             std::error_code ec;
             const auto size = std::filesystem::file_size(source,ec);
@@ -1355,6 +1385,16 @@ bool load_scene_file(
             std::ifstream input(source,std::ios::binary);
             root = Json::parse(input,nullptr,false);
         }
+        return load_scene_json(std::move(root),output,error);
+    } catch (const std::exception& ex) {
+        error = std::string("Invalid scene: ") + ex.what();
+        return false;
+    }
+}
+
+static bool decode_scene(Json root, std::optional<PreparedRows> rows, SceneDocument& output, std::string& error) {
+    error.clear();
+    try {
         if (root.is_discarded() ||
             !root.is_object() ||
             root.value("format", std::string{}) !=

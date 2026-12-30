@@ -12,6 +12,7 @@ layout(push_constant) uniform PostProcessPushConstants
     float fixedExposure;
     uint grading;
     uint lutSize;
+    layout(offset = 64) float sceneSaturation;
 } postProcess;
 #include "smaa_hdr.glsl"
 
@@ -70,4 +71,5 @@ void main()
             outColor.rgb, postProcess.displayMappingEnabled,
             postProcess.exposureMode, postProcess.fixedExposure,
             postProcess.grading, postProcess.lutSize);
+    outColor.rgb = sceneSaturation(outColor.rgb, postProcess.sceneSaturation);
 }

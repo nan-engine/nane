@@ -15,6 +15,7 @@ layout(push_constant) uniform PostProcessPushConstants
     uint grading;
     uint lutSize;
     uint motionBlurFlags;
+    layout(offset = 64) float sceneSaturation;
 } postProcess;
 
 #define SMAA_PIXEL_SIZE postProcess.inverseResolution
@@ -56,5 +57,5 @@ void main()
     vec3 color = displaySample(texcoord);
     if (weight > 0.0)
         color = mix(color, displaySample(texcoord + sign(offset) * postProcess.inverseResolution), weight);
-    outColor = vec4(color, 1.0);
+    outColor = vec4(sceneSaturation(color, postProcess.sceneSaturation), 1.0);
 }

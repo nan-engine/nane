@@ -79,7 +79,7 @@ void VulkanRenderer::build_static_batches() {
             ++i;
         }
         if (i - start < 4) continue;
-        bool same_set = true, all_default = true, same_maps = true, one_asset = true;
+        bool same_set = true, same_maps = true, one_asset = true;
         std::uint64_t instances = 0;
         const auto& maps = editor_model_assets_[head.asset_index].submeshes[head.submesh_index].sampled_maps;
         for (auto pos = start; pos < i; ++pos) {
@@ -87,14 +87,13 @@ void VulkanRenderer::build_static_batches() {
             const auto& part = editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index];
             one_asset &= draw.asset_index == head.asset_index;
             same_set &= draw.material_descriptor_set == head.material_descriptor_set;
-            all_default &= part.default_bindings;
             same_maps &= part.sampled_maps == maps;
             instances += draw.instance_count;
         }
         // A long instanced draw already amortizes its bind. RX 6800 A/B:
         // at 16 instances per distinct material the shader lookup cost
         // outweighed compaction. Shared descriptors avoid that lookup.
-        const bool shared = same_set || all_default;
+        const bool shared = same_set;
         const auto limit = shared ? 384ULL : 16ULL;
         // A single source with different maps saves no VB/IB switches.
         // On the 128-material fixture that path costs more than it saves,
@@ -125,7 +124,7 @@ void VulkanRenderer::build_static_batches() {
             batch_lookup_.entries[batch_entries_] = {static_cast<unsigned>((id + 2) * model_lod_count),
                 static_cast<unsigned>(found->indices / 4), static_cast<unsigned>(found->vertices / model_vertex_stride_), id};
             // 8 bits select the sampler set. 24 bits address vec4s in the
-            // bounded arena (4096 records with at most 16 KiB stride).
+            // contiguous buffer bounded by material_limit_.
             const unsigned slot = batch_entries_++ | (part.material_record << 8U);
             std::fill_n(batch_materials_.begin() + draw.first_instance, draw.instance_count, slot);
             draw_batches_[id] = batch_count_;
@@ -173,7 +172,7 @@ void VulkanRenderer::prepare_static_batches(VkCommandBuffer cmd, GpuVisibilityFr
     frame.batch_lookup.write(ids, sizeof(StaticLookup));
     ensure(frame.batch_commands, max_batches * sizeof(unsigned) + batch_entries_ * model_lod_count * sizeof(VkDrawIndexedIndirectCommand),
            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, "Packed static draws");
-    const std::array<VkDescriptorBufferInfo, 4> infos{{{editor_material_emissive_factors_.handle(), 0, VK_WHOLE_SIZE},
+    const std::array<VkDescriptorBufferInfo, 4> infos{{{material_pages_.back().records.handle(), 0, VK_WHOLE_SIZE},
         {frame.batch_lookup.handle(), 0, VK_WHOLE_SIZE},
         {frame.indirect.handle(), 0, VK_WHOLE_SIZE}, {frame.batch_commands.handle(), 0, VK_WHOLE_SIZE}}};
     std::array<VkWriteDescriptorSet, 4> writes{};

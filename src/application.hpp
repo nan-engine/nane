@@ -9,6 +9,7 @@
 #include "dev.hpp"
 #endif
 #include "game_module_loader.hpp"
+#include "game_mouse_capture.hpp"
 #include "gameplay_session.hpp"
 #include "input_actions.hpp"
 #include "mcp_server.hpp"
@@ -69,6 +70,7 @@ private:
         McpInputKey key,
         McpInputAction action);
     void set_mouse_capture(bool enabled) noexcept;
+    void sync_game_mouse_capture(bool wants_cursor) noexcept;
     void bind_game_ui_callbacks() noexcept;
     void restart_gameplay_session(bool retire_assets = false);
     void update_camera(float delta_seconds);
@@ -126,12 +128,12 @@ private:
     McpServer mcp_server_{mcp_control_};
     std::bitset<input_key_count> mcp_keys_down_{};
     std::bitset<input_key_count> mcp_keys_pressed_{};
+    bool voxel_debug_shortcuts_ = false;
     bool running_ = false;
     bool offscreen_capture_ = false;
     bool fullscreen_ = false;
     bool mouse_captured_ = false;
-    bool mouse_left_down_ = false;
-    bool mouse_left_pressed_ = false;
+    GameMouseCapture game_mouse_capture_{};
     bool pending_gameplay_restart_ = false;
     bool project_keyboard_shortcuts_ = false;
     glm::vec2 mouse_pos_px_{-1.0F, -1.0F};

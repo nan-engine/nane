@@ -72,6 +72,8 @@ struct PrefabInstantiateResult {
     std::string& error,
     const PrefabSaveOptions& options = {});
 
+[[nodiscard]] bool validate_prefab_json(const nlohmann::json&, std::string_view path, std::string& error);
+
 [[nodiscard]] bool instantiate_prefab_file(
     SceneDocument& scene,
     const std::filesystem::path& asset_root,

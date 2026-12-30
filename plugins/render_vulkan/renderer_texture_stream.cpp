@@ -83,7 +83,7 @@ void VulkanRenderer::prepare_tail_binding(VkDescriptorSet& set,const std::array<
     std::array<VkDescriptorSetLayout,max_frames_in_flight> layouts;
     layouts.fill(editor_material_descriptor_set_layout_);
     const VkDescriptorSetAllocateInfo allocate{.sType=VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool=editor_material_descriptor_pool_,.descriptorSetCount=profile_mips_ ? max_frames_in_flight : 1U,
+        .descriptorPool=material_pages_.back().pool.get(),.descriptorSetCount=profile_mips_ ? max_frames_in_flight : 1U,
         .pSetLayouts=layouts.data()};
     VK_CHECK(vkAllocateDescriptorSets(context_->device(),&allocate,views.versions.data()));
     views.tail=views.versions.front();
@@ -121,11 +121,19 @@ void VulkanRenderer::publish_detail() {
 }
 
 void VulkanRenderer::demand_material(const EditorModelSubmesh& part,const EditorModelDraw& draw,bool compacted) {
-    if (profile_mips_) return;
     const auto slot=part.material_record*sizeof(glm::vec4)/editor_material_emissive_stride_;
+    if (profile_mips_ && slot < mip_feedback_slots) return;
     if (slot>=detail_by_record_.size() || detail_by_record_[slot]==UINT32_MAX) return;
     auto& views=material_views_[detail_by_record_[slot]];
     if (!views.tail) return;
+    if (profile_mips_) {
+        // Existing shaders only write feedback for the first mip_feedback_slots.
+        // A visible draw beyond that range still needs its full mip chain.
+        for (auto index : views.textures)
+            if (index != UINT32_MAX && editor_texture_assets_[index].first_mip)
+                editor_texture_assets_[index].request_full_detail = true;
+        return;
+    }
     // Compare projected coverage to the measured entry frame. A small camera
     // sway must not turn every visible mip tail into a request for level zero.
     const auto extent=swapchain_.extent();
@@ -187,7 +195,8 @@ void VulkanRenderer::pump_detail() {
         // Required/visible SDK requests outrank speculative refinement.
         auto next=std::ranges::find_if(pending_detail_,[this](unsigned index) {
             const auto& request=editor_texture_assets_[index].deferred.metadata->detail;
-            return request && request->load(std::memory_order_relaxed);
+            return editor_texture_assets_[index].request_full_detail ||
+                   (request && request->load(std::memory_order_relaxed));
         });
         const bool explicit_request=next!=pending_detail_.end();
         if (!explicit_request) {

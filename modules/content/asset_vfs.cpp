@@ -618,6 +618,7 @@ std::shared_ptr<AssetVfs> AssetVfs::parse(const fs::path& root,bool dev,AssetByt
     const auto file = index_path(root,dev);
     state.base = file.parent_path();
     index.binary=dev && state.base.filename()=="store.nane";
+    const bool opening_store=index.binary && bytes.empty();
     std::string error;
     const bool replay_wal=dev && bytes.empty() && state.base.filename()!="store.nane";
     if (bytes.empty() && !read_local_file(file,max_index,bytes,error)) throw std::runtime_error(error);
@@ -688,6 +689,19 @@ std::shared_ptr<AssetVfs> AssetVfs::parse(const fs::path& root,bool dev,AssetByt
         require(std::string(magic.begin(),magic.end()) == (dev ? "NANEDDC2" : "VCRPAK02") &&
                 h.word<std::uint32_t>() == 2 && h.word<std::uint64_t>() == build &&
                 h.word<std::uint32_t>() == local_id, "Content volume identity mismatch");
+    }
+    if (opening_store && settings.contains("_packages") && !settings.at("_packages").empty()) {
+        // A package purge publishes the next generation before replacing files
+        // at the same names. An opener straddling that switch must retry before
+        // exposing an old index backed by an already sanitized volume.
+        Volume current(file);
+        std::array<std::uint8_t,28> header{}; // name, generation and build
+        current.read(0,header);
+        ++state.opens;
+        ++state.reads;
+        state.bytes+=header.size();
+        state.index_bytes+=header.size();
+        require(std::ranges::equal(header,std::span(bytes).first(header.size())),"Dev catalog changed during mount");
     }
     std::map<std::pair<std::uint32_t,std::uint64_t>,std::pair<std::uint32_t,AssetBlock>> physical;
     std::set<std::string> insensitive;

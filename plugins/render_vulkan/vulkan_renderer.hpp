@@ -5,6 +5,8 @@
 #include "snow_surface.hpp"
 #include "project_shaders.hpp"
 #include "scene_draw_capacity.hpp"
+#include "material_binding.hpp"
+#include <map>
 
 #include "graphics_pipeline.hpp"
 
@@ -170,6 +172,18 @@ public:
     }
     [[nodiscard]] const LocalLightStatistics& local_light_statistics() const noexcept {
         return local_light_statistics_;
+    }
+    [[nodiscard]] VoxelDebugSettings voxel_debug() const noexcept { return voxel_debug_; }
+    [[nodiscard]] bool set_voxel_debug(VoxelDebugSettings settings) noexcept {
+        if (static_cast<unsigned>(settings.view) >= voxel_debug_names.size() ||
+            settings.cascade > gi_cascade_count) return false;
+        if (settings.view == VoxelDebugView::off) {
+            settings = {};
+            voxel_debug_grids_ = {};
+        }
+        else if (!voxel_debug_available()) return false;
+        voxel_debug_ = settings;
+        return true;
     }
     [[nodiscard]] bool gi_provisioned() const noexcept { return gi_provisioned_; }
     [[nodiscard]] bool background_gi_supported() const noexcept { return bg_gi_supported(); }
@@ -477,7 +491,7 @@ public:
     }
 #if NANE_EDITOR_ENABLED
     void set_game_overlay_vertices(std::span<const GameUiVertex> vertices,
-                                   std::span<const GameUiBatch> batches);
+                                   std::span<const GameUiBatch> batches, float scene_saturation);
     [[nodiscard]] std::span<const std::string> game_ui_image_paths() const noexcept {
         return game_ui_image_paths_;
     }
@@ -601,6 +615,8 @@ public:
         return visibility_statistics_;
     }
     [[nodiscard]] std::uint32_t weather_rejected() const noexcept { return weather_rejected_; }
+    std::size_t refresh_editor_assets(const std::filesystem::path& root,
+        std::span<const std::string> changed, std::string& error);
     [[nodiscard]] bool apply_editor_material(
         std::string_view material_relative_path,
         PbrMaterial material,
@@ -651,6 +667,9 @@ public:
     }
     [[nodiscard]] std::size_t resident_editor_model_count() const noexcept {
         return editor_model_assets_.size();
+    }
+    [[nodiscard]] std::size_t resident_material_binding_count() const noexcept {
+        return material_bindings_.size();
     }
     [[nodiscard]] std::size_t resident_editor_texture_count() const noexcept {
         return editor_texture_assets_.size();
@@ -767,7 +786,6 @@ private:
         std::uint32_t index_count = 0U;
         std::uint32_t spot_first = 0U, spot_count = 0U;
         bool closed_shadow_shell = false;
-        bool default_bindings = false;
         std::array<unsigned,5> sampled_maps{};
         unsigned material_record = 0;
         StaticMorph morph{};
@@ -888,6 +906,7 @@ private:
             CookedTextureColorSpace::unspecified;
         VkDeviceSize gpu_bytes = 0U;
         bool impostor = false;
+        bool request_full_detail = false;
     };
     struct DetailQueue {
         enum Phase { idle,reading,ready,error,stop };
@@ -942,8 +961,16 @@ private:
         return gi_provisioned_ && context_ && context_->compute_queue() != VK_NULL_HANDLE &&
                bg_gi_.cmd != VK_NULL_HANDLE;
     }
+    [[nodiscard]] bool voxel_debug_available() const noexcept {
+        return voxel_debug_pipeline_ && voxel_debug_geometry_pipeline_ && gi_provisioned_ &&
+               lighting_settings_.dynamic && lighting_settings_.voxel_gi &&
+               authored_scene_enabled_ && mode_ == RunMode::scene;
+    }
     [[nodiscard]] bool bg_gi_enabled() const noexcept {
-        return bg_gi_supported() && lighting_settings_.background_gi;
+        // Only the raw inspector reads the mutable geometry banks. The existing
+        // queue handoff drains both queues before ownership changes.
+        return bg_gi_supported() && lighting_settings_.background_gi &&
+               !(voxel_debug_.view == VoxelDebugView::voxels && voxel_debug_available());
     }
     void sync_bg_gi_mode();
     [[nodiscard]] bool bg_cloud_supported() const noexcept {
@@ -988,7 +1015,7 @@ private:
         return {};
     }
     void snapshot_voxel_scene();
-    [[nodiscard]] std::uint32_t append_gi_triangles(std::span<const GiTriangle> triangles);
+    [[nodiscard]] std::uint32_t append_gi_triangles(std::span<const GiTriangle> triangles,bool reuse=false);
     void ensure_gi_triangle_capacity(std::uint64_t required);
     [[nodiscard]] std::size_t gi_model_upload_bytes(const PreparedModel &model);
     void create_frame_contexts();
@@ -1123,8 +1150,19 @@ private:
     void create_editor_material_resources();
     [[nodiscard]] std::optional<std::uint32_t>
     find_or_load_editor_texture(const PreparedTexture &prepared, std::string &error);
-    [[nodiscard]] std::optional<VkDescriptorSet>
-        create_editor_material_descriptor(
+    struct MaterialPage {
+        GpuBuffer records;
+        DeviceObject<VkDescriptorPool> pool;
+        std::uint32_t capacity{};
+    };
+    void grow_material_cache();
+    void write_material_record(GpuBuffer& buffer, const MaterialBindingKey& key, std::uint32_t slot);
+    struct MaterialBinding {
+        VkDescriptorSet set{};
+        std::uint32_t slot{};
+    };
+    [[nodiscard]] std::optional<MaterialBinding> resolve_material_binding(
+        const std::array<unsigned, 5>& maps,
         const GpuTexture& base_color,
         const GpuTexture& normal,
         const GpuTexture& metallic_roughness,
@@ -1161,8 +1199,7 @@ private:
     void record_model_skinning(
         VkCommandBuffer command_buffer,
         FrameContext& frame);
-    [[nodiscard]] bool update_skinning_asset_descriptor(
-        EditorModelAsset& asset) noexcept;
+    void create_skinning_asset_descriptor(EditorModelAsset& asset);
     [[nodiscard]] std::optional<std::size_t> find_skinned_slot_index(
         SceneNodeId node_id) const noexcept;
     void assign_skinned_slot_index(SceneNodeId node_id, std::size_t slot_index);
@@ -1230,6 +1267,11 @@ private:
     void record_cloud_cache(VkCommandBuffer command, FrameContext& frame);
     GraphicsPipeline* cloud_pipeline_{};
     DeviceObject<VkPipelineLayout> ssilvb_layout_{};
+    VoxelDebugSettings voxel_debug_{};
+    std::array<glm::vec4, gi_cascade_count> voxel_debug_grids_{};
+    std::array<std::chrono::steady_clock::time_point, gi_cascade_count> voxel_scroll_times_{};
+    GraphicsPipeline* voxel_debug_pipeline_{};
+    GraphicsPipeline* voxel_debug_geometry_pipeline_{};
     GraphicsPipeline* ssilvb_trace_pipeline_{};
     GraphicsPipeline* ssilvb_resolve_pipeline_{};
     GraphicsPipeline* cloud_trace_pipeline_{};
@@ -1725,8 +1767,6 @@ private:
     GraphicsPipeline* selection_outline_{};
     VkDescriptorSetLayout editor_material_descriptor_set_layout_ =
         VK_NULL_HANDLE;
-    VkDescriptorPool editor_material_descriptor_pool_ =
-        VK_NULL_HANDLE;
     std::vector<SceneGpuInstance> editor_scene_instances_{};
     // Anonymous placements must not inherit parameters from a node with
     // the same numeric index. Keep the low coverage/LOD seed bits intact.
@@ -1921,6 +1961,7 @@ private:
         bool queued = false, done = false;
         unsigned requested_lod{};
     };
+    void reserve_asset_requests();
     std::vector<AssetRequest> asset_requests_;
     struct ColdInstance {
         TransformRows initial;
@@ -2005,6 +2046,11 @@ private:
     DeviceObject<VkDescriptorSetLayout> skin_asset_set_layout_{};
     DeviceObject<VkDescriptorSetLayout> skin_frame_set_layout_{};
     DeviceObject<VkDescriptorPool> skin_descriptor_pool_{};
+    std::vector<DeviceObject<VkDescriptorPool>> skin_asset_pools_;
+    std::uint32_t skin_asset_sets_{};
+    // Recycled only at a completed frame boundary, before the next upload.
+    std::vector<VkDescriptorSet> spare_skin_sets_;
+    std::map<std::uint32_t,std::uint32_t> retired_gi_ranges_;
     DeviceObject<VkPipelineLayout> skin_pipeline_layout_{};
     DeviceObject<VkPipeline> skin_compute_pipeline_{};
     DeviceObject<VkPipeline> tressfx_pipeline_{};
@@ -2023,9 +2069,12 @@ private:
     std::uint64_t skinned_draw_revision_ = 1U;
     std::uint64_t packet_skinned_draw_revision_ = 0U;
     std::uint64_t packet_skin_palette_revision_ = 0U;
-    static constexpr std::uint32_t maximum_editor_model_assets = 1'024U;
+    // Resident models include streamed LOD predecessors. Storage grows on demand,
+    // bounded by the scene record domain and the independent mesh byte budget.
+    static constexpr std::uint32_t maximum_editor_model_assets = max_scene_draw_capacity;
     static constexpr std::uint32_t maximum_editor_texture_assets = 4'096U;
-    static constexpr std::uint32_t maximum_editor_material_descriptors = 4'096U;
+    // Fixed feedback layout of existing project shaders, followed by surface maps.
+    static constexpr std::uint32_t mip_feedback_slots = 4'096U;
     static constexpr VkDeviceSize maximum_editor_model_gpu_bytes =
         2ULL * 1024ULL * 1024ULL * 1024ULL;
     static constexpr VkDeviceSize maximum_single_editor_model_gpu_bytes =
@@ -2042,9 +2091,10 @@ private:
     GpuTexture editor_default_normal_texture_{};
     GpuTexture editor_default_metallic_roughness_texture_{};
     GpuTexture editor_default_displacement_texture_{};
-    // Append-only, aligned records. A published material's region is immutable
-    // until the descriptor pool is retired at device-idle shutdown.
-    GpuBuffer editor_material_emissive_factors_{};
+    // Published sets stay in their original pool. The newest page also has
+    // the contiguous prefix required by the static batch storage binding.
+    std::vector<MaterialPage> material_pages_;
+    std::uint32_t material_limit_{};
     VkDeviceSize editor_material_emissive_stride_ = 0U;
     VkDeviceSize editor_model_gpu_bytes_ = 0U;
     // Optional topology gets its own quota so streaming it cannot evict ordinary scene geometry.
@@ -2054,7 +2104,7 @@ private:
     VkDeviceSize texture_budget_ = maximum_editor_texture_gpu_bytes;
     bool texture_budget_pressure_ = false;
     std::uint64_t texture_evictions_ = 0, reduced_textures_ = 0;
-    std::uint32_t editor_material_descriptor_count_ = 0U;
+    std::unordered_map<MaterialBindingKey, MaterialBinding, MaterialBindingHash> material_bindings_;
     std::uint32_t spom_material_count_ = 0U;
     std::uint32_t editor_ground_count_ = 0U;
     std::uint32_t editor_cube_count_ = 0U;
@@ -2107,6 +2157,7 @@ private:
     GraphicsPipeline* game_ui_direct_pipeline_{};
     GraphicsPipeline* game_ui_post_pipeline_{};
     std::vector<GameUiVertex> game_ui_pending_vertices_{};
+    float game_ui_scene_saturation_ = 1.F;
     std::vector<GameUiBatch> game_ui_pending_batches_{};
     bool game_ui_sdf_enabled_ = true;
 #endif

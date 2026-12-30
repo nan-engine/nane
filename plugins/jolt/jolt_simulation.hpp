@@ -10,8 +10,8 @@
 
 namespace nane {
 
-// Single-owner simulation, independent of the rendering backend. Body handles
-// are local to this world and remain valid until the world is destroyed.
+// Single-owner simulation. Each service creates its own world. Legacy handles
+// last until destruction, removable bodies also carry a generation.
 class JoltSimulation final {
 public:
     using Body = std::uint32_t;
@@ -28,6 +28,13 @@ public:
     bool advance(float seconds);
     bool position(Body body, glm::vec3& result) const noexcept;
     bool cloth_vertices(Body body, std::span<NaneVector3> world_positions) const noexcept;
+
+    bool set_gravity(NaneVector3 acceleration);
+    std::uint64_t add_box(const NaneDynamicBox& box);
+    bool remove(std::uint64_t id);
+    bool set_state(std::uint64_t id, const NaneRigidBodyState& state);
+    bool get_state(std::uint64_t id, NaneRigidBodyState& state) const;
+    bool step(float seconds);
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

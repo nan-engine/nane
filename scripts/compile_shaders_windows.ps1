@@ -1,4 +1,4 @@
-param([switch]$ModelGeometryOnly, [switch]$SsilvbOnly, [switch]$LightVolumeOnly, [switch]$SpotShadowOnly, [switch]$ClusterLightsOnly, [switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly, [switch]$DisplayOnly, [switch]$SurfaceGridOnly, [switch]$GameUiOnly)
+param([switch]$ModelGeometryOnly, [switch]$SsilvbOnly, [switch]$VoxelGiOnly, [switch]$LightVolumeOnly, [switch]$SpotShadowOnly, [switch]$ClusterLightsOnly, [switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly, [switch]$DisplayOnly, [switch]$SurfaceGridOnly, [switch]$GameUiOnly)
 $ErrorActionPreference = "Stop"
 
 $rendererRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -37,7 +37,7 @@ $spirvOpt = Resolve-VulkanTool "spirv-opt.exe" -AllowMissing
 $spirvVal = Resolve-VulkanTool "spirv-val.exe" -AllowMissing
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
-if (!$ModelGeometryOnly -and !$SsilvbOnly -and !$LightVolumeOnly -and !$SpotShadowOnly -and !$ClusterLightsOnly -and !$SpomOnly -and !$ModelOnly -and !$WeatherOnly -and !$DisplayOnly -and !$SurfaceGridOnly -and !$GameUiOnly) {
+if (!$ModelGeometryOnly -and !$VoxelGiOnly -and !$SsilvbOnly -and !$LightVolumeOnly -and !$SpotShadowOnly -and !$ClusterLightsOnly -and !$SpomOnly -and !$ModelOnly -and !$WeatherOnly -and !$DisplayOnly -and !$SurfaceGridOnly -and !$GameUiOnly) {
     $dxc = Resolve-VulkanTool "dxc.exe"
     $tressfx = Join-Path $outputRoot 'tressfx.comp.spv'
     # DXC's Vulkan 1.2 target emits SPIR-V 1.5 as required by the engine.
@@ -59,6 +59,8 @@ function Compile-Shader {
     if ($ModelGeometryOnly -and $Source -notin @('editor_model.vert','editor_model_aa.vert',
         'editor_model_depth.vert','editor_model_shadow.vert','point_shadow.vert','spot_shadow.vert')) { return }
     if ($SurfaceGridOnly -and $Source -notin @('surface_grid.comp','surface_draw.comp','surface_guard.comp')) { return }
+    if ($VoxelGiOnly -and $Source -notin @('voxel_debug.frag','voxel_debug_geometry.frag',
+            'voxel_geometry.comp','voxel_light.comp','voxel_probes.comp')) { return }
     if ($SsilvbOnly -and $Source -notin @("ssilvb.frag","ssilvb_resolve.frag")) { return }
     if ($DisplayOnly -and $Source -notin @('tonemap.frag','composite.frag','motion_blur.frag',
             'smaa_edge.frag','smaa_neighborhood.frag','smaa_neighborhood_history.frag','smaa_temporal_resolve.frag')) { return }

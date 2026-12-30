@@ -43,6 +43,36 @@ private:
     std::unique_ptr<void, void(*)(void*)> world_;
 };
 
+// Externally stepped simulation. Like PhysicsSimulation, release before host shutdown.
+class RigidBodyWorld final {
+public:
+    using Body = uint64_t;
+    static constexpr Body invalid = UINT64_MAX;
+    explicit RigidBodyWorld(NaneServices services) noexcept
+        : api_(nane_service<NaneRigidBodiesV1>(services, NANE_RIGID_BODIES_SERVICE)),
+          world_(api_ && api_->create && api_->destroy && api_->set_gravity && api_->add_box &&
+                 api_->remove && api_->set_state && api_->get_state && api_->step ? api_->create() : nullptr,
+                 api_ ? api_->destroy : nullptr) {}
+    explicit operator bool() const noexcept { return !!world_; }
+    bool set_gravity(NaneVector3 acceleration) noexcept {
+        return world_ && api_->set_gravity(world_.get(), acceleration);
+    }
+    Body add_box(const NaneDynamicBox& box) noexcept {
+        return world_ ? api_->add_box(world_.get(), &box) : invalid;
+    }
+    bool remove(Body id) noexcept { return world_ && api_->remove(world_.get(), id); }
+    bool set_state(Body id, const NaneRigidBodyState& state) noexcept {
+        return world_ && api_->set_state(world_.get(), id, &state);
+    }
+    bool get_state(Body id, NaneRigidBodyState& state) const noexcept {
+        return world_ && api_->get_state(world_.get(), id, &state);
+    }
+    bool step(float seconds) noexcept { return world_ && api_->step(world_.get(), seconds); }
+private:
+    const NaneRigidBodiesV1* api_; // observer, project host outlives game module
+    std::unique_ptr<void, void(*)(void*)> world_;
+};
+
 class CardHair final {
 public:
     explicit CardHair(NaneServices services, const std::array<NaneGuide, 3>& guides) noexcept

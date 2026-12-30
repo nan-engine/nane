@@ -17,8 +17,8 @@ def run(exe, root):
     (root / "project.naneproject.json").write_text(json.dumps(dict(
         format="nane_project", name="Model switch", version=2, storage=dict(mode="dev"),
         startup_scene="scenes/test.json")))
-    # Slots are allocated per model even when the assets share material files.
-    # Eight models fit in 4096 descriptors. A ninth cannot coexist with them.
+    # Deliberately include unused slots and two PBR colors with identical
+    # texture/UBO bindings. Cache resets must preserve individual colors.
     common = dict(schema="nane.asset", version=1)
     slots = [f"slot{i}.nanematerial.json" for i in range(512)]
     for i, path in enumerate(slots):
@@ -76,6 +76,8 @@ def run(exe, root):
             draws = render["cpu_model_draws"]
             print(generation, ids, len(draws), storage["reads"], flush=True)
             assert storage["mounted"] and not storage["failed"]
+            assert render["resident_models"] == len(ids), render["resident_models"]
+            assert render["material_bindings"] == 1, render["material_bindings"]
             if same_models:
                 # Reading even one model's materials would exceed this count.
                 assert storage["reads"] < len(slots), storage

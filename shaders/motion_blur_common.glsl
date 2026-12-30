@@ -18,6 +18,9 @@ layout(push_constant) uniform PostProcessPushConstants
     float cameraFadeEnd;
     float cameraNearPlane;
     float cameraFarPlane;
+#ifdef NANE_DISPLAY_MAPPING
+    float sceneSaturation;
+#endif
 } postProcess;
 
 layout(set = 0, binding = 11) uniform sampler2D motionVectors;

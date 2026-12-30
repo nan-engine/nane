@@ -42,6 +42,8 @@
 #include <vector>
 
 namespace nane {
+class AssetVfs;
+struct DevUpdates;
 
 class Renderer;
 struct ViewportPick;
@@ -125,7 +127,12 @@ public:
     EditorUi();
     NaneServices project_services{};
     bool dev_storage=false;
-    void storage_generation_changed() noexcept;
+    void storage_generation_changed();
+    void track_dev_scene(DevUpdates&, const SceneDocument&);
+    bool merge_publication(SceneDocument& scene,const std::shared_ptr<AssetVfs>& view,
+                           DevUpdates& updates,std::string& error);
+    std::uint64_t scene_merges{}, changed_scene_slots{};
+    bool external_conflict{};
     bool model_bindings_changed = false;
     bool project_bindings_changed = false;
     [[nodiscard]] BindingEditor* binding_editor() noexcept { return binding_editor_.get(); }
@@ -291,7 +298,7 @@ public:
         hierarchy_revision_ = 0;
         // A selective undo may restore a revision number already used on a
         // different history branch. Keep the document dirty until the next save.
-        saved_content_revision_ = 0;
+        saved_content_revision_ = UINT64_MAX;
     }
     [[nodiscard]] bool agent_reserved(const SceneDocument& scene, SceneNodeId id, bool subtree = false) const noexcept;
 #ifdef NANE_EDITOR_WHITEBOX
@@ -689,6 +696,8 @@ private:
     float flat_ground_height_ = 0.0F;
     std::filesystem::path project_root_{};
     std::string project_name_{};
+    // Pins the exact base used for three-way merge, independent of newer VFS mounts.
+    std::shared_ptr<AssetVfs> scene_base_;
     std::filesystem::path scene_path_{};
     std::filesystem::path pending_open_scene_path_{};
     std::array<char, 513> sublevel_path_{};

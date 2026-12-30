@@ -619,6 +619,7 @@ void test_project_settings(const std::filesystem::path& root) {
     scene.node(player)->get().transform.translation = {1.F, 0.F, 3.F};
     Json slots = Json::object();
     expect(nane::add_gameplay_defaults(slots,"nane."), "Generate settings from controller defaults");
+    expect(!slots.contains("nane.ui.editor_start_in_main_menu"), "Generated settings inherit the shared menu choice");
     slots.at("nane.player.node")["value"] = nane::format_scene_uuid(*scene.uuid(player));
     slots.at("nane.movement.walk_speed")["value"] = 2.25F;
     slots.at("nane.ui.title")["value"] = "Custom";
@@ -654,6 +655,57 @@ void test_project_settings(const std::filesystem::path& root) {
     expect(session.load_project_defaults(scene,error) && session.default_camera_look_enabled() &&
         !session.player_setup().custom_player_node && session.game_ui().config().show_crosshair,
         "Opening a different project restores defaults");
+}
+
+void test_start_menu(const std::filesystem::path& root) {
+    using nane::GameplayStart;
+    using nane::GameUiScreen;
+    using Json = nlohmann::json;
+    const auto assets = root / "menu";
+    const auto settings = assets / "config/bindings.json";
+    const auto editor_slot = "nane.ui.editor_start_in_main_menu";
+    Json slots = Json::object();
+    const auto publish = [&] { return write_text_file(settings, Json{{"version",1},{"slots",slots}}.dump()); };
+    nane::GameplaySession session;
+    session.set_content_asset_root(assets);
+    std::string error;
+    const auto check = [&](auto start, bool menu, std::string_view message) {
+        auto scene = nane::SceneDocument::make_default();
+        nane::FlyCamera camera, output;
+        if (!session.load_project_defaults(scene, error, start) ||
+            session.game_ui().config().start_in_main_menu != menu ||
+            !session.start(scene, {}, camera, output, error)) {
+            expect(false, message);
+            std::cerr << error << '\n';
+            return;
+        }
+        expect(session.game_ui().screen() == (menu ? GameUiScreen::main_menu : GameUiScreen::in_game) &&
+               session.game_ui().blocks_gameplay_simulation() == menu, message);
+        session.stop();
+    };
+    for (bool shared : {true, false}) {
+        slots = {{"nane.ui.start_in_main_menu", {{"type","bool"},{"value",shared}}}};
+        expect(publish(), "Write shared menu choice");
+        check(GameplayStart::editor_play, shared, "Play inherits the shared menu choice");
+        slots[editor_slot] = {{"type","bool"},{"value",!shared}};
+        expect(publish(), "Write independent Play choice");
+        check(GameplayStart::editor_play, !shared, "Play honors either override");
+        check(GameplayStart::restart, false, "New Game and Restart bypass both choices");
+        check(GameplayStart::editor_play, !shared, "Next Play restores the project choice");
+        check(false, shared, "Standalone ignores the Play override");
+        check(true, false, "Standalone restart skips the menu");
+    }
+    slots.erase("nane.ui.start_in_main_menu");
+    expect(publish(), "Write only the editor menu setting");
+    session.set_extension_callbacks({.on_camera_audio_overlay =
+        [](void*, nane::GameplaySession&, nane::GameplayUpdateContext&) noexcept {}});
+    check(GameplayStart::editor_play, true, "Play override works without a shared slot");
+    expect(!session.game_ui().config().auto_pause_enabled && !session.game_ui().config().show_default_hud,
+           "An editor-only start choice preserves custom gameplay UI defaults");
+    check(false, false, "An editor-only slot leaves the standalone default intact");
+    slots[editor_slot] = {{"type","text"},{"value","true"}};
+    expect(publish() && !session.load_project_defaults({}, error, GameplayStart::editor_play) &&
+           error.contains(editor_slot), "The optional Play setting requires a bool slot");
 }
 
 void test_gameplay_session_hooks_and_lifecycle(const std::filesystem::path& root) {
@@ -1020,6 +1072,7 @@ int main() {
     test_animated_character_controller();
     test_game_overlay_canvas();
     test_project_settings(scratch.path());
+    test_start_menu(scratch.path());
     test_gameplay_session_hooks_and_lifecycle(scratch.path());
     test_smoothness_and_collider_offset_regressions();
     test_input_action_trigger_rebinding();

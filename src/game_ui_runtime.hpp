@@ -25,6 +25,8 @@
 namespace nane {
 
 class GameplayWorld;
+class GameUiRuntime;
+struct GameUiUpdateInput;
 
 enum class GameUiScreen : std::uint8_t {
     in_game = 0U,
@@ -101,6 +103,78 @@ struct GameUiHostCallbacks {
     void (*on_quit_requested)(void* user_data) noexcept = nullptr;
 };
 
+struct GameUiMenuRow {
+    std::size_t index = 0U; // Absolute index, including earlier pages.
+    std::string_view id{}; // Stable label key, or the action ID for a binding.
+    std::string_view label{};
+    std::string_view value{};
+    bool selected = false;
+    std::optional<float> slider_fraction{}; // Normalized track position when active.
+};
+
+// All spans, strings and observers are borrowed for the callback only.
+struct GameUiMenuView {
+    const UiScaler& scaler;
+    const GameUiHostState& host_state;
+    const LocalizationSystem* localization = nullptr; // Observer, optional outside a session.
+    glm::vec2 viewport_px{};
+    glm::vec2 mouse_pos_px{};
+    bool mouse_left_down = false;
+    std::optional<std::size_t> dragging_slider_row{};
+    float delta_seconds = 0.0F;
+    GameUiScreen screen{};
+    GameUiScreen settings_return_screen{};
+    GameUiSettingsTab settings_tab{};
+    bool has_started_gameplay = false;
+    bool awaiting_rebind = false;
+    std::size_t selected_index = 0U;
+    std::size_t row_count = 0U;
+    std::size_t page_index = 0U;
+    std::size_t page_count = 0U;
+    std::size_t first_row = 0U;
+    std::string_view title{};
+    std::string_view subtitle{};
+    std::string_view hint{};
+    std::span<const std::string_view> tabs{};
+    std::span<const GameUiMenuRow> rows{}; // Only the visible page.
+};
+
+// Output pixels. Index by position in view.tabs / view.rows, including on later
+// pages. Empty rectangles have no hit area. The panel accepts wheel paging.
+struct GameUiMenuLayout {
+    static constexpr std::size_t tab_count = 4U;
+    static constexpr std::size_t rows_per_page = 14U;
+    UiRect panel{};
+    std::array<UiRect, tab_count> tabs{};
+    std::array<UiRect, rows_per_page> rows{};
+    std::array<UiRect, rows_per_page> sliders{};
+};
+
+enum class GameUiMenuAction : std::uint8_t {
+    custom, resume, new_game, restart, settings, main_menu, quit,
+};
+
+struct GameUiMenuItem {
+    std::string_view id{}; // Stable ID and localization key, or literal label.
+    GameUiMenuAction action = GameUiMenuAction::custom;
+};
+
+struct GameUiMenuCallbacks {
+    void* user_data = nullptr; // Observer owned by the registering game module.
+    // Pure layout, called for both input and rendering. False selects the
+    // built-in layout and drawing for this screen. Draw owns the entire canvas pass.
+    bool (*layout)(void*, const GameUiMenuView&, GameUiMenuLayout&) noexcept = nullptr;
+    void (*draw)(void*, const GameUiMenuView&, const GameUiMenuLayout&, GameOverlayCanvas&) noexcept = nullptr;
+    // Before built-in UI input, including in_game and paused frames. Return
+    // true to consume this update (also skips gameplay on the closing frame).
+    bool (*input)(void*, GameUiRuntime&, const GameUiUpdateInput&) noexcept = nullptr;
+    // Borrowed until replacement/unload, including the strings. Empty selects
+    // the stock list. Settings always use the engine's rows and actions.
+    std::span<const GameUiMenuItem> main_items{};
+    std::span<const GameUiMenuItem> pause_items{};
+    void (*activate)(void*, GameUiRuntime&, std::string_view id) noexcept = nullptr;
+};
+
 struct UiSubtitleEntry {
     std::array<char, 64U> speaker{};
     std::array<char, 256U> text{};
@@ -157,6 +231,7 @@ struct GameUiUpdateInput {
     glm::vec2 mouse_pos_px{-1.0F, -1.0F};
     bool mouse_left_pressed = false;
     bool mouse_left_down = false;
+    glm::vec2 mouse_wheel{};
     float display_fps = 0.0F;
     glm::vec3 camera_pos{0.0F};
     glm::vec3 camera_forward{0.0F, 0.0F, -1.0F};
@@ -187,6 +262,16 @@ public:
         callbacks_ = callbacks;
     }
 
+    void set_menu_callbacks(const GameUiMenuCallbacks& callbacks) noexcept {
+        menu_callbacks_ = callbacks;
+        if (!callbacks.layout || !callbacks.draw) {
+            menu_callbacks_.layout = nullptr;
+            menu_callbacks_.draw = nullptr;
+        }
+        dragging_slider_row_.reset();
+        menu_mouse_pos_px_ = {-1.0F, -1.0F};
+    }
+
     void reset_session_state() noexcept;
     void request_quit() noexcept {
         quit_requested_ = true;
@@ -196,6 +281,7 @@ public:
         if (callbacks_.on_restart_game) callbacks_.on_restart_game(callbacks_.user_data);
     }
     void open_screen(GameUiScreen screen) noexcept;
+    void perform_menu_action(GameUiMenuAction action, std::string_view id = {}) noexcept;
     void open_settings_tab(GameUiSettingsTab tab) noexcept;
 
     [[nodiscard]] GameUiScreen screen() const noexcept { return screen_; }
@@ -212,7 +298,7 @@ public:
         return screen_ != GameUiScreen::in_game;
     }
     [[nodiscard]] bool handles_escape_key() const noexcept {
-        return config_.auto_pause_enabled || screen_ != GameUiScreen::in_game;
+        return menu_callbacks_.input || config_.auto_pause_enabled || screen_ != GameUiScreen::in_game;
     }
     [[nodiscard]] bool awaiting_rebind() const noexcept { return awaiting_rebind_; }
     [[nodiscard]] std::size_t selected_index() const noexcept { return selected_index_; }
@@ -253,7 +339,8 @@ public:
             : SceneNodeId{};
     }
 
-    void update(const GameUiUpdateInput& in) noexcept;
+    // True if UI input consumed this frame, even if the menu just closed.
+    bool update(const GameUiUpdateInput& in) noexcept;
     void refresh_markers(const GameUiUpdateInput& in) noexcept;
     void render(GameOverlayCanvas& canvas, const GameUiUpdateInput& in) const noexcept;
 
@@ -266,13 +353,18 @@ private:
     void update_subtitles_and_toast(float dt) noexcept;
     void update_world_markers(const GameUiUpdateInput& in) noexcept;
     void update_rebind_capture(const GameUiUpdateInput& in) noexcept;
+    [[nodiscard]] bool handle_menu_pointer(const GameUiUpdateInput& in, std::size_t row_count) noexcept;
     void handle_menu_navigation(const GameUiUpdateInput& in) noexcept;
-    void activate_menu_item(const GameUiUpdateInput& in, std::size_t row, int adjust_dir) noexcept;
+    [[nodiscard]] std::span<const GameUiMenuItem> menu_items() const noexcept;
+    void activate_menu_item(std::size_t row) noexcept;
     void activate_settings_item(const GameUiUpdateInput& in, std::size_t row, int adjust_dir) noexcept;
     void handle_dialogue_input(const GameUiUpdateInput& in) noexcept;
 
     [[nodiscard]] const DialogueNode* current_dialogue_node() const noexcept;
     [[nodiscard]] std::size_t current_menu_row_count(const InputActionSystem* input) const noexcept;
+    struct MenuContent;
+    [[nodiscard]] GameUiMenuView menu_view(
+        const UiScaler& scaler, const GameUiUpdateInput& in, MenuContent& content) const noexcept;
 
     void render_world_markers(GameOverlayCanvas& canvas, const UiScaler& scaler, const GameUiUpdateInput& in) const noexcept;
     void render_hud(GameOverlayCanvas& canvas, const UiScaler& scaler, const GameUiUpdateInput& in) const noexcept;
@@ -282,6 +374,8 @@ private:
 
     GameUiConfig config_{};
     GameUiHostCallbacks callbacks_{};
+    GameUiMenuCallbacks menu_callbacks_{};
+    glm::vec2 menu_mouse_pos_px_{-1.0F, -1.0F};
     GameUiHostState host_state_{};
 
     GameUiScreen screen_ = GameUiScreen::in_game;

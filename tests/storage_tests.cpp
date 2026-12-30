@@ -278,27 +278,184 @@ void check_migration(const fs::path& root) {
     check_slot(root);
 }
 #ifdef _WIN32
-void interrupt_migration(const fs::path& project,std::string_view stage) {
+fs::path test_executable() {
     std::wstring path(32768,L'\0');
     auto length=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size()));
     require(length && length<path.size(),"Test executable path");
     path.resize(length);
-    std::wstring command=L"child --crash "+std::wstring(stage.begin(),stage.end());
+    return path;
+}
+DWORD storage_child(const fs::path& path,const fs::path& project,std::wstring command) {
     STARTUPINFOW start{};
     start.cb=sizeof(start);
     PROCESS_INFORMATION info{};
     require(CreateProcessW(path.c_str(),command.data(),nullptr,nullptr,FALSE,CREATE_NO_WINDOW,
-        nullptr,project.c_str(),&start,&info)!=0,"Cannot launch migration child");
+        nullptr,project.c_str(),&start,&info)!=0,"Cannot launch storage child");
     struct Close {void operator()(void* h) const noexcept {CloseHandle(h);}};
     std::unique_ptr<void,Close> thread(info.hThread),process(info.hProcess);
     if (WaitForSingleObject(process.get(),60000)!=WAIT_OBJECT_0) {
         TerminateProcess(process.get(),1);
         WaitForSingleObject(process.get(),5000);
-        throw std::runtime_error("Migration timeout");
+        throw std::runtime_error("Storage child timeout");
     }
     DWORD code{};
     require(GetExitCodeProcess(process.get(),&code)!=0,"Read child exit code");
+    return code;
+}
+void interrupt_migration(const fs::path& project,std::string_view stage) {
+    const auto code=storage_child(test_executable(),project,L"child --crash "+std::wstring(stage.begin(),stage.end()));
     require(code==91,"Did not reach "+std::string(stage)+", child code "+std::to_string(code));
+}
+
+void package_removal() {
+    Sandbox temp;
+    const auto root=temp.root/"project",assets=root/"assets";
+    const auto cooker=test_executable().parent_path()/"nane_content_cooker.exe";
+    std::string report,error;
+    ProjectManifest manifest;
+    manifest.name="Retire packages";
+    manifest.storage=StorageMode::dev;
+    fs::create_directories(assets/"scenes");
+    require(save_project_manifest(manifest,root/project_manifest_filename,error),error);
+    std::ofstream(root/"pack_rules.json")<<R"({"version":1,"native_access":"vfs","chunks":[]})";
+    require(save_scene_file(SceneDocument::make_default(),assets/manifest.startup_scene,error),error);
+    require(manage_storage(root,"--binary",{},report),report);
+    fs::remove(assets/manifest.startup_scene);
+    const auto checkpoint=index_path(root,true),dir=checkpoint.parent_path();
+    auto read=[&](const fs::path& file) {
+        AssetBytes bytes;
+        require(read_local_file(file,16U<<20,bytes,error),error);
+        return bytes;
+    };
+    auto write=[&](const fs::path& file,const AssetBytes& bytes) {
+        require(atomic_local_write(file,std::as_bytes(std::span(bytes)),false,error),error);
+    };
+    const std::array<std::string,2> both{"bundle/a.json","bundle/b.json"};
+    const std::string keep="bundle/c.json",shared="bundle/shared.json",clip="bundle/a.naneanim";
+    for (const auto& name:{both[0],both[1],keep}) {
+        const auto stage=root/".nane/work"/("import-"+format_scene_uuid(generate_scene_uuid()))/"assets";
+        fs::create_directories(stage/"bundle");
+        std::ofstream(stage/name)<<Json{{"target",name==both[1]?both[0]:""}};
+        if (name==both[0]) {
+            std::ofstream(stage/shared)<<R"({"shared":true})";
+            std::ofstream(stage/"bundle/a.studio.json")<<R"({"editable":true})";
+            std::ofstream(stage/clip,std::ios::binary)<<std::string(600000,'X');
+        }
+        require(publish_binary_package(root,stage,{name,{},format_scene_uuid(generate_scene_uuid())},error),error);
+    }
+    // Put one payload in a second volume, leave a third one untouched, and
+    // give another asset an alias of one removed block.
+    auto index=AssetVfs::open(root,true)->index();
+    auto rules=Json::from_msgpack(index.rules);
+    auto segment=[&](unsigned id){return dir/dev_volume_name(dir,rules.at("_segment_epoch").get<std::uint64_t>(),id);};
+    index.assets.emplace("retained.json",index.assets.at(shared));
+    for (unsigned i=1;i<=2;++i) {
+        auto data=read(segment(0));
+        std::memcpy(data.data()+20,&i,sizeof i);
+        write(segment(i),data);
+    }
+    index.volumes=3;
+    for (auto& b:index.assets.at(clip).blocks) b.volume=1;
+    for (auto& b:index.assets.at(keep).blocks) b.volume=2;
+    write(checkpoint,encode_index(index));
+    auto rejects=[&](std::span<const std::string> entries,std::string_view part,std::string token={}) {
+        const auto before=read(checkpoint);
+        try { (void)remove_dev_packages(root,entries,{true,true,token}); }
+        catch (const std::exception& ex) {
+            require(std::string_view(ex.what()).contains(part),ex.what());
+            require(read(checkpoint)==before,"Rejected removal changed the catalog");
+            return;
+        }
+        throw std::runtime_error("Expected rejection: "+std::string(part));
+    };
+    rejects(std::span(both).first(1),"still referenced");
+    rejects(std::array{both[0],both[0]},"Duplicate");
+    rejects(std::array{clip},"Unknown package");
+    const auto lock=root/".nane/work/ddc.lock";
+    std::ofstream(lock)<<"busy";
+    rejects(both,"writer busy");
+    fs::remove(lock);
+    const auto pending=root/".assets.nane-studio-exports"/both[0]/".work/pending.json";
+    fs::create_directories(pending.parent_path());
+    std::ofstream(pending)<<"{}";
+    rejects(both,"unfinished package");
+    fs::remove(pending);
+    const auto busy=dir/"catalog.naneidx.writing";
+    std::ofstream(busy)<<"busy";
+    rejects(both,"denied publication");
+    fs::remove(busy);
+    for (const auto& item:fs::directory_iterator(dir))
+        require(!item.path().filename().string().starts_with(".purge-"),"Staging leaked on publication failure");
+    auto bad=rules;
+    bad["_packages"][both[0]]["revision"]="invalid";
+    index.rules=Json::to_msgpack(bad);
+    write(checkpoint,encode_index(index));
+    rejects(both,"Invalid package revision");
+    bad=rules;
+    bad["_packages"][both[0]]["members"][clip]=0;
+    index.rules=Json::to_msgpack(bad);
+    write(checkpoint,encode_index(index));
+    rejects(both,"asset changed");
+    bad=rules;
+    bad["_packages"][keep]["members"][shared]=index.assets.at(shared).hash;
+    index.rules=Json::to_msgpack(bad);
+    write(checkpoint,encode_index(index));
+    rejects(both,"also owned");
+    index.rules=Json::to_msgpack(rules);
+    write(checkpoint,encode_index(index));
+    auto corrupted=read(segment(1));
+    corrupted.at(index.assets.at(clip).blocks.front().offset)^=1;
+    write(segment(1),corrupted);
+    rejects(both,"CRC32C");
+    corrupted.at(index.assets.at(clip).blocks.front().offset)^=1;
+    write(segment(1),corrupted);
+    const auto prior=remove_dev_packages(root,both,{false,true});
+    require(store_document(assets/"other.json",Json{{"ref",both[1]}},error),error);
+    rejects(both,"Stale",prior.at("token").get<std::string>());
+    rejects(both,"still referenced");
+    require(store_document(assets/"other.json",Json::object(),error),error);
+    auto old=AssetVfs::open(root,true);
+    const auto before=read(checkpoint);
+    std::array expected{read(segment(0)),read(segment(1)),read(segment(2))};
+    const auto untouched=fs::last_write_time(segment(2));
+    const auto plan=remove_dev_packages(root,both,{false,true});
+    require(plan.at("segments").size()==2 && plan.at("member_count")==5 &&
+            plan.at("shared_bytes_preserved")==index.assets.at(shared).size,"Incorrect physical plan");
+    const std::wstring command=L"cooker --remove-dev-packages . ";
+    const std::wstring args=L" --purge-data bundle/a.json bundle/b.json";
+    require(storage_child(cooker,root,command+L"--apply bundle//a.json bundle/b.json")==1,"Normalized input accepted");
+    require(storage_child(cooker,root,command+L"--apply bundle/a.json bundle/b.json --expect stale")==1,"Stale CLI plan accepted");
+    require(storage_child(cooker,root,command+L"--dry-run"+args)==0,"CLI removal dry run");
+    require(read(checkpoint)==before && read(segment(0))==expected[0] && read(segment(1))==expected[1],
+            "Dry run changed Dev storage");
+    std::uint64_t total=0;
+    for (const auto& name:{both[0],both[1],clip,std::string("bundle/a.studio.json")}) {
+        for (const auto& b:old->index().assets.at(name).blocks) {
+            std::fill_n(expected.at(b.volume).begin()+b.offset,b.size,std::uint8_t{});
+            total+=b.size;
+        }
+    }
+    const auto token=plan.at("token").get<std::string>();
+    require(plan.at("unique_bytes")==total && storage_child(cooker,root,command+L"--apply --expect "+
+            std::wstring(token.begin(),token.end())+args)==0,"CLI purge");
+    auto current=AssetVfs::open(root,true);
+    const auto after=Json::from_msgpack(current->index().rules);
+    require(after.at("_packages").size()==1 && after.at("_packages").contains(keep) &&
+            !after.at("_author_only").contains("bundle/a.studio.json") && current->lookup("retained.json") &&
+            !current->lookup(shared) && current->index().generation==old->index().generation+1 &&
+            current->index().assets.size()+5==old->index().assets.size(),"Incorrect removal or generated rules");
+    for (unsigned i=0;i<3;++i) require(read(segment(i))==expected[i],"Purge changed non-retired bytes");
+    require(fs::last_write_time(segment(2))==untouched,"Rewrote unrelated segment");
+    old->verify();
+    current->verify();
+    require(manage_storage(root,"--verify",{},report),report);
+    const auto logical=remove_dev_packages(root,std::array{keep},{true,false});
+    require(logical.at("purged_bytes")==0 && read(segment(2))==expected[2] &&
+            !AssetVfs::open(root,true)->lookup(keep),"Catalog-only removal touched payload");
+    require(manage_storage(root,"--verify",{},report),report);
+    for (const auto& item:fs::directory_iterator(dir))
+        require(!item.path().filename().string().starts_with(".purge-"),"Staged segment left behind");
+    std::cout<<"Dev package removal: "<<total<<" unique bytes, shared range and open snapshot preserved\n";
 }
 #endif
 void migration_failures() {
@@ -885,6 +1042,9 @@ int main(int argc,char** argv) {
             });
             return 2;
         }
+#ifdef _WIN32
+        package_removal();
+#endif
         run();
         binary_authoring();
         return 0;

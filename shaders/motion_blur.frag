@@ -114,4 +114,6 @@ void main()
             postProcess.grading,
             postProcess.lutSize);
     }
+    if ((postProcess.motionBlurFlags & (1u << 4u)) == 0u)
+        outColor.rgb = sceneSaturation(outColor.rgb, postProcess.sceneSaturation);
 }

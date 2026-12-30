@@ -1,4 +1,5 @@
 #include "editor_ui.hpp"
+#include "editor_scene_sync.hpp"
 #include "editor_panels.hpp"
 #include "storage_build.hpp"
 #include "editor_components.hpp"
@@ -145,6 +146,7 @@ enum class MaterialAlphaMode : std::uint8_t {
 }
 
 struct MaterialEditorUiState {
+    std::optional<std::uint64_t> revision;
     nlohmann::json document{};
     std::filesystem::path relative_path{};
     std::filesystem::path absolute_path{};
@@ -958,6 +960,7 @@ bool edit_water_surface(OceanSettings& water, WaterKind kind, float sea_state) {
     try {
         std::filesystem::path absolute_path;
         nlohmann::json document;
+        std::optional<std::uint64_t> revision;
         if (auto view = binary_view(asset_root)) {
             const auto name = path_to_utf8(relative_path);
             const auto* entry = view->lookup(name);
@@ -966,6 +969,7 @@ bool edit_water_surface(OceanSettings& water, WaterKind kind, float sea_state) {
                 return false;
             }
             absolute_path = asset_root / relative_path;
+            revision=entry->hash;
             document = nlohmann::json::from_msgpack(view->read_all(*entry, maximum_material_file_bytes));
         } else {
             if (!resolve_material_path(asset_root, relative_path, absolute_path, error)) return false;
@@ -1215,6 +1219,7 @@ bool edit_water_surface(OceanSettings& water, WaterKind kind, float sea_state) {
         document.erase("shoe_contact_sound");
         state.name.fill('\0');
         std::memcpy(state.name.data(), name.data(), name.size());
+        state.revision=revision;
         state.document = std::move(document);
         state.relative_path = relative_path.lexically_normal();
         state.absolute_path = std::move(absolute_path);
@@ -1452,7 +1457,7 @@ write_exclusive_material_file(
 }
 
 [[nodiscard]] bool write_material_document(
-    const std::filesystem::path& asset_root, const MaterialEditorUiState& state, std::string& error) {
+    const std::filesystem::path& asset_root, MaterialEditorUiState& state, std::string& error) {
     if (auto view = binary_view(asset_root)) {
         const auto name = path_to_utf8(state.relative_path);
         const auto* entry = view->lookup(name);
@@ -1465,7 +1470,11 @@ write_exclusive_material_file(
             error = "Prepared material exceeds the 1 MiB safety limit.";
             return false;
         }
-        return store_document(state.absolute_path, state.document, error);
+        DocumentEdit edit{name,state.document,state.revision};
+        auto saved=commit_documents(asset_root,std::span(&edit,1),error);
+        if (!saved) return false;
+        state.revision=saved->index().assets.at(name).hash;
+        return true;
     }
     std::filesystem::path revalidated_path;
     if (!resolve_material_path(
@@ -1681,7 +1690,8 @@ write_exclusive_material_file(
         }
         if (!write_material_document(asset_root, state, error)) return false;
         state.material = material;
-        invalidate_cache |= std::exchange(state.reload_on_save,false);
+        const bool refresh=std::exchange(state.reload_on_save,false);
+        invalidate_cache |= refresh && !state.revision;
         state.dirty = false;
         state.error.clear();
         state.status =
@@ -1963,6 +1973,7 @@ void EditorUi::initialize(
                 asset_browser_.root() /
                 asset_root->startup_scene_relative_path;
             scene_file_name_ = path_to_utf8(scene_path_.filename());
+            scene_base_=binary_view(asset_root->path);
             scene_file_status_ =
                 "Game scene; Save updates assets/" +
                 asset_root->startup_scene_relative_path;
@@ -3539,7 +3550,10 @@ void EditorUi::build_main_menu(
     ImGui::PopStyleVar();
     if (status_visible) {
         const bool dirty = scene_is_dirty(scene);
-        if (!workspace_error_.empty()) {
+        if (external_conflict) {
+            ImGui::TextColored(EditorUiKit::color(EditorTone::danger), "Scene conflict");
+            ImGui::SetItemTooltip("The saved scene changed. Save Scene As to keep a separate copy or reopen to use the saved version.");
+        } else if (!workspace_error_.empty()) {
             ImGui::TextColored(EditorUiKit::color(EditorTone::danger), "Layout not saved");
             ImGui::SetItemTooltip("%s", workspace_error_.c_str());
         } else {
@@ -8477,10 +8491,101 @@ void EditorUi::build_external_game_window(
     ImGui::End();
 }
 
-void EditorUi::storage_generation_changed() noexcept {
+void EditorUi::track_dev_scene(DevUpdates& updates,const SceneDocument& scene) {
+    if (!scene_base_) return;
+    const auto key=path_to_utf8(scene_path_.lexically_relative(asset_browser_.root()));
+    if (const auto* entry=scene_base_->lookup(key)) updates.track_scene(key,entry->hash);
+    if (!saved_content_revision_) {
+        saved_content_revision_=scene.content_revision();
+        saved_structure_revision_=scene.structure_revision();
+    }
+}
+
+bool EditorUi::merge_publication(SceneDocument& scene,const std::shared_ptr<AssetVfs>& view,
+                                DevUpdates& updates,std::string& error) {
+    if (!scene_base_) return true;
+    const auto key=path_to_utf8(scene_path_.lexically_relative(asset_browser_.root()));
+    const auto* old=scene_base_->lookup(key);
+    const auto* next=view->lookup(key);
+    if (view->index().generation<scene_base_->index().generation) return true;
+    if (!old || !next || next->kind!="scene") {
+        external_conflict=true;
+        error="VFS_CONFLICT: scene missing. Use Save scene as to keep your work.";
+        return false;
+    }
+    if (old->hash==next->hash) {
+        scene_base_=view;
+        external_conflict=false;
+        return true;
+    }
+    try {
+        const bool dirty=scene_is_dirty(scene);
+        SceneDocument incoming;
+        if (updates.scene && updates.scene_hash==next->hash) incoming=std::move(*updates.scene);
+        else if (!load_scene_entry(*view,*next,incoming,error)) throw std::runtime_error(error);
+        if (dirty) {
+            SceneDocument base;
+            if (!load_scene_entry(*scene_base_,*old,base,error)) throw std::runtime_error(error);
+            editor_sync::rebase(base,scene,incoming);
+        }
+        const auto globals=[](const AssetVfs& source,const ContentEntry& entry) {
+            const auto& header=entry.sections.at(0);
+            if (header.size>maximum_scene_file_bytes) throw std::runtime_error("Invalid scene header");
+            AssetBytes bytes(static_cast<std::size_t>(header.size));
+            source.read_range(entry,header.offset,bytes);
+            return nlohmann::json::from_msgpack(bytes).at(2);
+        };
+        const bool settings=globals(*scene_base_,*old)!=globals(*view,*next);
+        changed_scene_slots=scene.apply_external_scene(std::move(incoming));
+        ++scene_merges;
+        scene_base_=view;
+        external_conflict=false;
+        if (!dirty) {
+            saved_content_revision_=scene.content_revision();
+            saved_structure_revision_=scene.structure_revision();
+        } else saved_content_revision_=UINT64_MAX;
+        // An inverse delta is valid only against the immediately adjacent state.
+        // Preserve the local edits as one undo step relative to the new baseline.
+        history_baseline_.reset();
+        undo_history_.clear();
+        redo_history_.clear();
+        if (dirty) {
+            SceneDocument published;
+            if (load_scene_entry(*view,*next,published,error))
+                undo_history_.emplace_back(published,scene);
+        }
+        scene_replaced_|=settings;
+        hierarchy_revision_=0;
+        name_buffer_node_={};
+        prune_selection(scene);
+        scene_file_status_="Merged external scene edits";
+        return true;
+    } catch (const std::exception& failure) {
+        external_conflict=true;
+        error=std::string(failure.what())+" | Local edits kept. Use Save scene as or reopen the scene.";
+        return false;
+    }
+}
+
+void EditorUi::storage_generation_changed() {
     storage_summary_.clear();
     refresh_asset_browser();
     thumbnails_dirty_=true;
+    if (!material_editor_ || !material_editor_->loaded || !material_editor_->revision) return;
+    auto& state=*material_editor_;
+    const auto view=binary_view(asset_browser_.root());
+    if (!view) return;
+    const auto* next=view->lookup(path_to_utf8(state.relative_path));
+    if (next && state.revision==next->hash) return;
+    if (state.dirty) {
+        state.error="VFS_CONFLICT: the saved material changed. Revert to load its latest revision.";
+        return;
+    }
+    MaterialEditorUiState fresh;
+    std::string error;
+    if (load_material_document(asset_browser_.root(),state.relative_path,fresh,error))
+        state=std::move(fresh);
+    else state.error=std::move(error);
 }
 void EditorUi::load_storage_rules() {
     using Json=nlohmann::json;
@@ -14798,6 +14903,35 @@ void EditorUi::build_performance(
     ImGui::SetItemTooltip("Distance from the camera. Set to 0 for automatic range. Each cascade doubles the voxel size.");
     ImGui::TextDisabled("GI range %.1f m, near voxel %.2f m", gi_effective_distance(lighting),
                         lighting.gi_extent / gi_resolution);
+    auto inspector = renderer.voxel_debug();
+    int view = static_cast<int>(inspector.view);
+    if (ImGui::Combo("SVOGI debug", &view, "Off\0Grid\0Cascades\0Voxels\0")) {
+        inspector.view = static_cast<VoxelDebugView>(view);
+        static_cast<void>(renderer.set_voxel_debug(inspector));
+    }
+    ImGui::SetItemTooltip("F12 cycles views. Ctrl+F12 closes the inspector.\n"
+        "Grid shows voxel edges. Cascades shows the blend on visible surfaces.\n"
+        "Voxels shows occupied cells and temporarily runs GI on the graphics queue.");
+    if (inspector.view != VoxelDebugView::off) {
+        const auto level_label = [&](unsigned level, char (&label)[48]) {
+            if (level == 0) std::snprintf(label, sizeof(label), "Auto");
+            else std::snprintf(label, sizeof(label), "C%u  %.2f m", level,
+                               lighting.gi_extent / gi_resolution * (1U << (level - 1)));
+        };
+        char label[48];
+        level_label(inspector.cascade, label);
+        if (ImGui::BeginCombo("GI cascade", label)) {
+            for (unsigned i = 0; i <= gi_cascade_count; ++i) {
+                level_label(i, label);
+                if (ImGui::Selectable(label, inspector.cascade == i)) {
+                    inspector.cascade = i;
+                    static_cast<void>(renderer.set_voxel_debug(inspector));
+                }
+            }
+            ImGui::EndCombo();
+        }
+        ImGui::SetItemTooltip("Shift+F12 isolates one level. Grey means unavailable. A white dot marks a grid scroll.");
+    }
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     if (lighting_changed) {
@@ -15078,6 +15212,8 @@ void EditorUi::open_scene(SceneDocument& scene) {
     }
     terrain_edit_target_ = {};
     scene_path_ = std::move(target);
+    scene_base_=binary_view(asset_browser_.root());
+    external_conflict=false;
     scene_file_name_ = path_to_utf8(scene_path_.filename());
     scene = std::move(loaded);
     pending_model_path_.clear();
@@ -15180,7 +15316,22 @@ bool EditorUi::save_scene(const SceneDocument& live, const std::filesystem::path
         error = "Scene save is available only in Edit mode.";
     } else if (target.empty()) {
         error = "Scene path is unavailable.";
-    } else if (!save_scene_file(scene, target, error)) {
+    } else if (![&] {
+        if (!scene_base_) return save_scene_file(scene,target,error);
+        const auto& root=asset_browser_.root();
+        const auto key=path_to_utf8(target.lexically_relative(root));
+        const auto* old=target==scene_path_ ? scene_base_->lookup(key) : nullptr;
+        DocumentEdit edit{key,{},old ? std::optional{old->hash} : std::nullopt};
+        if (!encode_scene_json(scene,edit.value,error)) return false;
+        auto saved=commit_documents(root,std::span(&edit,1),error);
+        if (!saved) {
+            if (error.starts_with("VFS_CONFLICT:")) external_conflict=true;
+            return false;
+        }
+        scene_base_=std::move(saved);
+        external_conflict=false;
+        return true;
+    }()) {
         // save_scene_file supplies a detailed error.
     } else {
         if (target != scene_path_) {

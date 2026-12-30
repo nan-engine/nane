@@ -8,6 +8,7 @@
 #include "asset_preparation.hpp"
 #include "camera_projection.hpp"
 #include "cli_options.hpp"
+#include "voxel_debug.hpp"
 #include "depth_prepass.hpp"
 #include "lod_transition.hpp"
 #include "exposure.hpp"
@@ -170,6 +171,8 @@ public:
     [[nodiscard]] LocalLightBackend local_light_backend() const noexcept;
     [[nodiscard]] LocalLightBackend local_light_backend_actual() const noexcept;
     [[nodiscard]] const LocalLightStatistics& local_light_statistics() const noexcept;
+    [[nodiscard]] VoxelDebugSettings voxel_debug() const noexcept;
+    [[nodiscard]] bool set_voxel_debug(VoxelDebugSettings settings) noexcept;
     [[nodiscard]] bool gi_provisioned() const noexcept;
     [[nodiscard]] bool background_gi_supported() const noexcept;
     [[nodiscard]] bool background_gi_enabled() const noexcept;
@@ -293,7 +296,8 @@ public:
     [[nodiscard]] RenderExtent render_extent() const noexcept;
     [[nodiscard]] RenderExtent output_extent() const noexcept;
     void set_game_overlay_vertices(std::span<const GameUiVertex> vertices,
-                                   std::span<const GameUiBatch> batches = {});
+                                   std::span<const GameUiBatch> batches = {},
+                                   float scene_saturation = 1.F);
     [[nodiscard]] std::span<const std::string> game_ui_image_paths() const noexcept;
     void set_game_ui_font_atlas(const GameUiFontAtlas& atlas);
     [[nodiscard]] bool fsr3_available() const noexcept;
@@ -353,6 +357,8 @@ public:
     [[nodiscard]] const VisibilityStatistics &visibility_statistics() const noexcept;
     // Subset of occlusion_rejected hidden by atmospheric fog or blowing snow.
     [[nodiscard]] std::uint32_t weather_rejected() const noexcept;
+    std::size_t refresh_editor_assets(const std::filesystem::path& root,
+        std::span<const std::string> changed, std::string& error);
     [[nodiscard]] bool apply_editor_material(
         std::string_view material_relative_path,
         PbrMaterial material,
@@ -388,6 +394,7 @@ public:
     void clear_skinned_model_poses() noexcept;
     [[nodiscard]] std::uint32_t skinning_active_node_count() const noexcept;
     [[nodiscard]] std::size_t resident_editor_model_count() const noexcept;
+    [[nodiscard]] std::size_t resident_material_binding_count() const noexcept;
     [[nodiscard]] std::size_t resident_editor_texture_count() const noexcept;
     [[nodiscard]] std::uint64_t editor_model_gpu_bytes() const noexcept;
     [[nodiscard]] std::uint64_t editor_texture_gpu_bytes() const noexcept;

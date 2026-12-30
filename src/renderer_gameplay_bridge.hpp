@@ -120,8 +120,9 @@ namespace nane {
         },
         .submit_overlay_vertices = +[](void* const ctx,
                                        const std::span<const GameUiVertex> verts,
-                                       const std::span<const GameUiBatch> batches) {
-            static_cast<Renderer*>(ctx)->set_game_overlay_vertices(verts, batches);
+                                       const std::span<const GameUiBatch> batches,
+                                       const float scene_saturation) {
+            static_cast<Renderer*>(ctx)->set_game_overlay_vertices(verts, batches, scene_saturation);
         },
         .clear_skinned_poses = +[](void* const ctx) noexcept {
             static_cast<Renderer*>(ctx)->clear_skinned_model_poses();

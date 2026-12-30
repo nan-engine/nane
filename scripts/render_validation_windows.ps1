@@ -576,6 +576,30 @@ for ($startup = 1; $startup -le $Startups; ++$startup) {
             [pscustomobject]@{open=$openLight;closed=$closedLight;no_gi=$noGiLight;night=$nightLight;
                 no_gi_night=$noGiNight;zero_strength=$zeroStrength;restoration_identical=$true} |
                 ConvertTo-Json | Set-Content (Join-Path $outputDirectory "$startup-image-check.json")
+            # Compare the same static room with the surface and resident-bank views.
+            # Queue handoff can take several frames to publish a fresh grid.
+            $views = @()
+            foreach ($mode in @('grid','cascades','voxels','off')) {
+                $null = Tool 'render.set_voxel_debug' @{mode=$mode;cascade=0}
+                $deadline = [DateTime]::UtcNow.AddSeconds(20)
+                do {
+                    $view = (Tool 'debug.get_state').structuredContent.render
+                    if ([DateTime]::UtcNow -gt $deadline) { throw "GI inspector did not settle in $mode" }
+                } while ($view.lighting.gi_ready_cascades -eq 0)
+                $async = ($mode -ne 'voxels') -and $dawn.background_gi_actual
+                if ($view.voxel_debug -ne $mode -or $view.lighting.background_gi_actual -ne $async -or
+                    $view.lighting.background_gi_requested -ne $dawn.background_gi_requested) {
+                    throw "Incorrect GI inspector state in $mode"
+                }
+                CaptureLighting "debug-$mode"
+                $views += (Get-FileHash (Join-Path $outputDirectory "$startup-debug-$mode.png")).Hash
+            }
+            if (@($views | Select-Object -Unique).Count -ne 4 -or
+                $views[-1] -ne (Get-FileHash (Join-Path $outputDirectory "$startup-closed-dawn.png")).Hash) {
+                throw 'SVOGI views are indistinguishable or the disabled view left a residue.'
+            }
+            # The inspector already exercised the queue handoff. Check motion alone.
+            $beforeMotion = Settled
             $eyeBefore = (Tool 'debug.get_state').structuredContent.camera.position
             $null=Tool 'input.key' @{key='shift';action='down'}
             $null=Tool 'input.key' @{key='s';action='down'}
@@ -585,7 +609,7 @@ for ($startup = 1; $startup -le $Startups; ++$startup) {
             $recentered=Settled
             $eyeAfter = (Tool 'debug.get_state').structuredContent.camera.position
             if ([Math]::Abs($eyeAfter[2] - $eyeBefore[2]) -le 12) { throw 'Camera did not cross the former GI recenter threshold.' }
-            if ($recentered.geometry_updates -ne $dawn.geometry_updates -or $recentered.radiance_updates -ne $dawn.radiance_updates) {
+            if ($recentered.geometry_updates -ne $beforeMotion.geometry_updates -or $recentered.radiance_updates -ne $beforeMotion.radiance_updates) {
                 throw 'Moving the camera rebuilt indirect lighting in a fully resident room.'
             }
             $null=Tool 'lighting.set' @{hour=12;cycle=$true;gi=$true}

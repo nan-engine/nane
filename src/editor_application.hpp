@@ -57,7 +57,7 @@ private:
         bool success,
         std::string message,
         std::string structured_json = "{}");
-    void synchronize_gameplay_state();
+    void synchronize_gameplay_state(GameplayStart start = GameplayStart::editor_play);
     void reset_scene_weather();
     void bind_game_ui_callbacks() noexcept;
     void update_gameplay(float delta_seconds);
@@ -113,6 +113,7 @@ private:
     std::unique_ptr<struct DevUpdates> dev_updates_;
     std::filesystem::path dev_asset_path_;
     std::uint64_t editor_asset_resets_ = 0;
+    std::uint64_t editor_model_updates_{},editor_material_updates_{};
     std::string project_name_{};
     McpControlPlane mcp_control_{};
     McpServer mcp_server_{mcp_control_, McpServerProfile::editor};

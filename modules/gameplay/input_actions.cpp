@@ -514,6 +514,7 @@ bool any_key(const ProjectInputAction& action, const Active& active) noexcept {
 class InputBackend final {
 public:
     HardwareGamepadBackend hardware;
+    std::uint32_t consumed_buttons = 0U;
     std::vector<ProjectInputAction> actions;
     std::vector<ProjectLatch> states;
     std::optional<std::vector<std::string>> menu;
@@ -975,6 +976,16 @@ void InputActionSystem::set_synthetic_gamepad(
     synthetic_gamepad_ = state;
 }
 
+void InputActionSystem::consume_menu_buttons() noexcept {
+    // Keyboard and mouse are event driven. A held pad button, in contrast,
+    // is polled again each frame and must stay masked through its release.
+    if (backend_) backend_->consumed_buttons |= filtered_gamepad_.buttons_mask;
+    filtered_gamepad_.buttons_mask = 0U;
+    filtered_gamepad_.left_trigger = filtered_gamepad_.right_trigger = 0.F;
+    previous_gamepad_buttons_ = 0U;
+    release_all();
+}
+
 void InputActionSystem::release_all() noexcept {
     keys_down_.fill(false);
     pending_key_presses_.reset();
@@ -1042,6 +1053,13 @@ void InputActionSystem::begin_frame(const float delta_seconds) noexcept {
     }
 
     filtered_gamepad_ = raw_gamepad_;
+    if (backend_ && backend_->consumed_buttons) {
+        auto& mask = backend_->consumed_buttons;
+        mask &= filtered_gamepad_.connected ? filtered_gamepad_.buttons_mask : 0U;
+        filtered_gamepad_.buttons_mask &= ~mask;
+        if (mask & gamepad_button_bit(GamepadButton::left_trigger)) filtered_gamepad_.left_trigger = 0.F;
+        if (mask & gamepad_button_bit(GamepadButton::right_trigger)) filtered_gamepad_.right_trigger = 0.F;
+    }
     if (filtered_gamepad_.connected) {
         filtered_gamepad_.left_stick = apply_radial_deadzone(
             raw_gamepad_.left_stick,
@@ -1098,13 +1116,13 @@ void InputActionSystem::begin_frame(const float delta_seconds) noexcept {
         const auto act = static_cast<InputAction>(i);
         const bool active = action_active_in_context(act, context_);
         const ActionBinding& bind = bindings_[i];
-        const bool key_down = key_active(bind.primary_key) || key_active(bind.secondary_key);
+        const bool held = key_active(bind.primary_key) || key_active(bind.secondary_key);
         const bool pad_down = filtered_gamepad_.button_down(bind.gamepad_button);
-        record_binding_level(i, key_down || pad_down);
+        record_binding_level(i, held || pad_down);
         action_down_[i] = active && binding_down_[i];
         action_pressed_[i] = active && pending_pressed_[i];
         action_released_[i] = active && pending_released_[i];
-        const bool digital = key_down || (pad_down && !is_analog_trigger(bind.gamepad_button));
+        const bool digital = held || (pad_down && !is_analog_trigger(bind.gamepad_button));
         action_value_[i] = active
             ? std::clamp(std::max(digital ? 1.0F : 0.0F, analog_trigger_value(bind.gamepad_button)), 0.0F, 1.0F)
             : 0.0F;

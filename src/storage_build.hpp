@@ -11,6 +11,15 @@ struct StorageWriterBusy final : std::runtime_error {
 #ifdef _WIN32
 void verify_isolated_ship(const std::filesystem::path& bin, const std::filesystem::path& folder);
 #endif
+// A missing hash means create-only. Existing documents are compared under the
+// same writer lock that publishes the entire batch.
+struct DocumentEdit {
+    std::string path;
+    nlohmann::json value;
+    std::optional<std::uint64_t> expected;
+};
+std::shared_ptr<AssetVfs> commit_documents(const std::filesystem::path& assets,
+    std::span<DocumentEdit> edits, std::string& error);
 struct ModelBake {
     std::string json_key;
     AssetBytes json_bytes;
@@ -36,6 +45,12 @@ struct BuildSummary {
 BuildSummary refresh_dev_catalog(const std::filesystem::path&,std::span<const std::string>,bool strict);
 BuildSummary refresh_watched_catalog(const std::filesystem::path&,std::span<const std::string>,std::string& warning);
 nlohmann::json compact_dev_catalog(const std::filesystem::path& root);
+struct DevPackageRemoval {
+    bool apply{}, purge_data{};
+    std::string expected; // Optional dry-run token for the exact selection and project revision.
+};
+nlohmann::json remove_dev_packages(const std::filesystem::path& project,
+                                   std::span<const std::string> entries, const DevPackageRemoval& options);
 BuildSummary build_dev_catalog(const std::filesystem::path& root);
 std::size_t ship_catalog(const std::filesystem::path& root,const std::filesystem::path& target);
 nlohmann::json apply_storage_patch(const std::filesystem::path& game,const std::filesystem::path& update,

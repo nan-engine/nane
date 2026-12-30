@@ -159,6 +159,14 @@ const LocalLightStatistics& Renderer::local_light_statistics() const noexcept {
     return state_->renderer.local_light_statistics();
 }
 
+VoxelDebugSettings Renderer::voxel_debug() const noexcept {
+    return state_->renderer.voxel_debug();
+}
+
+bool Renderer::set_voxel_debug(VoxelDebugSettings settings) noexcept {
+    return state_->renderer.set_voxel_debug(settings);
+}
+
 bool Renderer::gi_provisioned() const noexcept {
     return state_->renderer.gi_provisioned();
 }
@@ -613,8 +621,8 @@ RenderExtent Renderer::output_extent() const noexcept {
 }
 
 void Renderer::set_game_overlay_vertices(std::span<const GameUiVertex> vertices,
-                                         std::span<const GameUiBatch> batches) {
-    state_->renderer.set_game_overlay_vertices(vertices, batches);
+                                         std::span<const GameUiBatch> batches, float scene_saturation) {
+    state_->renderer.set_game_overlay_vertices(vertices, batches, scene_saturation);
 }
 
 std::span<const std::string> Renderer::game_ui_image_paths() const noexcept {
@@ -806,6 +814,11 @@ std::uint32_t Renderer::weather_rejected() const noexcept {
     return state_->renderer.weather_rejected();
 }
 
+std::size_t Renderer::refresh_editor_assets(const std::filesystem::path& root,
+    std::span<const std::string> changed, std::string& error) {
+    return state_->renderer.refresh_editor_assets(root,changed,error);
+}
+
 bool Renderer::apply_editor_material(
         std::string_view material_relative_path,
         PbrMaterial material,
@@ -901,6 +914,10 @@ std::uint32_t Renderer::skinning_active_node_count() const noexcept {
 
 std::size_t Renderer::resident_editor_model_count() const noexcept {
     return state_->renderer.resident_editor_model_count();
+}
+
+std::size_t Renderer::resident_material_binding_count() const noexcept {
+    return state_->renderer.resident_material_binding_count();
 }
 
 std::size_t Renderer::resident_editor_texture_count() const noexcept {

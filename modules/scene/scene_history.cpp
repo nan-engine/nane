@@ -1,6 +1,8 @@
 #include "scene_history.hpp"
 
+#include <nlohmann/json.hpp>
 #include <algorithm>
+#include <stdexcept>
 #include <tuple>
 #include <utility>
 
@@ -109,5 +111,139 @@ SceneDocument SceneHistoryDelta::restore(const SceneDocument& current) const {
     for (auto& slot : restored.slots_)
         slot.world_revision = 0;
     return restored;
+}
+std::size_t SceneDocument::apply_external_scene(SceneDocument&& incoming) {
+    // Resolve all links against the final layout before mutating live slots. The
+    // source order can differ from both allocation order and hierarchy order.
+    std::vector<SceneNodeId> ids(incoming.slots_.size());
+    auto available = free_indices_;
+    std::vector<std::uint32_t> removed;
+    for (std::uint32_t i=0;i<slots_.size();++i) {
+        if (!slots_[i].alive || incoming.find_by_uuid(slots_[i].uuid)) continue;
+        removed.push_back(i);
+        if (slots_[i].generation!=UINT32_MAX) available.push_back(i);
+    }
+    auto size=static_cast<std::uint32_t>(slots_.size());
+    bool structural=!removed.empty();
+    for (std::uint32_t i=0;i<ids.size();++i) {
+        const auto& src=incoming.slots_[i];
+        if (!src.alive) continue;
+        ids[i]=find_by_uuid(src.uuid);
+        if (ids[i]) continue;
+        structural=true;
+        if (available.empty()) {
+            if (size>=max_scene_nodes) throw std::runtime_error("No unretired scene slots available");
+            ids[i]={size++,1U};
+        } else {
+            const auto index=available.back();
+            available.pop_back();
+            ids[i]={index,slots_[index].generation+unsigned(slots_[index].alive)};
+        }
+    }
+    const auto remap=[&](std::uint32_t i) {
+        return i==invalid_scene_node_index ? i : ids.at(i).index;
+    };
+    // Prepare sparse tables first. Keep unchanged tables and their iteration order.
+    const auto prepare=[&](const auto& current,const auto& source) {
+        using Pool=std::decay_t<decltype(current)>;
+        std::optional<Pool> result;
+        bool same=current.size()==source.size();
+        for (std::size_t i=0;same && i<source.size();++i) {
+            const auto existing=current.get(ids.at(source.owners()[i].index));
+            same=existing && existing->get()==source.values()[i];
+        }
+        if (!same) {
+            result.emplace();
+            for (std::size_t i=0;i<source.size();++i)
+                if (!result->upsert(ids.at(source.owners()[i].index),source.values()[i]))
+                    throw std::runtime_error("Invalid component slot in publication");
+        }
+        return result;
+    };
+    // Stage every potentially allocating operation before touching the live document.
+    const auto stage=[&](auto member) {
+        auto& current=(*this).*member;
+        return [&current,next=prepare(current,incoming.*member)]() mutable {
+            if (next) current=std::move(*next);
+        };
+    };
+    using Doc=SceneDocument;
+    auto pending=std::tuple{
+        stage(&Doc::colliders_),stage(&Doc::rigid_bodies_),stage(&Doc::prefab_instances_),
+        stage(&Doc::audio_sources_),stage(&Doc::audio_listeners_),stage(&Doc::reverb_zones_),
+        stage(&Doc::animators_),stage(&Doc::gameplays_),stage(&Doc::ui_markers_),
+        stage(&Doc::splines_),stage(&Doc::nav_obstacles_),stage(&Doc::off_mesh_links_),stage(&Doc::npc_ais_)
+    };
+
+    const auto capacity=std::max(uuid_buckets_.size(),incoming.uuid_buckets_.size());
+    uuid_buckets_.reserve(capacity);
+    slots_.resize(size);
+    for (const auto i:removed) {
+        const auto generation=slots_[i].generation;
+        slots_[i]={};
+        slots_[i].generation=generation==UINT32_MAX ? generation : generation+1U;
+    }
+    std::size_t changed=removed.size();
+    for (std::uint32_t i=0;i<ids.size();++i) {
+        if (!ids[i]) continue;
+        auto& dest=slots_[ids[i].index];
+        auto& src=incoming.slots_[i];
+        src.generation=ids[i].generation;
+        src.parent=remap(src.parent);
+        src.first_child=remap(src.first_child);
+        src.last_child=remap(src.last_child);
+        src.previous_sibling=remap(src.previous_sibling);
+        src.next_sibling=remap(src.next_sibling);
+        const bool links=dest.uuid!=src.uuid || dest.parent!=src.parent || dest.first_child!=src.first_child ||
+            dest.last_child!=src.last_child || dest.previous_sibling!=src.previous_sibling ||
+            dest.next_sibling!=src.next_sibling;
+        structural|=links || dest.value.name!=src.value.name || dest.value.kind!=src.value.kind;
+        // A fresh decode allocates new wrappers even for unchanged component data.
+        if (dest.uuid==src.uuid) {
+            const auto reuse=[](const auto& old,auto& next) {
+                if (old && next && *old==*next) next=old;
+            };
+            reuse(dest.value.placement_lods,src.value.placement_lods);
+            reuse(dest.value.project_components,src.value.project_components);
+        }
+        if (!links && dest.value==src.value) continue;
+        dest=std::move(src);
+        dest.world_revision=0;
+        ++changed;
+    }
+    free_indices_=std::move(available);
+    first_root_=remap(incoming.first_root_);
+    last_root_=remap(incoming.last_root_);
+    live_count_=incoming.live_count_;
+    if (structural) {
+        rehash_uuid_table(capacity);
+        ++structure_revision_;
+    }
+    std::apply([](auto&... install) { (install(),...); },pending);
+    startup_camera=incoming.startup_camera ? ids[incoming.startup_camera.index] : SceneNodeId{};
+    sublevels=std::move(incoming.sublevels);
+    diagnostic_hud=incoming.diagnostic_hud;
+    lighting=incoming.lighting;
+    baked_probe_volume=std::move(incoming.baked_probe_volume);
+    tone_mapper=incoming.tone_mapper;
+    lod_fade=incoming.lod_fade;
+    lod_error_pixels=incoming.lod_error_pixels;
+    spherical_impostors=incoming.spherical_impostors;
+    impostor_type=incoming.impostor_type;
+    impostor_quality=incoming.impostor_quality;
+    model_impostors=std::move(incoming.model_impostors);
+    impostor_diameter_pixels=incoming.impostor_diameter_pixels;
+    foliage_alpha=incoming.foliage_alpha;
+    snow_mesh_distance_m=incoming.snow_mesh_distance_m;
+    vegetation_aa=incoming.vegetation_aa;
+    exposure=incoming.exposure;
+    subsurface=incoming.subsurface;
+    fog=incoming.fog;
+    weather=incoming.weather;
+    snow_cover=incoming.snow_cover;
+    snow_surface=incoming.snow_surface;
+    ocean_bathymetry=std::move(incoming.ocean_bathymetry);
+    mark_content_changed();
+    return changed;
 }
 } // namespace nane
