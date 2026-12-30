@@ -304,7 +304,8 @@ bool ProjectBindings::validate(const Json& data, bool model, std::string& error)
             if (!entry.contains("channel") || !short_string(entry["channel"], 64)) return false;
             channel = entry["channel"].get<std::string>();
             if (channel != "base_color" && channel != "emissive" && channel != "normal" &&
-                channel != "metallic_roughness" && channel != "displacement" && channel != "landscape_detail") return false;
+                channel != "metallic_roughness" && channel != "displacement" && channel != "landscape_detail" &&
+                channel != "detail") return false;
         }
         if (!targets.emplace(entry["index"].get<unsigned>(), channel).second) return false;
     }

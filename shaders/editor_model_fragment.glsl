@@ -139,11 +139,15 @@ BatchMaterial batchMaterial() {
 #endif
 }
 #define materialEmission batchMaterial()
+#define NANE_DETAIL_RESPONSE records[(materialSlot >> 8u) + 3u].xy
 #else
 layout(set = 1, binding = 5, std140) uniform MaterialEmission
 {
     vec3 emissiveFactor;
     float normalXYEncoding; // RGB = 0, unsigned XY = 1, signed XY = -1.
+#ifndef NANE_TRANSPARENT_PASS
+    layout(offset = 48) vec2 detailResponse;
+#endif
     layout(offset = 80) float runtimeEmission;
 #ifdef NANE_PROJECT_SURFACE
     float surfaceLayer;
@@ -156,6 +160,7 @@ layout(set = 1, binding = 5, std140) uniform MaterialEmission
     layout(offset = 96) float traceSlot;
 #endif
 } materialEmission;
+#define NANE_DETAIL_RESPONSE materialEmission.detailResponse
 #endif
 
 #ifdef NANE_PROJECT_MATERIALS
@@ -179,8 +184,10 @@ vec3 safeNormalize(vec3 value, vec3 fallback)
     return value * inversesqrt(lengthSquared);
 }
 
-vec3 sampleWorldNormal(vec2 uvDx, vec2 uvDy, bool foliage, out float mapVariance)
+vec3 sampleWorldNormal(vec2 uvDx, vec2 uvDy, bool foliage, out float mapVariance,
+                       inout vec4 albedo, out float roughnessOffset)
 {
+    roughnessOffset = 0.0;
     const vec3 geometricNormal =
         safeNormalize(inWorldNormal, vec3(0.0, 1.0, 0.0));
     vec3 tangent =
@@ -221,8 +228,48 @@ vec3 sampleWorldNormal(vec2 uvDx, vec2 uvDy, bool foliage, out float mapVariance
     // Restore the lost angular variance to the lighting lobe instead of
     // amplifying a nearly cancelled direction into a full-strength highlight.
     mapVariance = foliage ? clamp(1.0 - dot(filtered, filtered), 0.0, 1.0) : 0.0;
-    const vec3 tangentNormal = safeNormalize(mix(filtered, vec3(0, 0, 1), mapVariance),
-                                             vec3(0.0, 0.0, 1.0));
+    vec3 tangentNormal = safeNormalize(mix(filtered, vec3(0, 0, 1), mapVariance),
+                                       vec3(0.0, 0.0, 1.0));
+#ifndef NANE_TRANSPARENT_PASS
+    // Negative emission encodes a detail tile. The common case reads no extra
+    // record or texture. Keep BC5 decoding and the authored TBN for both maps.
+    if (materialEmission.emissiveFactor.x < 0.0) {
+        vec3 settings = -materialEmission.emissiveFactor;
+#if defined(NANE_SPOM) && !defined(NANE_SPOM_RESOLVE)
+        // The direct trace has no visibility-buffer slope correction. Measure
+        // hit displacement before discard, rejecting jumps across relief edges.
+        // SPOM is always a single material per draw, so this branch is uniform.
+        vec2 shift = materialSampleUv - inUv;
+        vec2 bendX = dFdxFine(shift) * frame.materialGradientScale.x;
+        vec2 bendY = dFdyFine(shift) * frame.materialGradientScale.y;
+        vec2 ratio = vec2(dot(bendX, bendX), dot(bendY, bendY))
+                   / max(vec2(dot(uvDx, uvDx), dot(uvDy, uvDy)), vec2(1e-16));
+        vec2 trust = 1.0 - smoothstep(vec2(1.0), vec2(9.0), ratio);
+        uvDx += bendX * trust.x;
+        uvDy += bendY * trust.y;
+#endif
+        vec2 dx = uvDx * settings.xy, dy = uvDy * settings.xy;
+        // Fade to exactly neutral by a full period per pixel, including
+        // residual bias from BC quantization of the final mip.
+        float footprint2 = max(dot(dx, dx), dot(dy, dy));
+        if (footprint2 < 1.0) {
+            vec4 tile = NANE_GRAD(3u, materialEmissiveTexture, materialSampleUv * settings.xy, dx, dy);
+            vec4 signal = clamp((tile * 255.0 - 128.0) / 127.0, -1.0, 1.0)
+                        * (1.0 - smoothstep(0.0625, 1.0, footprint2));
+            vec2 response = signal.ba * NANE_DETAIL_RESPONSE;
+            albedo.rgb *= 1.0 + response.x;
+            roughnessOffset = response.y;
+            // Rotate the positive-Z detail normal onto the base normal (RNM).
+            // A neutral detail vector leaves the base direction unchanged.
+            vec2 xy = signal.rg * settings.z;
+            float z = sqrt(max(0.0, 1.0 - dot(xy, xy)));
+            vec3 axis = tangentNormal + vec3(0, 0, 1);
+            if (axis.z > 1e-5)
+                tangentNormal = tangentNormal * z + vec3(xy, 0.0)
+                              - axis * (dot(tangentNormal.xy, xy) / axis.z);
+        }
+    }
+#endif
     return materialFaceNormal(pushConstants.padding, safeNormalize(
         tangent * tangentNormal.x
         + bitangent * tangentNormal.y
@@ -477,6 +524,7 @@ void main()
     float subsurfaceStrength = inSubsurfaceStrength;
     vec3 surfaceNormal = geomNormal;
     float normVar = 0.0;
+    float detailRoughness = 0.0;
     float hairTanVar = 0.0;
     if (model != 1u) {
         if (litImpostor) {
@@ -501,7 +549,8 @@ void main()
             hairTanVar = min(dot(dTdx, dTdx) + dot(dTdy, dTdy), 0.30);
         } else {
             float mapVariance;
-            surfaceNormal = sampleWorldNormal(uvDx, uvDy, filteredDetail, mapVariance);
+            surfaceNormal = sampleWorldNormal(uvDx, uvDy, filteredDetail, mapVariance,
+                                              sampledBaseColor, detailRoughness);
             const vec3 dNdx = dFdx(surfaceNormal);
             const vec3 dNdy = dFdy(surfaceNormal);
             normVar = min(dot(dNdx, dNdx) + dot(dNdy, dNdy) + mapVariance, 0.25);
@@ -585,6 +634,10 @@ void main()
             min(1.0, inMaterialParameters.y * sampledMetallicRoughness.g * tintRoughness.w),
             inMaterialParameters.z * ((pushConstants.padding & 4u) != 0u
                 ? sampledMetallicRoughness.r : 1.0));
+#ifndef NANE_TRANSPARENT_PASS
+        if (materialEmission.emissiveFactor.x < 0.0)
+            surfaceMaterialParameters.y = clamp(surfaceMaterialParameters.y + detailRoughness, 0.0, 1.0);
+#endif
 #ifdef NANE_PROJECT_SURFACE
         if (materialEmission.surfaceLayer > 0.0) {
 #ifdef NANE_PROJECT_MATERIAL_RESPONSE

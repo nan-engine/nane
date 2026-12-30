@@ -417,6 +417,11 @@ if(WIN32 AND TARGET nane_editor)
             add_test(NAME nane_dev_material_bindings COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_material_bindings.py" "$<TARGET_FILE:nane>")
             set_tests_properties(nane_dev_material_bindings PROPERTIES TIMEOUT 180)
+            if(Python3_VERSION VERSION_GREATER_EQUAL "3.10")
+                add_test(NAME nane_pbr_detail COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/pbr_detail_smoke.py" "$<TARGET_FILE_DIR:nane>")
+                set_tests_properties(nane_pbr_detail PROPERTIES TIMEOUT 180)
+            endif()
         endif()
         if(TARGET nane_content_cooker AND TARGET nane_asset_lod_cooker AND TARGET nane_headless)
             add_test(NAME nane_dev_asset_tree COMMAND "${Python3_EXECUTABLE}" -B

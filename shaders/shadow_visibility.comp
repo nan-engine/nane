@@ -96,7 +96,9 @@ void main() {
 
             uint lod = 0u;
             if (allowLod) {
-                const float ppm = shadowConfig.cascadePixelsPerMeter[c] * sourceDetail(source);
+                // A camera LOD discount must not open multi-texel cracks in
+                // the light projection between independently simplified parts.
+                const float ppm = shadowConfig.cascadePixelsPerMeter[c] * max(1.0, sourceDetail(source));
                 const float budget = shadowConfig.params.x;
                 for (uint i = 1u; i <= sourceLastLod(source); ++i) {
                     if (!isinf(group.errors[i]) &&

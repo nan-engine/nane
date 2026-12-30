@@ -46,7 +46,7 @@ std::string token(SceneNodeKind kind) {
 }
 
 constexpr std::array channels{"base_color", "normal", "metallic_roughness", "emissive",
-                                 "displacement", "landscape_detail"};
+                                 "displacement", "landscape_detail", "detail"};
 constexpr std::array kinds{"animation", "material", "texture", "audio", "model", "prefab",
                              "file", "text", "float", "int", "bool", "color", "choice", "shader"};
 

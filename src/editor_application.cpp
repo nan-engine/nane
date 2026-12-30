@@ -1,6 +1,7 @@
 #include "asset_vfs.hpp"
 #include "local_storage.hpp"
 #include "editor_application.hpp"
+#include "material_detail_json.hpp"
 #include "sdl_input_bridge.hpp"
 #include "light_emitter.hpp"
 #include "editor_bindings.hpp"
@@ -471,6 +472,8 @@ EditorChanges editor_changes(const AssetVfs& before,const AssetVfs& after) {
         {"shader",snapshot.shader},
         {"shader_parameter",snapshot.shader_parameter},
         {"name", snapshot.name},
+        {"detail_texture", snapshot.detail ? Json(snapshot.detail_texture) : Json(nullptr)},
+        {"detail", snapshot.detail ? material_detail_json(*snapshot.detail) : Json(nullptr)},
         {"displacement_texture",
          snapshot.displacement_texture.empty()
             ? Json(nullptr) : Json(snapshot.displacement_texture)},

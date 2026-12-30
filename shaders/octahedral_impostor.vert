@@ -94,7 +94,9 @@ void main() {
     vec3 center = grassWind.impostorCenter.xyz, radius = grassWind.impostorRadii.xyz;
     vec3 anchor = m*center+vec3(a.w,b.w,c.w);
 #ifdef OCT_SHADOW
-    vec3 toEye=frame.sunDirectionIntensity.xyz;
+    // Orient the card in the cached orthographic projection. The shading
+    // clock can advance between two identical shadow matrices.
+    vec3 toEye=-transpose(mat3(projection))[2];
     vec3 lightRow=vec3(projection[0].x,projection[1].x,projection[2].x);
     vec4 plane=vec4(0,0,0,frame.windForcing.w*inversesqrt(max(dot(lightRow,lightRow),1e-12)));
     cardToken=0u;

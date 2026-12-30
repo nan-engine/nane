@@ -612,6 +612,80 @@ int main() {
                          CookedModelLoadErrorCode::invalid_material),
                "cooked shading model accepts only exact standard/unlit/subsurface string tokens");
     }
+    {
+        auto tile = create_fixture(asset_root,"tiled");
+        auto& doc = tile.material;
+        for (const auto* key : {"normal","metallic_roughness","displacement","detail"}) {
+            const auto name = std::string(key) + ".nanetexture.json";
+            doc["textures"][key] = name;
+            expect(write_json(asset_root/"tiled"/name,Json::object()),"tile metadata reference");
+        }
+        doc["detail"] = {{"repeats_u",7.5},{"repeats_v",32},{"normal_strength",.5},
+                         {"brightness_strength",.125},{"roughness_strength",.25}};
+        const auto load = [&](const Json& value) {
+            expect(write_json(tile.material_absolute,value),"write tiled material");
+            return nane::load_cooked_model_asset(asset_root,tile.metadata_relative);
+        };
+        const auto plain = load(doc);
+        expect(plain && plain->materials[0].pbr_detail() && !plain->materials[0].tessellation.enabled() &&
+               loaded && !loaded->materials[0].pbr_detail(),"PBR detail is optional and independent of SPOM");
+        doc["spom"] = {{"enabled",true},{"displacement_scale",.08}};
+        const auto relief = load(doc);
+        if (relief) {
+            const auto& m = relief->materials[0];
+            const auto d = m.pbr_detail();
+            expect(d && d->repeats == glm::vec2(7.5F,32.F) && d->normal_strength == .5F &&
+                   d->brightness_strength == .125F && d->roughness_strength == .25F &&
+                   m.normal_texture && m.metallic_roughness_texture && m.tessellation.enabled() &&
+                   m.tessellation.displacement_scale == .08F && !(m.coverage & nane::material_landscape_detail_bit),
+                   "normal, PBR and SPOM keep independent tiled detail parameters");
+        } else expect(false,"SPOM accepts tiled detail");
+        auto invalid = [&](Json value) {
+            expect(has_error(load(value),CookedModelLoadErrorCode::invalid_material),"reject incompatible PBR detail");
+        };
+        for (const auto* k : {"normal_strength","brightness_strength","roughness_strength","repeats_u","repeats_v"}) {
+            auto bad = doc;
+            bad["detail"].erase(k);
+            invalid(bad);
+            for (auto v : {-1.,1.e7}) { bad["detail"][k] = v; invalid(bad); }
+        }
+        auto bad = doc; bad["detail"]["repeats_u"] = 0; invalid(bad);
+        bad = doc; bad["detail"]["brightness_strength"] = true; invalid(bad);
+        bad = doc; bad.erase("detail"); invalid(bad);
+        bad = doc; bad["textures"].erase("detail"); invalid(bad);
+        bad = doc; bad["pbr"]["model"] = "unlit"; invalid(bad);
+        bad = doc; bad["pbr"]["emissive"] = {0,1,0}; invalid(bad);
+        bad = doc; bad["textures"]["emissive"] = "detail.nanetexture.json"; invalid(bad);
+        bad = doc; bad["alpha_mode"] = "mask"; invalid(bad);
+        bad = doc; bad["alpha_mode"] = "blend"; invalid(bad);
+        bad = doc; bad["textures"]["detail"] = "../other.nanetexture.json";
+        expect(has_error(load(bad),CookedModelLoadErrorCode::invalid_path),"detail tile cannot escape package");
+        expect(write_json(tile.material_absolute,doc),"restore detail material");
+        nane::ProjectBindings overrides;
+        std::string reason;
+        expect(overrides.load(asset_root,tile.metadata_relative.generic_string(),reason),"load tile overrides");
+        auto slots = overrides.document();
+        slots["slots"]["grain"] = {{"type","texture"},{"channel","detail"},{"index",0},
+                                    {"value","grain.nanetexture.json"}};
+        Json metadata{{"schema","nane.asset"},{"version",1},{"kind","texture"},{"name","Tile"},
+                      {"usage","data"},{"color_space","linear"},{"source","grain.rgba8"},
+                      {"storage","rgba8"},{"dimensions",{1,1}}};
+        const std::array<std::uint8_t,4> neutral{128,128,128,128};
+        expect(write_bytes(asset_root/"grain.rgba8",std::as_bytes(std::span{neutral})) &&
+               write_json(asset_root/"grain.nanetexture.json",metadata) && !overrides.save(slots,reason),
+               "detail override rejects premultiplied data");
+        metadata["independent_channels"] = true;
+        metadata["clamp_to_edge"] = true;
+        expect(write_json(asset_root/"grain.nanetexture.json",metadata) && !overrides.save(slots,reason),
+               "detail override rejects clamped sampler");
+        metadata["clamp_to_edge"] = false;
+        expect(write_json(asset_root/"grain.nanetexture.json",metadata) && overrides.save(slots,reason),
+               "detail accepts linear repeating independent RGBA");
+        const auto resolved = nane::load_cooked_model_asset(asset_root,tile.metadata_relative);
+        expect(resolved && resolved->materials[0].pbr_detail() &&
+               resolved->materials[0].landscape_detail_texture == "grain.nanetexture.json",
+               "detail binding uses the project root and retains the material settings");
+    }
     Fixture packed = create_fixture(asset_root, "packed");
     auto grass = create_fixture(asset_root, "invalid_grass_geometry");
     grass.material["pbr"]["model"] = "gpu_grass";

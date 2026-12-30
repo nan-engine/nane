@@ -57,7 +57,8 @@ install(FILES "${NANE_ENGINE_SOURCE}/scripts/compile_project_shaders.py"
     "${NANE_ENGINE_SOURCE}/scripts/editor_agents_mcp.py"
     "${NANE_ENGINE_SOURCE}/scripts/editor_agent_playtest.py" DESTINATION scripts COMPONENT Engine)
 install(FILES "${NANE_ENGINE_SOURCE}/README.md" DESTINATION . COMPONENT Engine)
-install(FILES "${NANE_ENGINE_SOURCE}/docs/PROJECT_BINDINGS.md" "${NANE_ENGINE_SOURCE}/docs/MCP.md" DESTINATION docs COMPONENT Engine)
+install(FILES "${NANE_ENGINE_SOURCE}/docs/PROJECT_BINDINGS.md" "${NANE_ENGINE_SOURCE}/docs/MCP.md"
+    "${NANE_ENGINE_SOURCE}/docs/MATERIALS.md" DESTINATION docs COMPONENT Engine)
 set(CPACK_GENERATOR ZIP)
 set(CPACK_PACKAGE_FILE_NAME "nane-${PROJECT_VERSION}-${platform}")
 set(CPACK_INSTALL_CMAKE_PROJECTS "${CMAKE_BINARY_DIR};${PROJECT_NAME};Engine;/")

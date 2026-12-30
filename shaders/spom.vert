@@ -100,7 +100,7 @@ void main()
                     -rows[3].xyz * (rows[3].w / dot(rows[3].xyz, rows[3].xyz));
     vec3 towardEye = outPointLight - base;
 #elif defined(NANE_SPOM_SHADOW)
-    vec3 towardEye = frame.sunDirectionIntensity.xyz;
+    vec3 towardEye = -transpose(mat3(pushConstants.lightViewProjection))[2];
 #else
     vec3 towardEye = frame.cameraPosition.xyz - base;
 #endif

@@ -115,6 +115,8 @@ struct MaterialEditorSnapshot {
     std::string relative_path{};
     std::string name{};
     std::string displacement_texture{};
+    std::string detail_texture{};
+    std::optional<MaterialDetail> detail{};
     std::string shader{};
     float shader_parameter = 1.F;
     PbrMaterial material{};

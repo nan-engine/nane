@@ -46,8 +46,9 @@ void main()
     vec3 view = inPointLight - inWorldPosition;
     mat4 projection = pushConstants.lightViewProjection;
 #elif defined(NANE_SPOM_SHADOW)
-    vec3 view = frame.sunDirectionIntensity.xyz;
     mat4 projection = pushConstants.lightViewProjection;
+    // Match the shell side and trace direction to the cached projection.
+    vec3 view = normalize(-transpose(mat3(projection))[2]);
 #else
     vec3 view = frame.cameraPosition.xyz - inWorldPosition;
     mat4 projection = frame.viewProjection;

@@ -1043,6 +1043,13 @@ int main(int argc, char** argv) {
             for (auto direction : {glm::vec3(0, 1, 0), glm::vec3(0, -1, 0),
                                    glm::normalize(glm::vec3(1, .01F, -.35F))}) {
                 const auto matrices = shadow_cascades(view, aspect, direction, tile);
+                // Card orientation and relief tracing use the cached projection
+                // even when the per-frame solar direction has advanced.
+                for (const auto& projection : matrices) {
+                    const auto to_light = glm::normalize(-glm::transpose(glm::mat3(projection))[2]);
+                    expect(glm::length(to_light - direction) < 1.e-5F,
+                           "orthographic shadow depth row recovers the caster light direction");
+                }
                 for (int cascade = 0; cascade < 4; ++cascade)
                     for (float z :
                          {cascade == 0 ? depths[0] : depths[cascade] * 0.9F, depths[cascade + 1]})

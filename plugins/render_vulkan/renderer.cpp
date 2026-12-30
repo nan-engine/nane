@@ -1971,6 +1971,7 @@ std::optional<std::uint32_t> VulkanRenderer::find_or_load_editor_texture(const P
     gpu_texture.average_linear = prepared.average_linear;
     gpu_texture.alpha_distribution = prepared.alpha_distribution;
     gpu_texture.color_space = texture.color_space;
+    gpu_texture.supports_pbr_detail = texture.supports_pbr_detail();
     gpu_texture.gpu_bytes = gpu_bytes;
     const auto address_mode = texture.clamp_to_edge ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE :
                                                       VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -3887,7 +3888,8 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
         std::optional<std::uint32_t> metallic_roughness_index;
         std::optional<std::uint32_t> displacement_index;
         std::optional<std::uint32_t> emissive_index;
-        std::optional<std::uint32_t> landscape_detail_index;
+        std::optional<std::uint32_t> tile_index;
+        const auto detail = material ? material->pbr_detail() : std::nullopt;
         const auto load_slot =
             [this, &prepared, &relative_path](const std::optional<std::filesystem::path> &reference,
                                               const CookedTextureSemantic expected_semantic,
@@ -3964,8 +3966,18 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
                 CookedTextureSemantic::emissive,
                 CookedTextureColorSpace::srgb,
                 emissive_index);
-            load_slot(material->landscape_detail_texture, CookedTextureSemantic::base_color,
-                      CookedTextureColorSpace::srgb, landscape_detail_index);
+            if (detail) {
+                load_slot(material->landscape_detail_texture, CookedTextureSemantic::data,
+                          CookedTextureColorSpace::linear, tile_index);
+                if (tile_index && !editor_texture_assets_[*tile_index].supports_pbr_detail) {
+                    std::cerr << "warning: detail in '" << relative_path
+                              << "' requires repeat, independent_channels and RGBA8 or full-mip BC7; disabling detail\n";
+                    tile_index.reset();
+                }
+            } else {
+                load_slot(material->landscape_detail_texture, CookedTextureSemantic::base_color,
+                          CookedTextureColorSpace::srgb, tile_index);
+            }
         }
         const GpuTexture& base_color =
             base_color_index
@@ -3983,15 +3995,22 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(const Prepared
             displacement_index
             ? editor_texture_assets_[*displacement_index].texture
             : editor_default_displacement_texture_;
-        const auto auxiliary_texture = landscape_detail_index ? landscape_detail_index : emissive_index;
+        const auto auxiliary_texture = tile_index ? tile_index : emissive_index;
         glm::vec4 auxiliary_factors(0.0F);
-        if (material && material->landscape_detail_texture) {
+        std::array<glm::vec4, 2> impostor_uniform{};
+        if (detail) {
+            // Negative RGB cannot emit. Reuse the first proxy lane on real surfaces.
+            // A missing tile leaves the record identical to a plain opaque material.
+            if (tile_index) {
+                auxiliary_factors = glm::vec4(-detail->repeats, -detail->normal_strength, 0.F);
+                impostor_uniform[0] = {detail->brightness_strength, detail->roughness_strength, 0.F, 0.F};
+            }
+        } else if (material && material->landscape_detail_texture) {
             // A zero fade end disables the detail sample when texture residency falls back.
-            if (landscape_detail_index) auxiliary_factors = material->landscape_parameters;
+            if (tile_index) auxiliary_factors = material->landscape_parameters;
         } else if (material && (!material->emissive_texture || emissive_index)) {
             auxiliary_factors = material->emissive_factor;
         }
-        std::array<glm::vec4, 2> impostor_uniform{};
         if (material_index >= first_proxy_material && material_index-first_proxy_material < model.impostors.size()) {
             const auto index = material_index-first_proxy_material;
             const auto& card = model.impostors[index];
@@ -8068,7 +8087,6 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
     // with independent light-space visibility and per-cascade LOD selection.
     if (static_shadow_map_ && cascades == 4 && frame.shadow_gpu_visibility &&
         !cluster_stride_words_ && (!skinned_node_slots_.empty() || moving_shadow_casters_)) {
-        const glm::vec3 sun(lighting_uniforms_.sun_direction_intensity);
         const bool foliage_distance_active =
             foliage_card_instances_ != 0U &&
             visibility_settings_.foliage_alpha.mode == FoliageAlphaMode::distance;
@@ -8078,10 +8096,11 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
              (foliage_distance_active &&
               (visibility_settings_.foliage_alpha.distance_m != static_shadow_foliage_distance_ ||
                frame.rendered_camera_position != static_shadow_foliage_camera_)));
-        if (sun != static_shadow_sun_ || foliage_changed) {
+        // The cascade matrix already encodes the shadow clock's direction.
+        // The continuous shading clock can move between identical projections.
+        if (foliage_changed) {
             static_shadow_valid_ = static_shadow_seen_ = static_shadow_clean_live_mask_ = 0;
         }
-        static_shadow_sun_ = sun;
         static_shadow_foliage_mode_ = visibility_settings_.foliage_alpha.mode;
         static_shadow_foliage_distance_ = visibility_settings_.foliage_alpha.distance_m;
         static_shadow_foliage_camera_ = frame.rendered_camera_position;
@@ -8185,8 +8204,11 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
             if (authored_scene_enabled_ && visibility_settings_.dynamic_shadows) {
                 const bool has_builtin_casters = editor_ground_count_ != 0U || editor_cube_count_ != 0U;
                 std::optional<ViewFrustum> caster_frustum;
-                if (!gpu_visibility_active_ && visibility_settings_.frustum &&
-                    packet_document_revision_ == editor_scene_revision_ && world_bounds_.size() == scene_metadata_.size()) {
+                // Reject entire rigid batches before recording empty indirect commands.
+                // Runtime motion promotes the whole batch out of the static set.
+                const bool rigid_cull = frame.shadow_gpu_visibility && !cluster_stride_words_ && !restored;
+                if ((rigid_cull || (!gpu_visibility_active_ && packet_document_revision_ == editor_scene_revision_)) &&
+                    visibility_settings_.frustum && world_bounds_.size() == scene_metadata_.size()) {
                     auto padded_light = matrix;
                     const float guard = 4.F / static_cast<float>(std::max(tile, 16U));
                     for (int c = 0; c < 4; ++c) {
@@ -8247,30 +8269,43 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                     for (const std::uint32_t draw_index : cascade_draw_indices) {
                         const auto &draw = editor_model_draws_[draw_index];
                         if ((rigid_only && !draw.static_caster) || (restored && draw.static_caster)) continue;
-                        if (caster_frustum && draw.instance_count == 1U &&
-                            !caster_frustum->intersects(world_bounds_[draw.first_instance])) continue;
                         if ((draw.coverage & material_coverage_transparent_mask) != 0U) continue;
                         const bool alpha_masked_draw =
                             (draw.coverage & material_coverage_alpha_mask_bit) != 0U;
                         if (alpha_masked_draw != (coverage_pass == 1U)) continue;
+                        if (caster_frustum && (rigid_cull ? draw.static_caster : draw.instance_count == 1U)) {
+                            const auto bounds = std::span{world_bounds_}.subspan(draw.first_instance, draw.instance_count);
+                            if (std::ranges::none_of(bounds, [&](const Bounds& b) { return caster_frustum->intersects(b); }))
+                                continue;
+                        }
                         const bool spom_draw =
                             draw.tessellation.enabled();
-                        GraphicsPipeline* const desired_pipeline = model_geometry_pipeline(spom_draw
+                        auto* desired_pipeline = model_geometry_pipeline(spom_draw
                             ? spom_model_shadow_pipeline_
                             : model_shadow_pipeline_, draw);
+                        const auto& asset = editor_model_assets_[draw.asset_index];
+                        // Keep the same coverage when a rigid caster moves or morphs.
+                        // Dense skin and wind geometry would pay for conservative
+                        // rasterization in every cascade on every animation frame.
+                        const bool depth_only = desired_pipeline == model_shadow_pipeline_->opaque;
+                        const bool open_opaque = depth_only && !alpha_masked_draw &&
+                            !asset.submeshes[draw.submesh_index].closed_shadow_shell;
+                        if (open_opaque && conservative_shadow_pipeline_ && !asset.is_skinned() &&
+                            asset.wind.canopy == 0.F && !(draw.coverage & material_grass_wind_bit))
+                            desired_pipeline = conservative_shadow_pipeline_;
                         if (desired_pipeline != bound_model_shadow_pipeline) {
                             desired_pipeline->bind(command_buffer);
                             bound_model_shadow_pipeline = desired_pipeline;
                         }
-                        const VkCullModeFlags cull = (draw.coverage & material_coverage_two_sided_bit)
+                        const VkCullModeFlags cull = (open_opaque || (draw.coverage & material_coverage_two_sided_bit))
                             ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
                         if (shadow_cull != cull) {
                             vkCmdSetCullMode(command_buffer, cull);
                             shadow_cull = cull;
                         }
-                        if (desired_pipeline != model_shadow_pipeline_->opaque) {
+                        if (!depth_only) {
                             auto coverage = foliage_draw_coverage(draw.coverage, visibility_settings_.foliage_alpha.mode);
-                            if (is_card(editor_model_assets_[draw.asset_index].submeshes[draw.submesh_index].impostor_type))
+                            if (is_card(asset.submeshes[draw.submesh_index].impostor_type))
                                 coverage |= static_cast<unsigned>(visibility_settings_.impostor_quality) << 19U;
                             if (shadow_coverage != coverage) {
                                 vkCmdPushConstants(command_buffer, pipeline_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -8288,7 +8323,6 @@ void VulkanRenderer::record_shadow_map(VkCommandBuffer command_buffer, FrameCont
                         if (spom_draw) {
                             push_spom(command_buffer, draw);
                         }
-                        const auto &asset = editor_model_assets_[draw.asset_index];
                         const VkBuffer shadow_vb =
                             draw.uses_skinned_pool && skinned_vertex_pool_[0].handle() != VK_NULL_HANDLE
                                 ? skinned_vertex_pool_[skinning_pool_parity_].handle()
@@ -11895,6 +11929,19 @@ void VulkanRenderer::create_pipeline() {
     model_shadow_info.pStages = model_shadow_stages.data();
     model_shadow_info.pDynamicState = &model_dynamic_state;
     model_shadow_pipeline_ = define_geometry(model_shadow_info, "imported model shadow pipeline");
+    if (authored_scene_enabled_ && context_->conservative_rasterization()) {
+        // Overestimate by the pixel footprint only. No extra dilation or
+        // change to the receiver bias, masked coverage or comparison filter.
+        const VkPipelineRasterizationConservativeStateCreateInfoEXT conservative{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT,
+            .conservativeRasterizationMode = VK_CONSERVATIVE_RASTERIZATION_MODE_OVERESTIMATE_EXT};
+        auto raster = shadow_rasterization;
+        raster.pNext = &conservative;
+        auto info = model_shadow_info;
+        info.stageCount = 1;
+        info.pRasterizationState = &raster;
+        conservative_shadow_pipeline_ = define_pipeline(info, "Conservative opaque shadow depth");
+    }
     if (authored_scene_enabled_) {
         auto point_stages = model_shadow_stages;
         point_stages[0].module = cached_shader("point_shadow.vert.spv");
@@ -12614,6 +12661,7 @@ void VulkanRenderer::destroy_pipeline() noexcept {
     tonemap_pipeline_ = detail_tonemap_ = nullptr;
     authored_shadow_pipeline_ = {};
     model_shadow_pipeline_ = {};
+    conservative_shadow_pipeline_ = {};
     spom_model_shadow_pipeline_ = {};
     smaa_geometry_ = {};
     if (compute_pipeline_ != VK_NULL_HANDLE) {

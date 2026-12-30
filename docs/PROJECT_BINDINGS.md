@@ -105,7 +105,7 @@ For a new image, choose **Assets → Import** and set **Image usage** beside eac
 
 A project can advertise named roles even when the default poses live in its own playback system. Add `"animation_sets":{"group":{"assets":["actors/body.naneasset.json"],"clips":["A","B"]}}` alongside the project slots. This populates **Clip slot** for matching assets. The project supplies the playback conditions.
 
-For a model at `actors/body.naneasset.json`, the editor writes `assets/config/bindings/actors/body.naneasset.bindings.json`. For materials choose the original model index in the **Material** list. For a texture, also select its **Map**. Supported channels are `base_color`, `emissive`, `normal`, `metallic_roughness`, `displacement` and `landscape_detail`. Choose a cooked texture with the matching semantic and colour space. Each target accepts a single override. A texture override applies after material replacement.
+For a model at `actors/body.naneasset.json`, the editor writes `assets/config/bindings/actors/body.naneasset.bindings.json`. For materials choose the original model index in the **Material** list. For a texture, also select its **Map**. Supported channels are `base_color`, `emissive`, `normal`, `metallic_roughness`, `displacement`, `landscape_detail` and `detail`. Choose a cooked texture with the matching semantic and colour space. [Tiled PBR detail](MATERIALS.md#tiled-pbr-detail) uses a repeating linear `data` texture with `independent_channels: true` and a matching material `detail` block. Each target accepts a single override. A texture override applies after material replacement.
 
 ```json
 {

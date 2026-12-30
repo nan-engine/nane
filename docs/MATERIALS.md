@@ -23,6 +23,52 @@ Choose `standard` for direct and environment lighting, `unlit` for linear base c
 
 Base-color and emissive maps use sRGB decoding. Normal maps use a linear view with the model tangent basis. Cooked FBX/OBJ geometry preserves the original UVs. Published model manifests retain per-submesh material assignments. See [Emission](MATERIAL_EMISSION.md) for emissive texture factors and exposure.
 
+## Tiled PBR detail
+
+Add a seamless linear RGBA tile to an opaque `standard` material. The two repeats count periods per unit of the original UVs. This fragment of a `.nanematerial.json` can coexist with `textures.base_color`, `normal`, `metallic_roughness`, packed occlusion, displacement and [SPOM](#silhouette-parallax-occlusion-mapping).
+
+```json
+{
+  "textures": { "detail": "textures/grain.nanetexture.json" },
+  "detail": {
+    "repeats_u": 32, "repeats_v": 16,
+    "normal_strength": 0.6, "brightness_strength": 0.12, "roughness_strength": 0.08
+  }
+}
+```
+
+Specify both the reference and all five finite numbers. Each repeat accepts 0.000001 through 1000000. Each strength accepts 0 through 1. Omit both the map and block to remove the layer. Setting one strength to zero disables that component. Emissive maps, nonzero emission, runtime emission control, landscape detail, tidal shading, alpha masks and transparency are incompatible. A zero emissive RGB factor is fine.
+
+An example of the authoring file `textures/grain.nanetexture.json` follows. Use tightly packed RGBA8 with four bytes per texel. Paths are relative to the model package, including the `textures/` prefix for this directory layout.
+
+```json
+{
+  "schema": "nane.asset", "version": 1, "kind": "texture", "name": "grain",
+  "usage": "data", "color_space": "linear", "independent_channels": true,
+  "storage": "rgba8", "dimensions": [512,512], "source": "textures/grain.rgba8"
+}
+```
+
+Keep repeat addressing (omit `clamp_to_edge` or set it to false). Set `independent_channels` to true so filtering averages RGBA separately. Existing data textures retain their original alpha weighting by default. All four channels decode as `clamp((byte - 128) / 127, -1, 1)`. A neutral pixel is `[128,128,128,128]`.
+
+| Channels | Authoring and shading |
+| --- | --- |
+| RG | Tangent normal XY in the same convention as the base normal. Keep XY inside the unit disk. The shader scales XY by normal strength, reconstructs positive Z and rotates the result onto the base tangent normal before applying the mesh tangent frame. |
+| B | Multiply linear base RGB by `1 + B * brightness_strength`. |
+| A | Add `A * roughness_strength` after the scalar, map and instance factors, before the usual specular filtering. |
+
+Center each signed variation on zero (mean byte 128). Use symmetric deviations and leave headroom for clamping. BC7 is lossy and saturation at material limits can shift the mean. The shader samples once with the surface UV and explicit gradients scaled componentwise by the repeats. SPOM uses the hit UV and corrects its footprint before discard. Gradients select filtered mips. An additional fade removes residual bias between a quarter and one full tile per pixel. At a full tile the sample is skipped. The layer affects shading only. Displacement, silhouette, alpha, depth, shadows, metallic and occlusion keep their original inputs.
+
+### Publishing and editing
+
+1. Stage the complete package under `.nane/work/import-<id>/assets`, including texture metadata and source. Use `publish_binary_package(project, staging_assets, {entry, previous, revision}, error)` from `binary_store.hpp`. Use the current `binary_package_revision` for a replacement, an empty previous revision for a new package and a fresh UUID for the revision. The publisher cooks the texture to full-mip BC7. For a separate bake check, scope `AuthoringReads` around `prepare_texture(staging_assets, key, doc, 0.F)`, where key is the metadata path relative to the staged assets. Keep source files in the author's workspace.
+2. Outside the authoring scope, reopen with `AssetVfs::open(project, true)` and `publish_assets(project / "assets", view)`. Check `load_cooked_texture_asset(...)->supports_pbr_detail()` on a successful load and `model->materials[i].pbr_detail()` on a successful `load_cooked_model_asset`. The material's shared tile path is `landscape_detail_texture` for SDK layout compatibility. Only `material_landscape_detail_bit` selects landscape shading. The material depends on the texture metadata, which depends on its typed texture payload. Ship carries these dependencies. No storage migration is needed.
+3. Open a material with a tile in **Material Editor → PBR detail**. Change the repeats or strengths and save. Dev reloads its material binding. Use `editor.material.get` to read `detail_texture` and `detail`. Model texture bindings can replace the `detail` channel using a project-root relative metadata path. An incompatible binding fails validation. At render time an unavailable or incompatible map falls back to the base surface.
+
+Deploy matching runtime and shader binaries. Recompile custom opaque model fragment overrides, including batch, mesh, SPOM, resolve and mip-feedback variants, once against the updated `editor_model_fragment.glsl`. No game module ABI change or per-material shader rebuild is required. The five texture bindings and six-vector material record are unchanged. Negative emission RGB identifies a tile, and the first proxy vector holds brightness and roughness strengths. The ordinary path has a conditional check and performs no extra tile or proxy-vector read.
+
+Run `python -B tests/pbr_detail_smoke.py build/windows-release/bin` on Windows with Python 3.10+. The test creates a private Dev V2 project and compares rotated UVs, base-normal composition, roughness, minification and SPOM against reference renders. Set `NANE_SPOM_VISIBILITY=0` to exercise the direct trace.
+
 ## Material residency
 
 Runtime MCP exposes `render.resident_models` and `render.material_bindings` in `debug.get_state`. These count resident model entries (including retained LOD predecessors) and unique immutable bindings since the last asset cache reset. Repeated instances can share both. The renderer resolves the five sampled textures and compares all six vectors of shader constants before sharing a binding. Color, roughness, other instance data and the submesh's material path stay independent.

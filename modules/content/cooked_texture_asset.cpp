@@ -947,6 +947,12 @@ parse_color_space(const std::string_view value) {
     if (clamp != metadata.end() && !clamp->is_boolean())
         return fail(CookedTextureLoadErrorCode::invalid_json, "clamp_to_edge must be boolean.", metadata_diag_path);
     const bool clamp_to_edge = clamp != metadata.end() && clamp->get<bool>();
+    const auto independent = metadata.find("independent_channels");
+    if (independent != metadata.end() && (!independent->is_boolean() ||
+        (*independent == true && *semantic != CookedTextureSemantic::data)))
+        return fail(CookedTextureLoadErrorCode::invalid_json,
+                    "independent_channels must be boolean and requires usage data.", metadata_diag_path);
+    const bool independent_channels = independent != metadata.end() && independent->get<bool>();
     if (path_escapes_root(authored_source)) {
         return fail(
             CookedTextureLoadErrorCode::invalid_path,
@@ -991,6 +997,7 @@ parse_color_space(const std::string_view value) {
             .semantic = *semantic,
             .color_space = *parsed_color_space,
             .clamp_to_edge = clamp_to_edge,
+            .independent_channels = independent_channels,
         };
         return decode_exr(
             std::move(asset), source_file, options);
@@ -1002,7 +1009,8 @@ parse_color_space(const std::string_view value) {
         if (source && source->kind=="texture" && !source->sections.empty() &&
             source->sections.front().kind=="header" && source->sections.front().size==72) {
             CookedTextureAsset asset{.metadata_relative_path=metadata_relative,.source_relative_path=source_relative,
-                .name=std::move(name),.semantic=*semantic,.color_space=*parsed_color_space,.clamp_to_edge=clamp_to_edge};
+                .name=std::move(name),.semantic=*semantic,.color_space=*parsed_color_space,.clamp_to_edge=clamp_to_edge,
+                .independent_channels=independent_channels};
             auto format=compressed_bc7?CookedTexturePixelFormat::bc7_unorm:CookedTexturePixelFormat::bc4_unorm;
             std::string failure;
             std::array<std::uint8_t,72> header{};
@@ -1057,6 +1065,7 @@ parse_color_space(const std::string_view value) {
         .semantic = *semantic,
         .color_space = *parsed_color_space,
         .clamp_to_edge = clamp_to_edge,
+        .independent_channels = independent_channels,
     };
     if (ktx2) {
         std::string error;

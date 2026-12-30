@@ -6,6 +6,7 @@
 #include <map>
 #include <set>
 #include "material_spom_json.hpp"
+#include "material_detail_json.hpp"
 #include "native_asset_path.hpp"
 #include "motion_matching.hpp"
 #include "scene_components.hpp"
@@ -1042,6 +1043,17 @@ parse_material(
         }
         coverage |= material_landscape_detail_bit;
     }
+    std::optional<MaterialDetail> detail;
+    if (metadata.contains("detail") || textures->contains("detail") || texture_slots.contains("detail")) {
+        detail = read_material_detail(metadata);
+        if (!detail || landscape_detail || emissive_texture || emissive_factor != glm::vec4(0.F) ||
+            factors.model != MaterialModel::standard ||
+            (coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask | material_tidal_sand_bit)))
+            return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
+                .message = "Detail requires opaque standard PBR without emission, landscape or tidal shading, "
+                           "UV repeats in [0.000001, 1000000] and all three strengths in [0, 1].",
+                .path = material_diag_path};
+    }
     GrassWindSettings wind;
     if (const auto settings = metadata.find("grass_wind"); settings != metadata.end()) {
         if (!settings->is_object() || has_relief || (coverage & material_coverage_transparent_mask) ||
@@ -1108,6 +1120,11 @@ parse_material(
                 .message = "Unknown material shader slot: " + key, .path = material_diag_path};
         shader_id = binding->get<std::uint16_t>();
     }
+    if (detail) {
+        if (auto error = read_texture_reference("detail", landscape_detail)) return error;
+        if (!landscape_detail) return CookedModelLoadError{.code = CookedModelLoadErrorCode::invalid_material,
+            .message = "Detail settings require textures.detail.", .path = material_diag_path};
+    }
     output = CookedModelMaterial{
         .relative_path = std::move(material_normalized),
         .name = std::move(name),
@@ -1129,6 +1146,7 @@ parse_material(
         .shader_id = shader_id,
         .shader_parameter = shader_parameter,
     };
+    if (detail) output.set_pbr_detail(*detail);
     return std::nullopt;
 }
 
@@ -2892,7 +2910,8 @@ bool ProjectBindings::validate_model(const Json& candidate, std::string& error) 
             if (!all && channel != key) return true;
             if (!path || !checked.emplace(*path, semantic).second) return true;
             const auto texture = load_cooked_texture_asset(root_, *path);
-            if (texture && texture->semantic == semantic && texture->color_space == space) return true;
+            if (texture && texture->semantic == semantic && texture->color_space == space &&
+                (key != "detail" || texture->supports_pbr_detail())) return true;
             error = it.key() + " / " + std::string(key) + " / " + path_to_generic_utf8(*path) + ": " +
                 (texture ? "Texture usage or color space does not match the channel." : texture.error().message);
             return false;
@@ -2902,7 +2921,8 @@ bool ProjectBindings::validate_model(const Json& candidate, std::string& error) 
             !check("metallic_roughness", mat.metallic_roughness_texture, Semantic::metallic_roughness, Space::linear) ||
             !check("displacement", mat.displacement_texture, Semantic::displacement, Space::linear) ||
             !check("emissive", mat.emissive_texture, Semantic::emissive, Space::srgb) ||
-            !check("landscape_detail", mat.landscape_detail_texture, Semantic::base_color, Space::srgb))
+            !(mat.pbr_detail() ? check("detail", mat.landscape_detail_texture, Semantic::data, Space::linear) :
+                check("landscape_detail", mat.landscape_detail_texture, Semantic::base_color, Space::srgb)))
             return false;
     }
     return true;

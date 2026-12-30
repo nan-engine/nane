@@ -713,6 +713,32 @@ void binary_authoring() {
         old->verify();
     }
 
+    constexpr auto detail_path="surface/textures/tile.nanetexture.json";
+    constexpr auto material_path="surface/materials/finish.nanematerial.json";
+    {
+        const auto stage=project/".nane/work/import-detail/assets";
+        fs::create_directories(stage/"surface/textures");
+        fs::create_directories(stage/"surface/materials");
+        std::ofstream(stage/material_path)<<R"({"schema":"nane.asset","version":1,"kind":"material","name":"Finish",
+            "pbr":{"base_color":[1,1,1,1],"metallic":0,"roughness":0.5,"ambient_occlusion":1},
+            "textures":{"detail":"textures/tile.nanetexture.json"},
+            "detail":{"repeats_u":4,"repeats_v":8,"normal_strength":1,"brightness_strength":0.25,"roughness_strength":0.5}})";
+        std::ofstream(stage/detail_path)<<R"({"schema":"nane.asset","version":1,"kind":"texture","name":"Tile",
+            "usage":"data","color_space":"linear","storage":"rgba8","independent_channels":true,
+            "dimensions":[8,4],"source":"textures/tile.rgba8"})";
+        std::ofstream(stage/"surface/textures/tile.rgba8",std::ios::binary)<<std::string(128,'\x80');
+        require(publish_binary_package(project,stage,{material_path,{},format_scene_uuid(generate_scene_uuid())},error),error);
+    }
+    const auto verify_detail=[&](const fs::path& base,const AssetVfs& view) {
+        const auto& material=view.index().assets.at(material_path);
+        const auto& texture=view.index().assets.at(detail_path);
+        require(material.kind=="meta" && std::ranges::find(material.dependencies,detail_path)!=material.dependencies.end() &&
+                texture.kind=="meta" && !texture.dependencies.empty() &&
+                view.index().assets.at(texture.dependencies.front()).kind=="texture","Broken detail dependency chain");
+        const auto tile=load_cooked_texture_asset(base,detail_path);
+        require(tile && tile->supports_pbr_detail() && tile->pixel_format==CookedTexturePixelFormat::bc7_unorm &&
+                tile->mip_levels==4 && !view.lookup("surface/textures/tile.rgba8"),"Packed detail map or mips lost");
+    };
     // Prove that the store alone survives loss of both the loose files and derived data.
     fs::remove(startup);
     fs::remove(assets/clip);
@@ -748,6 +774,7 @@ void binary_authoring() {
         auto old=AssetVfs::open(project,true);
         publish_assets(assets,old);
         check_overlay(assets,*old);
+        verify_detail(assets,*old);
         const auto& audio=old->index().assets.at(clip);
         require(scene.rename_node(loaded,"Edited"),"Rename binary node");
         scene.node(scene.parent(loaded))->get().lod=edited;
@@ -792,6 +819,7 @@ void binary_authoring() {
     ship->verify();
     publish_assets(game/"assets",ship);
     check_overlay(game/"assets",*ship);
+    verify_detail(game/"assets",*ship);
     verify(game/"assets");
     require(ship->lookup(clip) && !save_scene_file(scene,game/"assets"/manifest.startup_scene,error) &&
             !fs::exists(game/"assets/scenes") && !fs::exists(game/"assets/prefabs") &&

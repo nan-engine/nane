@@ -609,6 +609,9 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
     max_sampler_anisotropy_ = sampler_anisotropy_enabled_
         ? std::clamp(properties_.limits.maxSamplerAnisotropy, 1.0F, 16.0F)
         : 1.0F;
+    conservative_rasterization_ = has_extension(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+    if (conservative_rasterization_)
+        enabled_extensions.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
     if (mesh_shaders_enabled_) {
         enabled_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
         mesh_features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};

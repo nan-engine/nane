@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <bit>
 #include <memory>
 #include <cstddef>
 #include <cstdint>
@@ -124,6 +125,16 @@ struct CookedTextureAsset {
     bool clamp_to_edge = false;
     // Baked mip ordinal represented by pixels[0]. Kept inside the previous tail padding.
     std::uint8_t first_mip{};
+    // Packed linear data may use A as an independent scalar, not opacity.
+    bool independent_channels{};
+
+    [[nodiscard]] bool supports_pbr_detail() const noexcept {
+        return independent_channels && !clamp_to_edge && semantic == CookedTextureSemantic::data &&
+            color_space == CookedTextureColorSpace::linear &&
+            (pixel_format == CookedTexturePixelFormat::rgba8_unorm ||
+             (pixel_format == CookedTexturePixelFormat::bc7_unorm &&
+              mip_levels == static_cast<std::uint32_t>(std::bit_width(width | height))));
+    }
 };
 
 enum class CookedTextureLoadErrorCode : std::uint8_t {

@@ -97,6 +97,11 @@ struct StaticMorph {
     [[nodiscard]] constexpr unsigned channel() const noexcept { return flags & channel_mask; }
 };
 
+struct MaterialDetail {
+    glm::vec2 repeats{};
+    float normal_strength{}, brightness_strength{}, roughness_strength{};
+};
+
 struct CookedModelMaterial {
     std::filesystem::path relative_path{};
     std::string name{};
@@ -111,7 +116,8 @@ struct CookedModelMaterial {
     // RGB is linear radiance. A negative W opts into runtime emission control.
     glm::vec4 emissive_factor{0.0F};
     std::optional<std::filesystem::path> emissive_texture{};
-    // Opaque landscapes reuse the emission descriptor for a tiled sRGB detail map.
+    // Shared tile slot. The landscape coverage bit selects the original sRGB
+    // landscape interpretation. Otherwise use pbr_detail() for the linear tile.
     std::optional<std::filesystem::path> landscape_detail_texture{};
     glm::vec4 landscape_parameters{}; // U repeats, fade start/end in metres, V repeats
     GrassWindSettings grass_wind{};
@@ -124,6 +130,18 @@ struct CookedModelMaterial {
     StaticMorph morph{};
     std::uint16_t shader_id{};
     float shader_parameter = 1.F;
+
+    // Keep the SDK material layout and the six-vector GPU record unchanged.
+    // PBR detail excludes emission, so its last strength can use the control lane.
+    [[nodiscard]] std::optional<MaterialDetail> pbr_detail() const noexcept {
+        if (!landscape_detail_texture || (coverage & material_landscape_detail_bit)) return {};
+        return MaterialDetail{glm::vec2(landscape_parameters), landscape_parameters.z,
+                              landscape_parameters.w, emissive_factor.w};
+    }
+    void set_pbr_detail(const MaterialDetail& detail) noexcept {
+        landscape_parameters = {detail.repeats, detail.normal_strength, detail.brightness_strength};
+        emissive_factor.w = detail.roughness_strength;
+    }
 };
 
 struct CookedModelLodReference {

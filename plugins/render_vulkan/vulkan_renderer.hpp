@@ -904,6 +904,7 @@ private:
             CookedTextureSemantic::unspecified;
         CookedTextureColorSpace color_space =
             CookedTextureColorSpace::unspecified;
+        bool supports_pbr_detail{};
         VkDeviceSize gpu_bytes = 0U;
         bool impostor = false;
         bool request_full_detail = false;
@@ -1531,6 +1532,7 @@ private:
     GraphicsPipeline* terrain_shadow_pipeline_ = nullptr;
     GraphicsPipeline* authored_shadow_pipeline_{};
     GraphicsPipeline* model_shadow_pipeline_{};
+    GraphicsPipeline* conservative_shadow_pipeline_{};
     GraphicsPipeline* spom_model_shadow_pipeline_{};
     VkImageLayout shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     GraphicsPipeline* aa_pipeline_{};
@@ -1689,7 +1691,6 @@ private:
     GpuTexture static_shadow_map_{};
     VkImageLayout static_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     std::array<glm::mat4, 4> static_shadow_matrices_{};
-    glm::vec3 static_shadow_sun_{};
     glm::vec3 static_shadow_foliage_camera_{};
     FoliageAlphaMode static_shadow_foliage_mode_{FoliageAlphaMode::always};
     float static_shadow_foliage_distance_{100.0F};

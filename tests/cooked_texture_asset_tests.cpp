@@ -1117,6 +1117,17 @@ int main() {
             expect(texels[0] == 255 && texels[1] == 128 && texels[2] == 0 && texels[3] == 128,
                 "Packed roughness and skin specular must retain independent means at lower mips");
         });
+        base.semantic = nane::CookedTextureSemantic::data;
+        base.pixels = {1,255,1,1, 255,1,255,255};
+        nane::visit_filtered_texture_mips(base, 0.F, [&](auto, auto, auto, auto texels) {
+            expect(texels[2] > 250, "Legacy data keeps alpha-weighted RGB");
+        });
+        base.independent_channels = true;
+        nane::visit_filtered_texture_mips(base, 0.F, [&](auto, auto, auto, auto texels) {
+            expect(texels[0]==128 && texels[1]==128 && texels[2]==128 && texels[3]==128,
+                   "Correlated detail channels must filter independently to neutral");
+        });
+        base.independent_channels = false;
         base.semantic = nane::CookedTextureSemantic::normal;
         // Two unit normals with opposite X and Z=0.6. Their unnormalized mean has length 0.6.
         base.pixels = {230,128,204,0, 25,128,204,255};

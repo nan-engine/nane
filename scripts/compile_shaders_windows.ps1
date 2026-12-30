@@ -1,4 +1,4 @@
-param([switch]$ModelGeometryOnly, [switch]$SsilvbOnly, [switch]$VoxelGiOnly, [switch]$LightVolumeOnly, [switch]$SpotShadowOnly, [switch]$ClusterLightsOnly, [switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly, [switch]$DisplayOnly, [switch]$SurfaceGridOnly, [switch]$GameUiOnly)
+param([switch]$ModelGeometryOnly, [switch]$SsilvbOnly, [switch]$VoxelGiOnly, [switch]$LightVolumeOnly, [switch]$SpotShadowOnly, [switch]$ClusterLightsOnly, [switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly, [switch]$DisplayOnly, [switch]$SurfaceGridOnly, [switch]$GameUiOnly, [switch]$SunShadowOnly)
 $ErrorActionPreference = "Stop"
 
 $rendererRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -37,7 +37,7 @@ $spirvOpt = Resolve-VulkanTool "spirv-opt.exe" -AllowMissing
 $spirvVal = Resolve-VulkanTool "spirv-val.exe" -AllowMissing
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
-if (!$ModelGeometryOnly -and !$VoxelGiOnly -and !$SsilvbOnly -and !$LightVolumeOnly -and !$SpotShadowOnly -and !$ClusterLightsOnly -and !$SpomOnly -and !$ModelOnly -and !$WeatherOnly -and !$DisplayOnly -and !$SurfaceGridOnly -and !$GameUiOnly) {
+if (!$SunShadowOnly -and !$ModelGeometryOnly -and !$VoxelGiOnly -and !$SsilvbOnly -and !$LightVolumeOnly -and !$SpotShadowOnly -and !$ClusterLightsOnly -and !$SpomOnly -and !$ModelOnly -and !$WeatherOnly -and !$DisplayOnly -and !$SurfaceGridOnly -and !$GameUiOnly) {
     $dxc = Resolve-VulkanTool "dxc.exe"
     $tressfx = Join-Path $outputRoot 'tressfx.comp.spv'
     # DXC's Vulkan 1.2 target emits SPIR-V 1.5 as required by the engine.
@@ -66,6 +66,8 @@ function Compile-Shader {
             'smaa_edge.frag','smaa_neighborhood.frag','smaa_neighborhood_history.frag','smaa_temporal_resolve.frag')) { return }
     if ($ClusterLightsOnly -and $Source -notin @("cluster_lights.comp","cluster_allocate.comp","froxel_volume.comp","snowfall.vert")) { return }
     if ($SpotShadowOnly -and $Source -notin @("spot_shadow.vert","spot_visibility.comp","spot_depth_restore.frag")) { return }
+    if ($SunShadowOnly -and $Output -notin @('shadow_visibility.comp.spv','octahedral_shadow.vert.spv',
+            'spom_shadow.vert.spv','spom_shadow.frag.spv')) { return }
     if ($LightVolumeOnly -and $Source -notin @("point_volume.vert","point_volume.frag","point_volume_resolve.frag","froxel_volume.comp")) { return }
     if ($TressFxOnly -and $Source -notin @('model_skinning.comp','tressfx.vert')) { return }
     if ($SpomOnly -and $Output -notlike '*spom*') { return }

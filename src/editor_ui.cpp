@@ -11,6 +11,7 @@
 #include "editor_thumbnails.hpp"
 #include "editor_hierarchy.hpp"
 #include "material_spom_json.hpp"
+#include "material_detail_json.hpp"
 #include "editor_agents.hpp"
 
 #include "asset_importer.hpp"
@@ -163,6 +164,7 @@ struct MaterialEditorUiState {
     bool glass = false;
     bool packed_ao = false;
     bool has_displacement_texture = false;
+    std::optional<MaterialDetail> detail{};
     std::string error{};
     std::string status{};
     bool loaded = false;
@@ -212,6 +214,8 @@ struct MaterialEditorUiState {
         .displacement_texture = state.has_displacement_texture
             ? state.document["textures"]["displacement"].get<std::string>()
             : std::string{},
+        .detail_texture = state.detail ? state.document["textures"]["detail"].get<std::string>() : std::string{},
+        .detail = state.detail,
         .shader = state.shader,
         .shader_parameter = state.shader_parameter,
         .material = state.material,
@@ -1096,7 +1100,7 @@ bool edit_water_surface(OceanSettings& water, WaterKind kind, float sea_state) {
         }
         for (const auto& [semantic, reference] :
              document["textures"].items()) {
-            constexpr std::array<std::string_view, 8U>
+            constexpr std::array<std::string_view, 9U>
                 supported_semantics{{
                     "base_color",
                     "normal",
@@ -1106,6 +1110,7 @@ bool edit_water_surface(OceanSettings& water, WaterKind kind, float sea_state) {
                     "emissive",
                     "metallic_roughness",
                     "displacement",
+                    "detail",
                 }};
             if (std::ranges::find(
                     supported_semantics,
@@ -1212,6 +1217,18 @@ bool edit_water_surface(OceanSettings& water, WaterKind kind, float sea_state) {
             error = "Expected a shader slot name and finite parameter in [-1000000,1000000].";
             return false;
         }
+        const auto detail = read_material_detail(document);
+        if (document.contains("detail") || document["textures"].contains("detail")) {
+            if (!detail || !document["textures"].contains("detail") || material.model != MaterialModel::standard ||
+                alpha_mode != MaterialAlphaMode::opaque || document.contains("tidal_surface") ||
+                document.contains("landscape") || document["textures"].contains("emissive") ||
+                (pbr.contains("emissive") && pbr["emissive"] != nlohmann::json::array({0,0,0})) ||
+                (pbr.contains("runtime_emission") && pbr["runtime_emission"] != false)) {
+                error = "Detail requires a tile, valid repeats and strengths, and non-emissive opaque standard shading.";
+                return false;
+            }
+        }
+        state.detail = detail;
         state.shader = document.value("project_shader",std::string{});
         state.shader_parameter = document.value("shader_parameter",1.F);
         state.reload_on_save = false;
@@ -1571,6 +1588,11 @@ write_exclusive_material_file(
         error = "Landscape detail requires an opaque standard material.";
         return false;
     }
+    if (state.detail && (state.material.model != MaterialModel::standard ||
+        state.alpha_mode != MaterialAlphaMode::opaque || state.glass)) {
+        error = "PBR detail requires an opaque standard material.";
+        return false;
+    }
     const std::string_view name(state.name.data());
     if (name.empty()) {
         error = "Material name cannot be empty.";
@@ -1688,6 +1710,7 @@ write_exclusive_material_file(
             state.document.erase("spom");
             state.document.erase("tessellation");
         }
+        if (state.detail && state.reload_on_save) state.document["detail"] = material_detail_json(*state.detail);
         if (!write_material_document(asset_root, state, error)) return false;
         state.material = material;
         const bool refresh=std::exchange(state.reload_on_save,false);
@@ -10981,6 +11004,24 @@ void EditorUi::build_material_editor() {
                 resources |= binding_editor_->draw_contacts(material_editor_->contact,asset);
                 material_editor_->reload_on_save |= resources;
                 changed |= resources;
+            }
+            if (auto& detail = material_editor_->detail; detail) {
+                ui_kit_.section_header(EditorIcon::environment, "PBR detail");
+                ImGui::TextWrapped("%s", material_editor_->document["textures"]["detail"].get_ref<const std::string&>().c_str());
+                if (ui_kit_.begin_property_grid("MaterialDetailProperties")) {
+                    ui_kit_.property_row("UV repeats");
+                    bool edited = ImGui::DragFloat2("##DetailRepeats", &detail->repeats.x, .1F, 1.e-6F, 1.e6F,
+                        "%.7g", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoRoundToFormat);
+                    ui_kit_.property_row("Normal strength");
+                    edited |= ImGui::SliderFloat("##DetailNormal", &detail->normal_strength, 0.F, 1.F, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+                    ui_kit_.property_row("Brightness variation");
+                    edited |= ImGui::SliderFloat("##DetailBrightness", &detail->brightness_strength, 0.F, 1.F, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+                    ui_kit_.property_row("Roughness variation");
+                    edited |= ImGui::SliderFloat("##DetailRoughness", &detail->roughness_strength, 0.F, 1.F, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+                    material_editor_->reload_on_save |= edited;
+                    changed |= edited;
+                    ui_kit_.end_property_grid();
+                }
             }
             ui_kit_.section_header(
                 EditorIcon::environment,

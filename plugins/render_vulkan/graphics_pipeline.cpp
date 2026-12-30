@@ -30,6 +30,7 @@ struct GraphicsPipeline::Definition {
     VkPipelineTessellationStateCreateInfo tessellation{};
     VkPipelineViewportStateCreateInfo viewport{};
     VkPipelineRasterizationStateCreateInfo raster{};
+    VkPipelineRasterizationConservativeStateCreateInfoEXT conservative{};
     VkPipelineMultisampleStateCreateInfo samples{};
     VkPipelineDepthStencilStateCreateInfo depth{};
     VkPipelineColorBlendStateCreateInfo blend{};
@@ -74,12 +75,21 @@ struct GraphicsPipeline::Definition {
         }
         viewport = *info.pViewportState;
         raster = *info.pRasterizationState;
+        // The pipeline may compile after its caller's stack has unwound.
+        if (raster.pNext) {
+            const auto* extension = static_cast<const VkBaseInStructure*>(raster.pNext);
+            if (extension->sType != VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_CONSERVATIVE_STATE_CREATE_INFO_EXT ||
+                extension->pNext || !context.conservative_rasterization())
+                fatal("Unsupported rasterization extension in graphics pipeline.");
+            conservative = *static_cast<const VkPipelineRasterizationConservativeStateCreateInfoEXT*>(raster.pNext);
+            raster.pNext = &conservative;
+        }
         samples = *info.pMultisampleState;
         depth = *info.pDepthStencilState;
         blend = *info.pColorBlendState;
         dynamic = *info.pDynamicState;
         if (vertex.pNext || assembly.pNext || tessellation.pNext || viewport.pNext ||
-            raster.pNext || samples.pNext || depth.pNext || blend.pNext || dynamic.pNext ||
+            samples.pNext || depth.pNext || blend.pNext || dynamic.pNext ||
             viewport.pViewports || viewport.pScissors || samples.pSampleMask)
             fatal("Unsupported extension or static viewport in graphics pipeline.");
         info.pViewportState = &viewport;

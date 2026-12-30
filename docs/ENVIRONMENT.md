@@ -13,6 +13,16 @@ scripts\run_windows.cmd --lighting dynamic --gi voxel --day-length 600
 scripts\run_windows.cmd --lighting-room --time-of-day 12 --day-cycle off --camera-z 4 --gi-extent 48
 ```
 
+### Directional shadow coverage
+
+Sun and moon shadows follow a one-second step in scene time. The rigid depth cache uses each cascade's actual projection while the shading clock advances continuously. Octahedral cards and relief surfaces derive their light direction from that projection. The renderer skips a rigid batch when all its instances lie outside the padded light frustum. Moving instances leave the rigid cache.
+
+The GPU selects shadow detail in shadow texels. Per-object detail scales above one can increase caster detail. Lower camera scales retain the normal shadow error budget to keep adjacent parts together.
+
+Open opaque surfaces in the depth-only pass block directional light from both sides. On devices with `VK_EXT_conservative_rasterization`, these sheets also cover partially intersected shadow texels. This can widen a silhouette slightly. Skinned meshes and wind-driven vegetation retain ordinary sample coverage to limit the cost of animation. Other devices use ordinary sample coverage throughout and may show narrow gaps. Masked and transparent surfaces keep their own coverage rules.
+
+When comparing clear and overcast scenes, check `gpu_shadow_ms` in `debug.get_metrics` separately from GI. A fully opaque cloud layer can skip the directional atlas altogether. Use `scripts/compile_shaders_windows.ps1 -SunShadowOnly` to rebuild the directional visibility, card and relief variants.
+
 ### Geographic daylight
 
 Set `solar_day` in `project.naneproject.json` to use the same local calendar day in the editor, Play and the packaged game. Restart the project after editing the manifest.

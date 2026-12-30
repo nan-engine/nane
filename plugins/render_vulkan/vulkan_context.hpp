@@ -77,6 +77,7 @@ public:
     [[nodiscard]] bool indexed_materials() const noexcept { return indexed_materials_; }
     [[nodiscard]] bool indirect_count() const noexcept { return indirect_count_; }
     [[nodiscard]] bool task_shaders() const noexcept { return task_shaders_; }
+    [[nodiscard]] bool conservative_rasterization() const noexcept { return conservative_rasterization_; }
     [[nodiscard]] bool mesh_shaders_enabled() const noexcept { return mesh_shaders_enabled_; }
     [[nodiscard]] const VkPhysicalDeviceMeshShaderPropertiesEXT& mesh_limits() const noexcept { return mesh_limits_; }
     [[nodiscard]] bool multi_draw_indirect() const noexcept {
@@ -104,6 +105,7 @@ private:
   bool indirect_first_instance_ = false;
   bool mesh_shaders_enabled_ = false;
   bool task_shaders_ = false;
+  bool conservative_rasterization_ = false;
   VkPhysicalDeviceMeshShaderPropertiesEXT mesh_limits_{};
   bool multi_draw_indirect_ = false;
   bool indirect_count_ = false;
