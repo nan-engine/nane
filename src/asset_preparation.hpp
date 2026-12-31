@@ -1,6 +1,9 @@
 #pragma once
 #include "cluster_lod.hpp"
 #include "mesh_shader_mode.hpp"
+#include "packed_model_vertex.hpp"
+#include "scene_visibility.hpp"
+#include "shadow_coverage.hpp"
 #include "cooked_texture_asset.hpp"
 #include <array>
 #include <atomic>
@@ -48,7 +51,46 @@ struct PreparedModel {
     std::vector<std::uint8_t> morphs{};
     std::vector<std::uint32_t> fiber_indices{};
     std::uint32_t fiber_first_index{};
+    bool index_lods{};
 };
+// CPU-only results keyed by source section, including optional proxy
+// sections. Only the submission owner decides which sections are published.
+struct PreparedJointBounds {
+    std::uint32_t joint{};
+    Bounds bounds{};
+};
+struct ModelDrawOptions {
+    ModelVertexFormat vertices = ModelVertexFormat::float32;
+    bool spot_shadows{}, skin_shadow_lod{};
+    [[nodiscard]] bool skin_shadow(const PreparedModel& source) const noexcept;
+    [[nodiscard]] std::size_t shadow_index_limit(const PreparedModel& source) const noexcept;
+};
+struct PreparedSection {
+    glm::vec4 uv_bounds{}, lod_sphere{};
+    std::array<std::uint32_t, model_lod_count> vertex_end{};
+    std::optional<Bounds> geometry_bounds;
+    std::vector<PreparedJointBounds> joint_bounds;
+    ShadowIndexRange shadow{};
+    bool closed_shadow_shell{};
+};
+struct PreparedDrawData {
+    glm::vec3 minimum{}, maximum{};
+    std::vector<PackedModelVertex> packed;
+    std::vector<PreparedSection> sections;
+    std::vector<std::uint32_t> shadow_indices;
+    // Preserve only complete ranges. Camera geometry is unaffected.
+    void fit_shadow_indices(const CookedModelAsset& model, std::size_t limit);
+    [[nodiscard]] std::size_t shadow_bytes() const noexcept {
+        return shadow_indices.size() * sizeof(std::uint32_t);
+    }
+    [[nodiscard]] std::size_t storage_bytes() const noexcept;
+};
+struct PreparedModelUpload {
+    PreparedModel source;
+    PreparedDrawData draws;
+};
+[[nodiscard]] PreparedDrawData prepare_model_draw_data(const PreparedModel& source, ModelDrawOptions options);
+
 // Resident paths are an owned snapshot at the queue boundary.
 [[nodiscard]] PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
     std::span<const std::string> resident_textures = {}, bool clustered = false, MeshShaderMode mesh_shaders = MeshShaderMode::off, unsigned requested_lod = 0);
@@ -77,42 +119,47 @@ void build_texture_mip_chain(
     PreparedTexture &entry,
     std::size_t &in_out_upload_bytes);
 
-// Two outstanding jobs at most, including results not consumed by the owner.
-// One persistent I/O/LOD worker leaves the submission thread and other engine
-// systems CPU capacity. No GPU calls, shared scene state or borrowed paths.
+// The submission owner supplies one snapshot for a whole request list.
+// The worker delivers a FIFO prefix as soon as it is ready. Both decoded
+// data and additional draw data apply backpressure to the producer.
 class AssetPreparation final {
   public:
+    struct Source {
+        std::filesystem::path root;
+        std::string path;
+        unsigned requested_lod{};
+    };
     AssetPreparation() = default;
-    ~AssetPreparation() noexcept {
-        stop();
-    }
+    ~AssetPreparation() noexcept { stop(); }
     AssetPreparation(const AssetPreparation &) = delete;
     AssetPreparation &operator=(const AssetPreparation &) = delete;
+    AssetPreparation(AssetPreparation &&) = delete;
+    AssetPreparation &operator=(AssetPreparation &&) = delete;
+
     void start();
     void stop() noexcept;
-    [[nodiscard]] bool request(std::filesystem::path root, std::string path,
-        std::vector<std::string> resident_textures = {}, bool clustered = false, MeshShaderMode mesh_shaders = MeshShaderMode::off, unsigned requested_lod = 0);
-    [[nodiscard]] std::optional<PreparedModel> poll();
-    [[nodiscard]] std::size_t high_water() const noexcept {
-        return high_water_;
-    }
+    [[nodiscard]] bool accepting() const noexcept { return accepting_.load(std::memory_order_acquire); }
+    [[nodiscard]] bool request(std::vector<Source> sources, std::vector<std::string> resident_textures = {},
+                               bool clustered = false, MeshShaderMode mesh_shaders = MeshShaderMode::off,
+                               ModelDrawOptions draw_options = {});
+    [[nodiscard]] std::vector<PreparedModelUpload> poll();
+    // The owner samples this at publication, excluding the in-progress model.
+    [[nodiscard]] std::size_t high_water_bytes() const noexcept { return high_water_bytes_; }
 
   private:
     struct Request {
-        std::filesystem::path root;
-        std::string path;
+        std::vector<Source> sources;
         std::vector<std::string> resident_textures;
         bool clustered = false;
         MeshShaderMode mesh_shaders = MeshShaderMode::off;
-        unsigned requested_lod{};
+        ModelDrawOptions draw_options{};
     };
     std::mutex mutex_;
     std::condition_variable wake_;
-    std::array<std::optional<Request>, 2> requests_{};
-    std::array<std::optional<PreparedModel>, 2> results_{};
-    std::atomic<unsigned> ready_{0};
-    unsigned outstanding_ = 0;
-    std::size_t high_water_ = 0;
+    std::optional<Request> next_;
+    std::vector<PreparedModelUpload> results_;
+    std::atomic<bool> ready_{false}, accepting_{false};
+    std::size_t ready_bytes_ = 0, high_water_bytes_ = 0;
     bool stopping_ = false;
     std::jthread worker_;
 };

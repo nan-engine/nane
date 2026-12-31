@@ -94,6 +94,7 @@ struct ProjectManifest {
     bool editor_snow_preview = false;
     bool editor_material_preview = false;
     bool editor_components = false;
+    bool cluster_lod_auto_bake = true;
     float cluster_error_pixels = 1.F;
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
     std::optional<SolarDay> solar_day{};

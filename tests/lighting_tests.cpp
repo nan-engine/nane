@@ -2,6 +2,7 @@
 #include "lighting.hpp"
 #include "voxel_debug.hpp"
 #include "shadow_coverage.hpp"
+#include "shadow_source_pages.hpp"
 #include "spot_depth_cache.hpp"
 #include "spot_receiver.hpp"
 #include "spot_shadow_atlas.hpp"
@@ -13,6 +14,7 @@
 #include "cluster_depth.hpp"
 #include "precipitation_shaders.hpp"
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -26,8 +28,94 @@ void expect(bool ok, const char *message) {
         std::exit(1);
     }
 }
+void shadow_page_tests() {
+    using namespace nane;
+    constexpr unsigned count = 1025;
+    std::vector<Bounds> boxes(2 * count + 3);
+    for (unsigned i = 3; i < boxes.size(); ++i) {
+        const float x = float(int((i * 17U) % 53U) - 26) * 47.F;
+        const float z = float(int((i * 23U) % 59U) - 29) * 47.F;
+        boxes[i] = {{x, float(i % 16U), z}, {3.F, 14.F, 4.F}};
+    }
+    boxes[3] = {{0.F, 150.F, -80.F}, glm::vec3(1.F)};
+    ShadowSourcePages pages;
+    pages.add_group(boxes, 0, 3);
+    pages.add_group(boxes, 3, count);
+    pages.add_group(boxes, 3 + count, count);
+    expect(!pages.contains(2) && pages.contains(3) && pages.page_count() > 2,
+           "small and large dynamic groups can share one shadow work list");
+    std::vector<unsigned> ids;
+    ids.reserve(boxes.size());
+    std::vector<bool> selected(boxes.size());
+    std::array<ShadowCasterVolume, 4> volumes{};
+    const auto check = [&]() {
+        const bool changed = pages.select(volumes);
+        expect(!pages.select(volumes), "stable receiver volumes do not rewrite a frame slot");
+        ids.clear();
+        pages.append(ids);
+        std::fill(selected.begin(), selected.end(), false);
+        bool second = false;
+        for (const auto id : ids) {
+            expect(id >= 3 && id < boxes.size() && !selected[id], "unique original instance ID");
+            selected[id] = true;
+            if (id >= 3 + count) second = true;
+            else expect(!second, "one contiguous run per shadow group after selection");
+        }
+        for (unsigned i = 3; i < boxes.size(); ++i)
+            for (const auto& v : volumes)
+                if (v.intersects(boxes[i].center, boxes[i].extent))
+                    expect(selected[i], "no fine shadow candidate is lost by the broad phase");
+        return changed;
+    };
+    for (unsigned k = 0; k < 48; ++k) {
+        const float angle = .24F * float(k);
+        const glm::vec3 eye(90.F*std::sin(angle), 2, 60.F*std::cos(angle));
+        const auto view = glm::lookAt(eye, eye + glm::vec3(std::sin(angle), 0, -std::cos(angle)), glm::vec3(0,1,0));
+        const auto light = glm::normalize(glm::vec3(.91F, .03F+float(k%7U)*.15F, -.4F));
+        const auto matrices = shadow_cascades(view, 1.75F, light, 2048, 70.F);
+        for (unsigned i = 0; i < volumes.size(); ++i)
+            volumes.at(i) = shadow_caster_volume(view, matrices.at(i), i, 1.75F, 70.F, 2048, 1440, {2.F,true});
+        check();
+    }
+    expect(!ids.empty() && ids.size() < count * 2, "reject distant pages");
+    unsigned moved = 3;
+    while (moved < boxes.size() && selected[moved]) ++moved;
+    const auto previous = ids.size();
+    pages.mark_moving(moved);
+    boxes[moved] = {{0.F,0.F,0.F},glm::vec3(1.F)};
+    expect(check() && selected[moved] && ids.size() <= previous + ShadowSourcePages::page_width,
+           "a previously rejected source re-enters immediately without promoting other pages");
+    volumes[0] = {};
+    check();
+    expect(ids.size() == count * 2, "disabled receivers keep all sources");
+    pages.clear();
+    pages.add_group(boxes, 3, count, true);
+    pages.add_group(boxes, 3 + count, count, true);
+    ids.clear();
+    (void)pages.select(volumes);
+    pages.append(ids);
+    expect(ids.empty(), "a restored static group never also draws over itself");
+    pages.mark_moving(3 + count);
+    pages.mark_moving(4 + count);
+    pages.mark_moving(4 + count);
+    expect(pages.select(volumes), "first move activates a cached tree under an unchanged view");
+    pages.append(ids);
+    expect(ids.size() == count && std::ranges::all_of(ids, [](unsigned id) { return id >= 3 + count; }),
+           "the second group enters the work list exactly once and the first stays cached");
+    ids.clear();
+    pages.mark_moving(3);
+    expect(pages.select(volumes), "another group can leave the depth cache");
+    pages.append(ids);
+    expect(ids.size() == count * 2, "successive promotions retain previous casters");
+    pages.clear();
+    expect(!pages.page_count() && !pages.contains(moved), "a replacement scene forgets old source ownership");
+    boxes[5].center.x = std::numeric_limits<float>::infinity();
+    pages.add_group(boxes, 3, count);
+    expect(!pages.contains(6), "a non-finite source leaves its group on the dense path");
+}
 } // namespace
 int main(int argc, char** argv) {
+    shadow_page_tests();
     const ProviderProject project(argc, argv);
     {
         constexpr std::array<std::uint32_t, nane::model_lod_count> counts{6000, 3000, 2100, 1200, 0, 300};
@@ -1110,6 +1198,19 @@ int main(int argc, char** argv) {
     const auto view = glm::lookAt(glm::vec3(13, 7, 21), glm::vec3(3, 2, -5), glm::vec3(0, 1, 0));
     const auto inverse = glm::inverse(view);
     constexpr float depths[]{0.1F, 12, 32, 80, 192};
+    {
+        const auto sky = shadow_cascades(glm::mat4(1), 1.F, glm::vec3(0,1,0), 2048);
+        const auto far = shadow_caster_volume(glm::mat4(1), sky[3], 3, 1.F, 65.F, 2048, 1080);
+        expect(!far.intersects({0.F, 0.F, -5.F}, glm::vec3(1.F)) &&
+               !far.intersects({0.F, -150.F, -80.F}, glm::vec3(1.F)),
+               "light cannot carry a near or below-slice shadow into the far cascade");
+        expect(far.intersects({0.F, 150.F, -80.F}, glm::vec3(1.F)) &&
+               far.intersects({0.F, 0.F, -70.F}, glm::vec3(3.F)),
+               "a tall offscreen caster or a box touching the blend band can shadow visible receivers");
+        expect(shadow_caster_volume(view, sky[0], 4, 1.F, 65.F, 2048, 1080).intersects(
+                   glm::vec3(100000.F), glm::vec3(0.F)),
+               "incomplete receiver data does not cull");
+    }
     for (const auto resolution : shadow_resolutions) {
         const auto tile = resolution / 2;
         for (float aspect : {0.5F, 16.0F / 9, 4.0F})
@@ -1118,8 +1219,26 @@ int main(int argc, char** argv) {
                 const auto matrices = shadow_cascades(view, aspect, direction, tile);
                 for (float fov : {10.F, 65.F, 140.F}) {
                     const auto maps = shadow_cascades(view, aspect, direction, tile, fov);
-                    for (unsigned c = 0; c < maps.size(); ++c)
+                    for (unsigned c = 0; c < maps.size(); ++c) {
                         check_receiver(maps.at(c) * inverse, c, aspect, fov, tile);
+                        const auto& projection = maps.at(c);
+                        const auto volume = shadow_caster_volume(view, projection, c, aspect, fov, tile, 720,
+                                                                 {1.5F, true});
+                        const auto basis = glm::transpose(glm::mat3(projection));
+                        const auto dx = glm::normalize(basis[0]) * (4.F / (float(tile) * glm::length(basis[0])));
+                        const auto dy = glm::normalize(basis[1]) * (4.F / (float(tile) * glm::length(basis[1])));
+                        expect(volume.light.w > 0.F, "a valid slice has an active caster volume");
+                        for (float z : {c ? .9F * depths[c] : 0.F, depths[c + 1]})
+                            for (float x : {-1.F, 1.F})
+                                for (float y : {-1.F, 1.F}) {
+                                    const float h = z * (1.04F + 4.F / 720.F) * std::tan(glm::radians(fov) * .5F);
+                                    const glm::vec3 p = inverse * glm::vec4(x * (h * aspect + 1.5F),
+                                                                           y * (h + 1.5F), -z, 1);
+                                    for (float t : {0.F, 5.F, 120.F})
+                                        expect(volume.intersects(p + t * direction + dx * x + dy * y, glm::vec3(0.F)),
+                                               "an offscreen caster reaching a receiver filter tap must survive");
+                                }
+                    }
                 }
                 // Card orientation and relief tracing use the cached projection
                 // even when the per-frame solar direction has advanced.
@@ -1173,6 +1292,65 @@ int main(int argc, char** argv) {
         }
         expect(shadow_receiver_region(reference.front() * inverse, 0, 16.F / 9, 65.F, tile, 1440).area() <
                    std::uint64_t(tile) * tile, "a compact receiver does not restore a whole tile");
+        {
+            auto target = reference;
+            for (auto& matrix : target) matrix[3].x += 0.375F;
+            auto first_tick = target;
+            expect(stage_shadow_clock_update(first_tick, reference, 15U, false, 1.0) &&
+                       first_tick[0] == target[0] && first_tick[1] == reference[1] &&
+                       first_tick[2] == reference[2] && first_tick[3] == target[3],
+                   "the largest slice shares a refresh with the smallest one");
+            for (unsigned change = 0; change < 16; ++change) {
+                auto desired = reference;
+                for (unsigned i = 0; i < 4; ++i)
+                    if (change & (1U << i)) desired[i] = target[i];
+                for (unsigned resident = 0; resident < 16; ++resident) {
+                    auto staged = desired;
+                    const auto pending = stage_shadow_clock_update(staged, reference, resident, false, 1.0);
+                    unsigned delayed = 0;
+                    for (unsigned i = 0; i < 4; ++i) {
+                        if (staged[i] == desired[i]) continue;
+                        expect((resident & (1U << i)) && staged[i] == reference[i],
+                               "an uncovered projection can never be deferred");
+                        ++delayed;
+                    }
+                    const auto expected = std::min(std::max(0, std::popcount(change) - 2),
+                                                   std::popcount(change & resident));
+                    expect(delayed == static_cast<unsigned>(expected) && pending == (delayed != 0),
+                           "all pairs honor cache availability");
+                    auto finish = desired;
+                    expect(!stage_shadow_clock_update(finish, staged, resident, pending, 0.0) &&
+                               finish == desired, "every staged clock tick finishes on the next frame");
+                }
+            }
+            const auto small_move = glm::translate(view, glm::vec3(-.1F, 0, 0));
+            const auto walking_coverage = covered_shadow_cascades(reference, small_move, 16.F / 9, 65.F, tile);
+            auto follow = target;
+            expect(walking_coverage == 15U && stage_shadow_clock_update(follow, reference, walking_coverage, false, 1.0),
+                   "walking inside the cached maps keeps a staged tick");
+            const auto jump_view = glm::translate(view, glm::vec3(-10000.F, 0, 0));
+            expect(!covered_shadow_cascades(reference, jump_view, 16.F / 9, 65.F, tile),
+                   "a camera cut cannot retain a stale footprint");
+            for (const double elapsed : {0.0, 1.0, 2.0}) {
+                auto next_tick = target;
+                expect(!stage_shadow_clock_update(next_tick, first_tick, 15U, true, elapsed) &&
+                           next_tick == target, "pending cascades cannot be deferred again");
+            }
+            for (const double elapsed : {-1.0, 0.0, 2.0, 120.0, std::numeric_limits<double>::infinity()}) {
+                auto jump = target;
+                expect(!stage_shadow_clock_update(jump, reference, 15U, false, elapsed) && jump == target,
+                       "a clock jump must update all affected projections");
+            }
+            auto moving = target;
+            expect(!stage_shadow_clock_update(moving, reference, 0U, false, 1.0) && moving == target,
+                   "uncovered views and cold cache refresh atomically");
+            auto sparse = reference;
+            sparse[1] = target[1];
+            sparse[3] = target[3];
+            const auto all_changed = sparse;
+            expect(!stage_shadow_clock_update(sparse, reference, 15U, false, 1.0) && sparse == all_changed,
+                   "two changed cascades complete in one frame");
+        }
         auto held = reference;
         for (int step = 1; step <= 200; ++step) {
             const auto shifted_view = glm::translate(view, glm::vec3(-0.1F * step, 0, 0));

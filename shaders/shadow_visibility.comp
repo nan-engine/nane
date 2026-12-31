@@ -5,12 +5,32 @@
 
 layout(local_size_x = 128) in;
 
+struct ReceiverSlice { vec4 planes[6]; vec4 light; };
 layout(set = 0, binding = 0, std140) uniform ShadowUniforms {
     vec4 cascadePlanes[24];
     vec4 cascadePixelsPerMeter;
-    uvec4 config; // x: sourceCount, y: groupCount, z: cascadeMask, w: lodEnabled
+    uvec4 config; // x: sourceCount, y: groupCount, z: cascadeMask, w: LOD bit and feedback offset
     vec4 params;  // x: lodPixelError, y: card diameter in shadow texels, z: first shadow range
+    uvec4 work; // group offset/count, source offset/count
+    ReceiverSlice receivers[4];
 } shadowConfig;
+
+// Same ray interval as ShadowCasterVolume. Disabled during static cache fills:
+// the next camera can need receivers outside this frame's visible slice.
+bool reachesReceiver(uint c, vec3 center, vec3 extent) {
+    vec4 light = shadowConfig.receivers[c].light;
+    if (light.w == 0.0) return true;
+    float lo = 0.0, hi = light.w;
+    for (uint p = 0u; p < 6u; ++p) {
+        vec4 plane = shadowConfig.receivers[c].planes[p];
+        float support = dot(plane.xyz, center) + plane.w + dot(abs(plane.xyz), extent);
+        float slope = dot(plane.xyz, light.xyz);
+        if (slope > 0.0) hi = min(hi, support / slope);
+        else if (slope < 0.0) lo = max(lo, support / slope);
+        else if (support < 0.0) return false;
+    }
+    return lo <= hi;
+}
 
 struct Instance {
     vec4 row0, row1, row2, color, material;
@@ -38,12 +58,19 @@ struct ShadowIndexRange { uint first, count, levels; float error; };
 // The optional array follows the active groups, preserving their original stride.
 layout(set = 0, binding = 3, std430) readonly buffer ShadowRanges { ShadowIndexRange shadowRanges[]; };
 
+layout(set = 0, binding = 3, std430) readonly buffer Work { uint workIds[]; };
+uint sourceId(uint item) {
+    return shadowConfig.work.z == 0u ? item : workIds[shadowConfig.work.z + item];
+}
+
 shared uint localCounts[4][kModelLods];
 shared uint reservations[4][kModelLods];
 
 void main() {
     const uint lane = gl_LocalInvocationID.x;
-    const uint id = gl_GlobalInvocationID.x;
+    const uint item = gl_GlobalInvocationID.x;
+    const uint itemCount = shadowConfig.work.w;
+    uint id = 0u;
     const uint sourceCount = shadowConfig.config.x;
     const uint groupCount = shadowConfig.config.y;
     const uint cascadeMask = shadowConfig.config.z;
@@ -54,12 +81,14 @@ void main() {
     barrier();
 
     uint visibleMask = 0u;
+    uint proxyMask = 0u;
     uint groupIndex = 0u;
     uvec4 chosenLod = uvec4(0u);
     uvec4 localOffset = uvec4(0u);
     Group group;
 
-    if (id < sourceCount) {
+    if (item < itemCount) {
+        id = sourceId(item);
         const Instance instance = instances[id];
         const Source source = sources[id];
         const vec4 local = vec4(source.center.xyz, 1.0);
@@ -75,7 +104,7 @@ void main() {
 
         groupIndex = sourceGroup(source);
         group = groups[groupIndex];
-        const bool allowLod = shadowConfig.config.w != 0u && group.range.w == 0u;
+        const bool allowLod = (shadowConfig.config.w & 1u) != 0u && group.range.w == 0u;
 
         for (uint c = 0u; c < 4u; ++c) {
             // Independently select a single caster in the light projection. This
@@ -94,7 +123,7 @@ void main() {
                     break;
                 }
             }
-            if (!inside) {
+            if (!inside || !reachesReceiver(c, center, extent)) {
                 continue;
             }
 
@@ -125,6 +154,7 @@ void main() {
                         uint slot = (c * groupCount + groupIndex) * kModelLods + lod;
                         draws[slot].indexCount = proxy.count;
                         draws[slot].firstIndex = proxy.first;
+                        proxyMask |= 1u << c;
                     }
                 }
                 visibleMask |= (1u << c);
@@ -136,9 +166,9 @@ void main() {
     barrier();
 
     const uint first = gl_WorkGroupID.x * 128u;
-    const uint commonGroup = sourceGroup(sources[first]);
+    const uint commonGroup = sourceGroup(sources[sourceId(first)]);
     const bool homogeneous =
-        commonGroup == sourceGroup(sources[min(first + 127u, sourceCount - 1u)]);
+        commonGroup == sourceGroup(sources[sourceId(min(first + 127u, itemCount - 1u))]);
     if (homogeneous && lane < 4u * kModelLods) {
         const uint c = lane / kModelLods;
         const uint l = lane % kModelLods;
@@ -162,6 +192,13 @@ void main() {
                 : atomicAdd(draws[commandIndex].instanceCount, 1u);
             const uint firstInstance = ((1u + c) * kModelLods + l) * sourceCount + group.range.x;
             indices[firstInstance + dst] = id;
+            uint feedback = shadowConfig.config.w >> 1u;
+            if (feedback != 0u && dst == 0u) {
+                // Each cascade uses six ordinary bits. Its optional skin
+                // proxy has one distinct range and a separate bit.
+                uint bit = (proxyMask & (1u << c)) != 0u ? 4u * kModelLods + c : c * kModelLods + l;
+                atomicOr(indices[feedback + groupIndex], 1u << bit);
+            }
         }
     }
 }

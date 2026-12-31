@@ -1,9 +1,11 @@
 #include "cooked_model_asset.hpp"
+#include "prepared_topology.hpp"
 #include "project_bindings.hpp"
 #include "png_encoder.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
@@ -18,6 +20,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <stdexcept>
 #include <vector>
 
 namespace {
@@ -307,6 +310,57 @@ struct Fixture {
 
 int main() {
     using nane::CookedModelLoadErrorCode;
+
+    // Prepared index levels must not alter source geometry, material
+    // ownership or an authored chain, for either index width on disk.
+    for (const auto vertices : {122U, 65537U}) {
+        nane::CookedModelAsset grid;
+        grid.prebaked_lods = true;
+        grid.generate_lods = false;
+        grid.materials.resize(1);
+        grid.vertices.resize(vertices);
+        const auto offset = vertices - 121;
+        for (unsigned i = 0; i < 121; ++i) {
+            auto& point = grid.vertices[offset + i];
+            point.position = {float(i % 11), float(i / 11), 0.F};
+            point.normal = {0, 0, 1};
+            point.texcoord = {point.position[0] * .1F, point.position[1] * .1F};
+            if (i % 11 < 10 && i < 110) {
+                const unsigned a = offset + i;
+                for (unsigned id : {a, a+1, a+11, a+11, a+1, a+12}) grid.indices.push_back(id);
+            }
+        }
+        auto& part = grid.submeshes.emplace_back();
+        part.index_count = part.lod_count[0] = static_cast<unsigned>(grid.indices.size());
+        part.lod_error.fill(std::numeric_limits<float>::infinity());
+        part.lod_error[0] = 0.F;
+        const auto baked = nane::bake_index_lods(grid, {}, {{0.F,.01F,.02F,.03F,.04F,.05F}, .1F});
+        expect(!baked.empty(), "index-only grid levels");
+        if (baked.size() < 56) continue;
+        auto loaded = grid;
+        expect(nane::apply_index_lods(loaded, baked) && loaded.indices.size() > grid.indices.size() &&
+               std::equal(grid.indices.begin(), grid.indices.end(), loaded.indices.begin()) &&
+               loaded.vertices.size() == grid.vertices.size() &&
+               loaded.submeshes.front().lod_count[1] < part.index_count &&
+               loaded.submeshes.front().lod_error[1] >= .01F,
+               "data-driven levels retain the primary ranges and error floor");
+        expect(!nane::apply_index_lods(loaded, baked), "an existing LOD chain wins");
+        auto edited = grid;
+        edited.vertices.back().position[2] = 5.F;
+        expect(!nane::apply_index_lods(edited, baked) && edited.indices == grid.indices,
+               "a vertex edit invalidates optional index levels");
+        for (int fault = 0; fault < 2; ++fault) {
+            auto invalid = baked;
+            if (fault) invalid.pop_back();
+            else std::fill_n(invalid.begin() + 52, 4, std::uint8_t{}); // Vertex zero belongs to no section.
+            bool caught = false;
+            auto target = grid;
+            try { (void)nane::apply_index_lods(target, invalid); }
+            catch (const std::runtime_error&) { caught = true; }
+            expect(caught && target.indices == grid.indices && !target.submeshes.front().lod_count[1],
+                   "invalid or truncated levels cannot partially replace a mesh");
+        }
+    }
 
     TemporaryDirectory temporary;
     expect(

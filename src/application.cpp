@@ -2172,6 +2172,12 @@ void Application::execute_mcp_command(const McpCommand& command) {
                           {"cluster_groups", renderer_.visibility_statistics().cluster_groups},
                           {"clusters", renderer_.visibility_statistics().clusters},
                           {"cluster_leaves", renderer_.visibility_statistics().cluster_leaves},
+                          {"cluster_input_triangles", renderer_.visibility_statistics().cluster_input_triangles},
+                          {"cluster_triangles", renderer_.visibility_statistics().cluster_triangles},
+                          {"cluster_instances", renderer_.visibility_statistics().cluster_instances},
+                          {"cluster_coarse_draws", renderer_.visibility_statistics().cluster_coarse_draws},
+                          {"cluster_fallbacks", renderer_.visibility_statistics().cluster_fallbacks},
+                          {"cluster_command_bytes", renderer_.visibility_statistics().cluster_command_bytes},
                           {"packet_revision", renderer_.visibility_statistics().packet_revision},
                       }},
                      {"gpu_workload_iterations", renderer_.gpu_workload_iterations()},
@@ -3091,6 +3097,12 @@ void Application::finish_benchmark() {
     result.clusters = visibility.clusters;
     result.cluster_leaves = visibility.cluster_leaves;
     result.cluster_groups = visibility.cluster_groups;
+    result.cluster_input_triangles = visibility.cluster_input_triangles;
+    result.cluster_triangles = visibility.cluster_triangles;
+    result.cluster_instances = visibility.cluster_instances;
+    result.cluster_coarse_draws = visibility.cluster_coarse_draws;
+    result.cluster_fallbacks = visibility.cluster_fallbacks;
+    result.cluster_command_bytes = visibility.cluster_command_bytes;
     result.model_groups = visibility.model_groups;
     result.frustum_culling = options_.frustum_culling;
     result.occlusion_culling = options_.occlusion_culling;

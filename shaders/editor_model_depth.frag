@@ -36,7 +36,7 @@ void main()
         recordDepthMip(0u,coverageLod.x,textureQueryLevels(materialBaseColorTexture));
         uint finer=uint(clamp(ceil(-coverageLod.y),0.0,14.0));
         uint id=uint(feedbackRecord.traceSlot);
-        if (finer>0u && id<4096u && !gl_HelperInvocation)
+        if (finer>0u && id<feedbackSlots() && !gl_HelperInvocation)
             atomicOr(sampledMips[id*5u],1u<<(15u+finer));
 #endif
         if (!materialKeepsAlpha(material.coverage, alpha)) discard;

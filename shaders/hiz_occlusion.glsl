@@ -44,11 +44,20 @@ bool occludedBounds(vec3 center, vec3 extent, mat4 projection, vec4 params, vec2
     uvec2 mip0Size=max(uvec2(1u),uvec2(params.xy));
     uint maxMip=uint(params.z);
     vec2 span=max((high-low)*vec2(mip0Size),vec2(1e-6));
+#ifdef NANE_HIZ_CAMERA
+    // A box spanning three texel widths can touch four texels per axis.
+    // Test the whole rectangle at that finer level so gaps outside a
+    // facade are less likely to retain geometry behind it.
+    const uint maxDelta=3u;
+    uint mip=uint(clamp(ceil(log2(max(span.x,span.y)/float(maxDelta))),0.0,float(maxMip)));
+#else
+    const uint maxDelta=1u;
     uint mip=uint(clamp(ceil(log2(max(span.x,span.y))),0.0,float(maxMip)));
+#endif
     uvec2 mipSize=max(uvec2(1u),mip0Size>>mip);
     uvec2 first=uvec2(floor(low*vec2(mipSize)));
     uvec2 last=min(uvec2(floor(high*vec2(mipSize))),mipSize-1u);
-    while (any(greaterThan(last-first,uvec2(1u))) && mip<maxMip) {
+    while (any(greaterThan(last-first,uvec2(maxDelta))) && mip<maxMip) {
         ++mip;
         mipSize=max(uvec2(1u),mip0Size>>mip);
         first=uvec2(floor(low*vec2(mipSize)));

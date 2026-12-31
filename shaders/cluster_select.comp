@@ -5,11 +5,6 @@
 #include "lod_fade.glsl"
 layout(local_size_x = 64) in;
 
-#ifdef NANE_CLUSTER_SHADOW
-layout(set=0,binding=0,std140) uniform View {
-    vec4 planes[24], pixels, unusedConfig, params;
-} view;
-#else
 layout(set=0,binding=0,std140) uniform View {
     mat4 vp, hizVp;
     vec4 planes[6], cameraPixels, guardError, hizParams;
@@ -20,106 +15,160 @@ layout(set=0,binding=7) uniform sampler2D hizPyramid;
 #define NANE_HIZ_INTERVAL
 #define NANE_HIZ_VIEW view
 #include "hiz_occlusion.glsl"
-#endif
-struct Instance { vec4 row0, row1, row2, material[6]; };
+struct Instance { vec4 row0, row1, row2, material[3], previous0, previous1, previous2; };
 struct Draw { uint count, instances, first; int vertex; uint base; };
-struct Node { vec4 centerError, extent; uint first, count, end, leaves; };
+// The root uses parent for the exclusive end. Other nodes point to the
+// nearest drawable ancestor, or the root if no such ancestor exists.
+struct Node { vec4 centerError, extent; uint first, count, parent, leaves; };
 layout(set=0,binding=1,std430) readonly buffer Instances { Instance instances[]; };
 layout(set=0,binding=2,std430) readonly buffer Sources { Source sources[]; };
-layout(set=0,binding=4,std430) buffer Visible { uint counters[kVisibilityCounters]; uint indices[]; };
+layout(set=0,binding=4,std430) readonly buffer Visible { uint counters[kVisibilityCounters]; uint indices[]; };
 layout(set=0,binding=5,std430) readonly buffer ObjectDraws { Draw draws[]; };
 layout(set=1,binding=0,std430) readonly buffer Hierarchy { Node nodes[]; };
-layout(set=1,binding=1,std430) readonly buffer Groups { uvec4 groups[]; };
+layout(set=1,binding=1,std430) readonly buffer Tasks { uvec4 tasks[]; };
 layout(set=1,binding=2,std430) buffer Cut { uint words[]; };
-layout(push_constant) uniform Parameters { uint sources, groups, cascade; float errorPixels; } config;
+layout(push_constant) uniform Parameters { uint first, tasks, header; float errorPixels; } config;
 
-void main() {
-    // Split a balanced binary hierarchy at up to three branch
-    // points. Each lane then walks a disjoint contiguous subtree.
-    uint width = config.cascade >> 2u;
-    uint lane = gl_GlobalInvocationID.x & (width - 1u);
-    uint id = gl_GlobalInvocationID.x >> findLSB(width);
-    uint cascade = config.cascade & 3u;
-    if (id >= config.sources) return;
-    uint group = sourceGroup(sources[id]);
-    uvec4 range = groups[group];
-    if (range.x == 0xffffffffu) return;
-    uint ordinal = id - range.y;
-    Draw coarse = draws[(cascade * config.groups + group) * kModelLods];
-    if (ordinal >= coarse.instances) return;
-    if (range.w == 0u) {
-        if (lane != 0u) return;
-#ifndef NANE_CLUSTER_SHADOW
-        atomicAdd(words[config.groups], 1u);
-        atomicAdd(words[config.groups+1u], 1u);
-#endif
-        return; // A one-leaf material is already a single instanced cluster draw.
+void emitDraw(uvec4 task, Draw cmd) {
+    uint slot = atomicAdd(words[task.z], 1u);
+    uint capacity = nodes[task.x].leaves + kModelLods - 1u;
+    // Guard both the direct range and the count consumed by batch compaction.
+    if (slot >= capacity) {
+        atomicMin(words[task.z], capacity);
+        return;
     }
-    uint slot = coarse.base + ordinal;
-    uint sourceId = lodSource(indices[slot]);
-    Instance instance = instances[sourceId];
-    float scale = lodTransformScale(instance.row0.xyz, instance.row1.xyz, instance.row2.xyz) * sourceDetail(sources[sourceId]);
-    uint selected = 0u, leaves = 0u, triangles = 0u;
-    uint end = nodes[range.x].end;
-    for (uint i = range.x; i < end;) {
-        Node n = nodes[i];
-        vec4 local = vec4(n.centerError.xyz, 1);
-        vec3 center = vec3(dot(instance.row0, local), dot(instance.row1, local), dot(instance.row2, local));
-        vec3 extent = vec3(dot(abs(instance.row0.xyz), n.extent.xyz), dot(abs(instance.row1.xyz), n.extent.xyz),
-                           dot(abs(instance.row2.xyz), n.extent.xyz));
-        bool outside = false;
-#ifndef NANE_CLUSTER_SHADOW
-        if (view.flags.y != 0u)
-#endif
+    uint dst = config.header + 5u * (task.w + slot);
+    words[dst] = cmd.count;
+    words[dst+1u] = cmd.instances;
+    words[dst+2u] = cmd.first;
+    words[dst+3u] = uint(cmd.vertex);
+    words[dst+4u] = cmd.base;
+}
+
+void worldBox(Node n, Instance inst, out vec3 center, out vec3 extent) {
+    vec4 p = vec4(n.centerError.xyz, 1.0);
+    center = vec3(dot(inst.row0, p), dot(inst.row1, p), dot(inst.row2, p));
+    extent = vec3(dot(abs(inst.row0.xyz), n.extent.xyz), dot(abs(inst.row1.xyz), n.extent.xyz),
+                  dot(abs(inst.row2.xyz), n.extent.xyz));
+}
+
+// Same conservative off-axis projection as mesh LOD. A parent's box encloses
+// its children and its accumulated error is monotone. Testing the nearest
+// proxy parent is sufficient to choose exactly one node along each path.
+float allowedError(vec3 center, vec3 extent, float scale) {
+    vec4 clip = view.vp * vec4(center, 1.0);
+    vec4 radius = abs(view.vp[0]) * extent.x + abs(view.vp[1]) * extent.y + abs(view.vp[2]) * extent.z;
+    float distance = max(0.0, clip.w - radius.w);
+    vec2 guard = view.guardError.xy;
+    vec2 edge = (abs(clip.xy) + radius.xy) / (guard * (1.0 - guard));
+    float pixels = view.cameraPixels.w + max(edge.x, edge.y) / max(distance, 1e-6);
+    return config.errorPixels * distance / max(scale * pixels, 1e-6);
+}
+
+bool rejected(Instance inst, vec3 center, vec3 extent) {
+    if (view.flags.y != 0u) {
         for (uint p = 0u; p < 6u; ++p) {
-            vec4 plane = view.planes[6u * cascade + p];
-            if (dot(plane.xyz, center) + plane.w + dot(abs(plane.xyz), extent) < -1e-4) { outside = true; break; }
+            vec4 plane = view.planes[p];
+            if (dot(plane.xyz, center) + plane.w + dot(abs(plane.xyz), extent) < -1e-4) return true;
         }
-#ifndef NANE_CLUSTER_SHADOW
-        // Source motion invalidates the previous projection. Never cull
-        // the shadow cut or displaced meshes using the camera pyramid.
-        if (!outside && width == 1u && i != range.x && (view.flags.z & 2u) != 0u &&
-            instance.row0 == instance.material[3] && instance.row1 == instance.material[4] &&
-            instance.row2 == instance.material[5])
-            outside = occludedBounds(center,extent,view.hizVp,view.hizParams,view.guardError.xy);
-#endif
-        if (outside) { i = n.end; continue; }
-        bool leaf = n.leaves == 1u;
-        bool accept = leaf;
-        if (!leaf && config.errorPixels > 0.0 && n.count != 0u) {
-#ifdef NANE_CLUSTER_SHADOW
-            accept = n.centerError.w * scale * view.pixels[cascade] <= config.errorPixels;
-#else
-            vec4 rowW = vec4(view.vp[0].w, view.vp[1].w, view.vp[2].w, view.vp[3].w);
-            float depth = dot(rowW, vec4(center, 1)) - dot(abs(rowW.xyz), extent);
-            accept = depth > 0.0 && n.centerError.w * scale * view.cameraPixels.w <= config.errorPixels * depth;
-#endif
-        }
-        if (!accept) {
-            ++i;
-            if (width > 1u) {
-                width >>= 1u;
-                if ((lane & width) != 0u) i = nodes[i].end;
-                end = nodes[i].end;
-            }
-            continue;
-        }
-        if (width > 1u && (lane % width) != 0u) break;
-        uint dst = config.groups + 2u + 5u * (range.z + atomicAdd(words[group], 1u));
-        words[dst] = n.count;
-        words[dst+1u] = 1u;
-        words[dst+2u] = n.first;
-        words[dst+3u] = uint(coarse.vertex);
-        words[dst+4u] = slot;
-        ++selected;
-        leaves += leaf ? 1u : 0u;
-        triangles += n.count / 3u;
-        i = n.end;
     }
-#ifndef NANE_CLUSTER_SHADOW
-    // Replace the outer visibility pass's LOD0 triangle estimate with the actual cut.
-    atomicAdd(counters[3], triangles - (lane == 0u ? coarse.count / 3u : 0u));
-    atomicAdd(words[config.groups], selected);
-    atomicAdd(words[config.groups+1u], leaves);
-#endif
+    bool valid = (view.flags.z & 8u) != 0u ||
+        (inst.row0 == inst.previous0 && inst.row1 == inst.previous1 && inst.row2 == inst.previous2);
+    return valid && (view.flags.z & 2u) != 0u &&
+           occludedBounds(center, extent, view.hizVp, view.hizParams, view.guardError.xy);
+}
+
+void emitNode(uvec4 task, Draw fine, Node n) {
+    emitDraw(task, Draw(n.count, fine.instances, n.first, fine.vertex, fine.base));
+    atomicAdd(words[config.tasks], 1u);
+    if (n.leaves == 1u) atomicAdd(words[config.tasks+1u], 1u);
+    atomicAdd(words[config.tasks+3u], (n.count / 3u) * fine.instances);
+}
+
+shared uint groupError;
+void main() {
+    uint tile = config.first + gl_WorkGroupID.x;
+    uint lane = gl_LocalInvocationID.x;
+    uvec4 task = tasks[tile];
+    uint base = task.y * kModelLods;
+    Draw fine = draws[base];
+    if (tile == task.z && lane < kModelLods) {
+        // Leave fades and the coarse ladder in the original compact instance
+        // stream. A disabled LOD setting uses the exact original index order.
+        if (lane > 0u || config.errorPixels == 0.0) {
+            Draw other = draws[base + lane];
+            if (other.instances != 0u && other.count != 0u) {
+                emitDraw(task, other);
+                atomicAdd(words[config.tasks+5u], 1u);
+            }
+        } else if (fine.instances != 0u) {
+            atomicAdd(words[config.tasks+2u], (fine.count / 3u) * fine.instances);
+            atomicAdd(words[config.tasks+4u], fine.instances);
+        }
+    }
+    if (fine.instances == 0u || config.errorPixels == 0.0) return;
+
+    uint id = task.x + (tile - task.z) * gl_WorkGroupSize.x + lane;
+    Node root = nodes[task.x];
+    vec3 center, extent;
+    if (fine.instances > 1u) {
+        // The most demanding visible member controls the shared cut.
+        // Reusing the same firstInstance and instanceCount avoids allocating
+        // per-instance command ranges, even for dense repeated assets.
+        // Reduce once per group, never once per tile per instance.
+        if (tile != task.z) return;
+        if (lane == 0u) groupError = 0x7f800000u;
+        barrier();
+        float permitted = uintBitsToFloat(0x7f800000u);
+        for (uint i = lane; i < fine.instances; i += gl_WorkGroupSize.x) {
+            uint source = lodSource(indices[fine.base+i]);
+            Instance inst = instances[source];
+            worldBox(root, inst, center, extent);
+            float scale = lodTransformScale(inst.row0.xyz, inst.row1.xyz, inst.row2.xyz) * sourceDetail(sources[source]);
+            permitted = min(permitted, allowedError(center, extent, scale));
+        }
+        if (lane < fine.instances) atomicMin(groupError, floatBitsToUint(permitted));
+        barrier();
+        float budget = uintBitsToFloat(groupError);
+        if (budget <= 0.0) {
+            // A member touches the near plane. Keep one contiguous indexed draw.
+            if (lane == 0u) {
+                emitDraw(task, fine);
+                atomicAdd(words[config.tasks+3u], (fine.count / 3u) * fine.instances);
+            }
+            return;
+        }
+        if (root.count != 0u && root.centerError.w <= budget) {
+            if (lane == 0u) emitNode(task, fine, root);
+            return;
+        }
+        for (; id < root.parent; id += gl_WorkGroupSize.x) {
+            Node n = nodes[id];
+            if (n.count == 0u || n.centerError.w > budget) continue;
+            Node parent = nodes[n.parent];
+            if (parent.count != 0u && parent.centerError.w <= budget) continue;
+            emitNode(task, fine, n);
+        }
+        return;
+    }
+    if (id >= root.parent) return;
+    Node n = nodes[id];
+    if (n.count == 0u) return;
+    uint source = lodSource(indices[fine.base]);
+    Instance inst = instances[source];
+    float scale = lodTransformScale(inst.row0.xyz, inst.row1.xyz, inst.row2.xyz) * sourceDetail(sources[source]);
+    worldBox(n, inst, center, extent);
+    if (n.leaves != 1u) {
+        float budget = allowedError(center, extent, scale);
+        if (budget <= 0.0 || n.centerError.w > budget) return;
+    }
+    if (id != task.x) {
+        Node parent = nodes[n.parent];
+        vec3 p, e;
+        worldBox(parent, inst, p, e);
+        float budget = allowedError(p, e, scale);
+        if (parent.count != 0u && budget > 0.0 && parent.centerError.w <= budget) return;
+    }
+    if (rejected(inst, center, extent)) return;
+    emitNode(task, fine, n);
 }

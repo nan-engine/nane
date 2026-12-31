@@ -873,12 +873,16 @@ BuildSummary cook(const fs::path& root,const ProjectManifest& manifest,const Sou
         e.kind="meta"; e.derived=key; e.dependencies=std::move(deps);
         writer.add(name,std::move(e),Json::to_msgpack(Json::parse(data)));
     };
+    // Projects publishing a selected set of trees own those typed records.
+    // A model reimport must not replace them with an automatic all-section bake.
+    const bool cook_clusters = manifest.cluster_lod && manifest.cluster_lod_auto_bake;
     for (const auto& [name,input]:inputs) {
         if (!name.ends_with(".naneasset.json")) continue;
         const auto skin=name+".bound.naneskin";
         const bool skinned=std::ranges::any_of(input.refs,[](const auto& dep){return dep.ends_with(".naneskin");});
-        const auto key=derived(inputs,name)^(skinned ? asset_key("bound/1") : 0ULL)^asset_key("topology/3+collision/1")^(std::uint64_t(manifest.mesh_shaders)<<1)^std::uint64_t(manifest.cluster_lod);
-        const auto sidecar=name+(manifest.cluster_lod?".nanecluster":".nanemeshlets");
+        const auto recipe = cook_clusters ? "topology/5+collision/1" : "topology/4+collision/1";
+        const auto key=derived(inputs,name)^(skinned ? asset_key("bound/1") : 0ULL)^asset_key(recipe)^(std::uint64_t(manifest.mesh_shaders)<<1)^std::uint64_t(cook_clusters);
+        const auto sidecar=name+(cook_clusters?".nanecluster":".nanemeshlets");
         const auto collision=name+".nanecollision";
         const bool need_bounds=defer_models && !skinned && plan.contains("model_levels") &&
             plan.at("model_levels").contains(name) && plan.at("model_levels").at(name)==0;
@@ -898,7 +902,7 @@ BuildSummary cook(const fs::path& root,const ProjectManifest& manifest,const Sou
             if (previous->lookup(sidecar)) index.assets.emplace(sidecar,previous->index().assets.at(sidecar));
             continue;
         }
-        auto baked=prepare_model(root/"assets",name,document(input.path),manifest.cluster_lod,manifest.mesh_shaders);
+        auto baked=prepare_model(root/"assets",name,document(input.path),cook_clusters,manifest.mesh_shaders);
         ContentEntry proxy;
         proxy.kind="collision";
         proxy.derived=key;
@@ -906,7 +910,7 @@ BuildSummary cook(const fs::path& root,const ProjectManifest& manifest,const Sou
         writer.add(collision,std::move(proxy),std::move(baked.collision));
         if (!baked.topology.empty()) {
             ContentEntry topology;
-            topology.kind=manifest.cluster_lod?"clusters":"meshlets";
+            topology.kind=cook_clusters?"clusters":"meshlets";
             topology.derived=key;
             writer.add(sidecar,std::move(topology),std::move(baked.topology));
         }
@@ -968,7 +972,8 @@ BuildSummary cook(const fs::path& root,const ProjectManifest& manifest,const Sou
             name.ends_with(".nanedlg.json") || name=="config/bindings.json" ||
             (name.ends_with(".json") && (name.starts_with("dialogues/") || name.starts_with("localization/")))));
         const bool include_file=structured || extra.contains(name) || name.ends_with(".naneskin") || name.ends_with(".naneanim") ||
-            name.ends_with(".nanemorph") || name.ends_with(".spv") || name.starts_with("config/") ||
+            name.ends_with(".nanemorph") || name.ends_with(".nanelod") || name.ends_with(".nanecluster") ||
+            name.ends_with(".spv") || name.starts_with("config/") ||
             name.ends_with(".naneaudio.json") || name.ends_with(".nanecue.json") || name.ends_with(".nanefont.json") ||
             name.ends_with(".naneseq.json") || name.ends_with(".nanebt.json") || name.ends_with(".nanenav.json") ||
             name.ends_with(".naneloc.json") || name.ends_with(".nanedlg.json") || name.starts_with("localization/") ||
@@ -1007,6 +1012,8 @@ BuildSummary cook(const fs::path& root,const ProjectManifest& manifest,const Sou
                                : static_cast<std::uint64_t>(info.duration_seconds*48000.0+1.0)*2*sizeof(float);
             } else if (name.ends_with(".nanemesh")) e.kind="mesh";
             else if (name.ends_with(".naneskin")) e.kind="skin";
+            else if (name.ends_with(".nanelod")) e.kind="lod_indices";
+            else if (name.ends_with(".nanecluster")) e.kind="clusters";
         }
         writer.add(name,std::move(e),std::move(data));
     }
@@ -1234,13 +1241,26 @@ bool import_assets(const fs::path& project,const fs::path& staging_assets,
         const auto inspection=inspect_project_directory(root);
         check(inspection.state==ProjectDiskState::ready && inspection.manifest.storage==StorageMode::dev,
               "Import requires a writable binary project");
+        Strings index_levels, cluster_trees;
         {
             AuthoringReads read_staged;
             const auto inputs=inventory(work);
+            for (const auto& item : inputs) {
+                if (item.first.ends_with(".nanelod")) index_levels.push_back(item.first);
+                if (item.first.ends_with(".nanecluster")) cluster_trees.push_back(item.first);
+            }
             cook(work,inspection.manifest,inputs,true,true);
         }
         const auto incoming=AssetVfs::open(work,true);
         incoming->verify();
+        for (const auto& key : index_levels) {
+            const auto* level = incoming->lookup(key);
+            check(level && level->kind == "lod_indices" && level->size, "Missing prepared index levels: " + key);
+        }
+        for (const auto& key : cluster_trees) {
+            const auto* tree = incoming->lookup(key);
+            check(tree && tree->kind == "clusters" && tree->size, "Missing prepared cluster tree: " + key);
+        }
         check(!incoming->index().assets.empty(),"No supported assets in import");
         WriterLock lock(root,".nane/work/ddc.lock");
         const auto view=AssetVfs::open(root,true);

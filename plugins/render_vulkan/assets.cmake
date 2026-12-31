@@ -6,6 +6,7 @@ set(NANE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 file(GLOB NANE_RETIRED_SHADERS LIST_DIRECTORIES false
     "${NANE_RUNTIME_OUTPUT_DIRECTORY}/shaders/editor_model_tess*.spv"
     "${NANE_RUNTIME_OUTPUT_DIRECTORY}/shaders/*_rt.frag.spv"
+    "${NANE_RUNTIME_OUTPUT_DIRECTORY}/shaders/cluster_select_shadow.comp.spv"
     "${NANE_RUNTIME_OUTPUT_DIRECTORY}/shaders/voxel_light_rt.comp.spv")
 if(NANE_RETIRED_SHADERS)
     file(REMOVE ${NANE_RETIRED_SHADERS})

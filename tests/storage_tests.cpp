@@ -727,9 +727,12 @@ void binary_authoring() {
             "usage":"data","color_space":"linear","storage":"rgba8","independent_channels":true,
             "dimensions":[8,4],"source":"textures/tile.rgba8"})";
         std::ofstream(stage/"surface/textures/tile.rgba8",std::ios::binary)<<std::string(128,'\x80');
+        std::ofstream(stage/"surface/panel.naneasset.json.nanelod",std::ios::binary)<<"index levels";
         require(publish_binary_package(project,stage,{material_path,{},format_scene_uuid(generate_scene_uuid())},error),error);
     }
     const auto verify_detail=[&](const fs::path& base,const AssetVfs& view) {
+        const auto* levels=view.lookup("surface/panel.naneasset.json.nanelod");
+        require(levels && levels->kind=="lod_indices" && levels->size==12, "Missing prepared LOD payload");
         const auto& material=view.index().assets.at(material_path);
         const auto& texture=view.index().assets.at(detail_path);
         require(material.kind=="meta" && std::ranges::find(material.dependencies,detail_path)!=material.dependencies.end() &&

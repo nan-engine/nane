@@ -1554,8 +1554,10 @@ bool ship_project(
             }
             return true;
         };
-        const auto stream=shaders/"stream_mips";
-        if (pack_v2 && std::filesystem::exists(stream/"editor_model_depth.frag.spv")) {
+        const std::string feedback_family = "stream_mips/slots";
+        const auto stream = shaders / feedback_family;
+        const bool stream_mips = pack_v2 && std::filesystem::exists(stream/"editor_model_depth.frag.spv");
+        if (stream_mips) {
             // Explicitly compiled for this project. Include only matching runtime
             // fragment stages, never the build directory or arbitrary includes.
             std::vector<std::string> variants;
@@ -1566,11 +1568,17 @@ bool ship_project(
                     stage=="spom_visibility.frag.spv" || stage=="spom_point.frag.spv"))
                     variants.push_back(stage);
             }
-            if (!copy_shaders("stream_mips",variants)) return false;
+            if (!copy_shaders(feedback_family,variants)) return false;
         }
         if (!copy_shaders(manifest.ocean_shader, ocean_shader_files) ||
             !copy_shaders(manifest.surface_shader, surface_shader_files)) return false;
         if (!manifest.surface_shader.empty()) {
+            for (const auto stage : surface_batch_shader_files) {
+                if (!std::filesystem::exists(shaders / manifest.surface_shader / stage)) continue;
+                if (!copy_shaders(manifest.surface_shader, std::array{stage})) return false;
+                if (stream_mips && std::filesystem::exists(stream / stage) &&
+                    !copy_shaders(feedback_family, std::array{stage})) return false;
+            }
             for (const auto stage : {snow_work_shader,surface_topology_shader}) {
                 if (std::filesystem::exists(inspection.assets_directory / "shaders" / manifest.surface_shader / stage) &&
                     !copy_shaders(manifest.surface_shader, std::array{stage})) return false;

@@ -326,6 +326,8 @@ if(TARGET nane::render)
     add_test(NAME nane_renderer_froxel_tests COMMAND nane_renderer_skinning_tests)
     add_test(NAME nane_static_morph_tests COMMAND nane_renderer_skinning_tests --static-morph)
     add_test(NAME nane_object_lod_gpu COMMAND nane_renderer_skinning_tests --object-lod)
+    add_test(NAME nane_hybrid_lod COMMAND nane_renderer_skinning_tests --hybrid-lod)
+    set_tests_properties(nane_hybrid_lod PROPERTIES SKIP_RETURN_CODE 77 RESOURCE_LOCK renderer_skinning_fixture)
     add_test(NAME nane_object_lod_cpu COMMAND nane_renderer_skinning_tests --object-lod cpu)
     set_tests_properties(nane_renderer_froxel_tests PROPERTIES ENVIRONMENT "NANE_FROXEL_VOLUMES=1")
     set_tests_properties(nane_renderer_skinning_tests nane_renderer_froxel_tests nane_static_morph_tests
@@ -449,6 +451,13 @@ if(WIN32 AND TARGET nane_editor)
             set_tests_properties(nane_editor_tone_mappers PROPERTIES TIMEOUT 180)
             find_program(NANE_TEST_SPIRV_OPT spirv-opt HINTS "$ENV{VULKAN_SDK}/Bin")
             if(NANE_TEST_SPIRV_OPT)
+                if(TARGET nane_renderer_skinning_tests)
+                    add_test(NAME nane_surface_batches COMMAND "${Python3_EXECUTABLE}" -B
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/surface_batches.py"
+                        "$<TARGET_FILE:nane_renderer_skinning_tests>")
+                    set_tests_properties(nane_surface_batches PROPERTIES TIMEOUT 300
+                        RESOURCE_LOCK renderer_skinning_fixture SKIP_RETURN_CODE 77)
+                endif()
                 add_test(NAME nane_editor_material_programs COMMAND "${Python3_EXECUTABLE}" -B
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/editor_material_programs.py"
                     "${CMAKE_CURRENT_SOURCE_DIR}" "$<TARGET_FILE:nane_editor>")

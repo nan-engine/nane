@@ -14713,15 +14713,17 @@ void EditorUi::build_performance(
                             to_token(renderer.depth_prepass_actual()).data());
     }
     const bool clustered = renderer.cluster_lod_enabled();
-    if (ImGui::BeginCombo("Geometry LOD", clustered ? "Cluster LOD (CLOD)" : "Mesh LOD")) {
+    if (ImGui::BeginCombo("Geometry LOD", clustered ? "Hybrid cluster LOD" : "Mesh LOD")) {
         if (ImGui::Selectable("Mesh LOD", !clustered) && clustered && renderer.set_cluster_lod(false))
             workspace_.toggles("Renderer.ClusterLOD") = false;
         ImGui::BeginDisabled(!renderer.cluster_lod_supported());
-        if (ImGui::Selectable("Cluster LOD (CLOD)", clustered) && !clustered && renderer.set_cluster_lod(true))
+        if (ImGui::Selectable("Hybrid cluster LOD", clustered) && !clustered && renderer.set_cluster_lod(true))
             workspace_.toggles("Renderer.ClusterLOD") = true;
         ImGui::EndDisabled();
-        if (!renderer.cluster_lod_supported() && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-            ImGui::SetTooltip("Cluster LOD requires GPU visibility and indirect draw count.");
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort))
+            ImGui::SetTooltip("%s", renderer.cluster_lod_supported()
+                ? "Use clusters on prepared LOD 0 sections. Distant instances and shadows keep their mesh levels."
+                : "Requires GPU visibility, indirect draw count and storage buffer support.");
         ImGui::EndCombo();
     }
     auto lod_settings = renderer.visibility_settings();
@@ -14808,7 +14810,7 @@ void EditorUi::build_performance(
     ImGui::SetItemTooltip("Projected model diameter. Higher values switch to impostors closer to the camera.");
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!renderer.cluster_lod_enabled());
-    ImGui::TextUnformatted("CLOD polygon reduction with distance");
+    ImGui::TextUnformatted("Cluster screen error");
     ImGui::SetNextItemWidth(-FLT_MIN);
     if (ImGui::SliderFloat("##polygon_reduction_distance", &lod_settings.cluster_error_pixels,
                            min_lod_error_pixels, max_lod_error_pixels, "%.1f px", ImGuiSliderFlags_AlwaysClamp)) {
@@ -14821,7 +14823,7 @@ void EditorUi::build_performance(
         scene.mark_content_changed();
     }
     if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled | ImGuiHoveredFlags_DelayShort))
-        ImGui::SetTooltip("Cluster LOD only. Higher values allow coarser clusters at the same distance.");
+        ImGui::SetTooltip("Higher values simplify close meshes more. The ordinary LOD thresholds stay unchanged.");
     ImGui::EndDisabled();
     ImGui::EndDisabled();
     if (ImGui::BeginCombo("Model LOD fade", to_token(renderer.lod_fade_pattern()).data())) {

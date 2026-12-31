@@ -123,6 +123,9 @@ struct BatchMaterial {
     vec3 emissiveFactor;
     float normalXYEncoding;
     float runtimeEmission;
+#ifdef NANE_PROJECT_SURFACE
+    float surfaceLayer;
+#endif
 #ifdef NANE_PROJECT_MATERIALS
     float programId;
     float programParameter;
@@ -131,12 +134,14 @@ struct BatchMaterial {
 layout(set=3,binding=5,std430) readonly buffer MaterialRecords { vec4 records[]; };
 BatchMaterial batchMaterial() {
     uint base = materialSlot >> 8u;
-#ifdef NANE_PROJECT_MATERIALS
-    return BatchMaterial(records[base].rgb,records[base].w,records[base+5u].x,
-                         records[base+5u].z,records[base+5u].w);
-#else
-    return BatchMaterial(records[base].rgb,records[base].w,records[base+5u].x);
+    return BatchMaterial(records[base].rgb,records[base].w,records[base+5u].x
+#ifdef NANE_PROJECT_SURFACE
+                         ,records[base+5u].y
 #endif
+#ifdef NANE_PROJECT_MATERIALS
+                         ,records[base+5u].z,records[base+5u].w
+#endif
+    );
 }
 #define materialEmission batchMaterial()
 #define NANE_DETAIL_RESPONSE records[(materialSlot >> 8u) + 3u].xy

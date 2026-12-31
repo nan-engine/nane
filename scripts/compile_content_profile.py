@@ -35,7 +35,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("game", type=Path)
     parser.add_argument("--stream", action="store_true",
-                        help="Build the optional runtime demand variants under assets/shaders/stream_mips")
+                        help="Build the optional runtime demand variants under assets/shaders/stream_mips/slots")
     parser.add_argument("--surface-source", type=Path, help="Project directory containing project_surface.glsl")
     options = parser.parse_args()
     root = options.game.resolve(strict=True)
@@ -48,12 +48,19 @@ def main():
     if not source.is_dir():
         source = shared / "spv"
     folder_name = "assets/shaders/stream_mips" if options.stream else ".nane/cache/profile"
+    # Dynamic feedback records use the descriptor range in each frame.
+    # Keep these shaders separate from binaries with fixed slot addresses.
+    folder_name += "/slots"
     output = local(root, folder_name)
     output.mkdir(parents=True, exist_ok=True)
     stages = {file.name: False for file in source.glob("*.frag.spv") if PROGRAM_STAGE.fullmatch(file.name)}
     if surface:
         folder = local(root, "assets/shaders/" + surface)
         stages.update({file.name: True for file in folder.glob("*.frag.spv") if PROGRAM_STAGE.fullmatch(file.name)})
+        # Old caches contain stock batch shaders even for a custom surface.
+        # Keep its own variants distinct so the renderer never substitutes those.
+        stages.update({file.name: True for file in folder.glob("surface_batch_*.frag.spv")
+                       if PROGRAM_STAGE.fullmatch(file.name.removeprefix("surface_"))})
 
     depth = {"spom_depth.frag.spv": ("spom_depth.frag", []),
              "spom_shadow.frag.spv": ("spom_depth.frag", ["-DNANE_SPOM_SHADOW=1"]),

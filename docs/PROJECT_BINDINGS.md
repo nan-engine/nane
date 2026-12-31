@@ -176,6 +176,35 @@ The compiler records the sorted program numbers in `programs` and the stage over
 
 Projects that own a `surface_shader` family or individual model stages must integrate the hook in their own compiler. Load `script = runpy.run_path(str(sdk / "scripts/compile_project_shaders.py"))`, read `slots = script["material_slots"](project)` and call `script["material_header"](project, scratch, slots)` with existing source files and a temporary include directory. Pass `-DNANE_PROJECT_MATERIALS=1` and include the temporary, project shader and SDK shader directories for every applicable model fragment variant. Publish `list(slots)` as `programs` alongside the validated binaries. The generic `--materials` command refuses to replace custom model stages.
 
+### Static batches with a project surface
+
+The Vulkan renderer compacts compatible opaque draws from the same vertex and index buffers. Both initial and streamed meshes share buffer ranges. The mesh keeps its own bounds, LOD choices, transforms and material records. A package can use the original surface shader for groups with one material binding. Opaque depth and eligible sun casters can also use the indirect path independently of the color shader.
+
+The compute pass uses three storage buffers. It requires GPU visibility, counted multi-draw indirect and indirect first instance. Mesh mode and cluster LOD currently use separate paths. The renderer checks the actual scene, lighting and material descriptor counts before adding the material table. Groups with common maps use the table without texture arrays. Mixed texture sets additionally require nonuniform indexing and partially bound descriptors. Each descriptor page addresses 256 material bindings. The renderer can allocate multiple pages. A page boundary only changes the descriptor set used for the next packet.
+
+For different material records, compile the optional `surface_batch_shader_files` in [surface_shader.hpp](../src/surface_shader.hpp) alongside the regular family in `assets/shaders/<surface_shader>/`. Keep the same project includes, defines and material programs as the corresponding ordinary stage. The `surface_batch_shared_` templates use one set of textures and fetch each material's parameters separately. The `surface_batch_` templates also select textures per material. Both receive the original `surface_layer`, including zero. The SDK supplies the batch vertex stages.
+
+The SDK's `material_recipe(filename)` returns the fragment template and flags for each companion, including AA, depth and subsurface variants. Remove `-DNANE_PROJECT_MATERIALS=1` when the project has no material programs. Rebuild any mip feedback variants with the same surface source. Ship validates and copies the available binaries. A missing companion keeps the original draws for that pass when no compatible alternative exists. A sparse replacement of an ordinary model stage needs its corresponding batch replacement to use mixed materials.
+
+Leave `NANE_STATIC_BATCHES` unset for the default selection. This can group depth while retaining direct color bindings when the material lookup adds more work than it saves. Diagnostic settings apply before renderer initialization.
+
+| Setting | Effect |
+|---|---|
+| `0` | Disable camera and sun compaction |
+| `geometry` | Allow geometry compaction and single-binding color packets |
+| `shared` | Also allow material records with shared texture maps |
+| `1` | Force all compatible packets, including mixed texture pages when supported |
+
+The values `mesh_shader_stats().static_groups` and `static_batches` count input groups and submissions across camera passes. The same group can contribute to both depth and color. The `sun_visibility` object in `debug.get_metrics` reports the full sun input, the last work list and cumulative compact update and batch counters. Compare counter deltas across a capture.
+
+The native test `nane_surface_batches` compares project surfaces with direct rendering, including a moving camera and a caster that starts moving. The optional `nane_renderer_skinning_tests.exe --dense-batches` and `--material-pages` fixtures exercise dense geometry and texture pages. To test mip feedback, pass a prepared project assets directory after `--material-pages`.
+
+### Content feedback and additional geometry levels
+
+Run `python -B scripts/compile_content_profile.py <game-root> --surface-source <glsl-directory>` against the corresponding shader family. Omit the surface argument for a project without a custom surface. Diagnostic binaries live in `.nane/cache/profile/slots`. Add `--stream` for runtime variants in `assets/shaders/stream_mips/slots`. Rebuild these variants together with the ordinary project shaders. Each frame exposes five texture channels per resident material and three surface channels. LOD feedback uses one word per camera group and one per group across the four sun cascades. The CPU consumes the masks after the frame fence.
+
+Projects can generate additional index ranges with `bake_index_lods` and their own `IndexLodPolicy` from [prepared_topology.hpp](../src/prepared_topology.hpp). Append `.nanelod` to the full model asset key, for example `models/bridge.naneasset.json.nanelod`. Publish the binary as a typed `lod_indices` entry through the project asset store. The loader validates the base mesh and section layout before applying the ranges. The base vertices, collision data, original index range and source asset remain intact. An authored LOD chain takes precedence. Verify the loaded result with `apply_index_lods` before publication.
+
 ## Project tone mappers
 
 Put each curve in one project file such as `shaders/tone_mappers/soft.glsl`. The basename uses one to 55 lowercase ASCII letters, digits, underscores or hyphens. Each file declares a single entry function.

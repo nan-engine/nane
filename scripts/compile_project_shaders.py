@@ -222,12 +222,16 @@ def material_header(project, folder, slots, create=()):
 
 
 def material_recipe(key):
-    prefix, stem, pass_name, sss = PROGRAM_STAGE.fullmatch(key).groups()
+    surface_batch = key.startswith("surface_batch_")
+    prefix, stem, pass_name, sss = PROGRAM_STAGE.fullmatch(
+        key.removeprefix("surface_") if surface_batch else key).groups()
     flags = ["NANE_PROJECT_MATERIALS"]
-    if prefix in ("batch", "batch_shared"):
+    if surface_batch:
+        stem = "surface_" + prefix + "_" + stem
+    elif prefix in ("batch", "batch_shared"):
         flags.append("NANE_STATIC_BATCH")
-    if prefix == "batch_shared":
-        flags.append("NANE_SHARED_MAPS")
+        if prefix == "batch_shared":
+            flags.append("NANE_SHARED_MAPS")
     if prefix == "mesh":
         flags.append("NANE_MESH_FRAGMENT")
     if prefix in ("spom", "resolve_spom"):

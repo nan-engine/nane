@@ -62,4 +62,34 @@ inline constexpr std::array<std::string_view, 53> surface_shader_files{
     "spom_editor_model_transparent_sss.frag.spv",
     "spom_editor_model_wboit.frag.spv",
 };
+
+// Optional companions of the opaque model stages. The distinct prefix keeps
+// legacy stock batch binaries (including mip feedback caches) out of this family.
+// A surface without companions can still combine draws with one descriptor set.
+inline constexpr std::array<std::string_view, 24> surface_batch_shader_files{
+    "surface_batch_editor_model.frag.spv",
+    "surface_batch_editor_model_sss.frag.spv",
+    "surface_batch_editor_model_equal.frag.spv",
+    "surface_batch_editor_model_equal_sss.frag.spv",
+    "surface_batch_editor_model_opaque.frag.spv",
+    "surface_batch_editor_model_opaque_sss.frag.spv",
+    "surface_batch_editor_model_aa.frag.spv",
+    "surface_batch_editor_model_aa_sss.frag.spv",
+    "surface_batch_editor_model_aa_equal.frag.spv",
+    "surface_batch_editor_model_aa_equal_sss.frag.spv",
+    "surface_batch_editor_model_aa_opaque.frag.spv",
+    "surface_batch_editor_model_aa_opaque_sss.frag.spv",
+    "surface_batch_shared_editor_model.frag.spv",
+    "surface_batch_shared_editor_model_sss.frag.spv",
+    "surface_batch_shared_editor_model_equal.frag.spv",
+    "surface_batch_shared_editor_model_equal_sss.frag.spv",
+    "surface_batch_shared_editor_model_opaque.frag.spv",
+    "surface_batch_shared_editor_model_opaque_sss.frag.spv",
+    "surface_batch_shared_editor_model_aa.frag.spv",
+    "surface_batch_shared_editor_model_aa_sss.frag.spv",
+    "surface_batch_shared_editor_model_aa_equal.frag.spv",
+    "surface_batch_shared_editor_model_aa_equal_sss.frag.spv",
+    "surface_batch_shared_editor_model_aa_opaque.frag.spv",
+    "surface_batch_shared_editor_model_aa_opaque_sss.frag.spv",
+};
 } // namespace nane

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vulkan_common.hpp"
+#include "device_object.hpp"
 
 #include <SDL3/SDL.h>
 #include <vk_mem_alloc.h>
@@ -35,6 +36,10 @@ public:
     void initialize(SDL_Window* window, bool validation_requested, bool request_mesh_shaders = false);
     void shutdown() noexcept;
 
+    // The submission owner creates textures. Their descriptors borrow
+    // immutable samplers owned by this device until the last frame retires.
+    [[nodiscard]] VkSampler sampler(const VkSamplerCreateInfo& info);
+
     [[nodiscard]] VkInstance instance() const noexcept { return instance_; }
     [[nodiscard]] VkPhysicalDevice physical_device() const noexcept { return physical_device_; }
     [[nodiscard]] VkDevice device() const noexcept { return device_; }
@@ -45,6 +50,9 @@ public:
     [[nodiscard]] VkQueue compute_queue() const noexcept { return compute_queue_; }
     [[nodiscard]] bool compute_low_priority() const noexcept { return compute_low_priority_; }
     [[nodiscard]] VmaAllocator allocator() const noexcept { return allocator_; }
+    // Sample at upload boundaries only. A query may enter the driver.
+    [[nodiscard]] VkDeviceSize local_upload_headroom() const noexcept;
+    [[nodiscard]] VkDeviceSize max_buffer_bytes() const noexcept { return max_buffer_bytes_; }
     [[nodiscard]] const QueueFamilySelection& queue_families() const noexcept {
         return queue_families_;
     }
@@ -101,6 +109,13 @@ public:
     }
 
 private:
+  struct Sampler {
+      VkSamplerCreateInfo info;
+      DeviceObject<VkSampler> handle;
+  };
+  std::vector<Sampler> samplers_;
+  VkDeviceSize max_buffer_bytes_{};
+  bool memory_budget_ = false;
   bool mip_feedback_ = false;
   bool indirect_first_instance_ = false;
   bool mesh_shaders_enabled_ = false;

@@ -1,4 +1,5 @@
 #include "packed_model_vertex.hpp"
+#include "model_upload_space.hpp"
 #include <array>
 #include <bit>
 #include <cstdio>
@@ -17,6 +18,36 @@ float decode(std::uint32_t bits, unsigned shift) {
 }
 
 int main() {
+    using nane::model_heap_headroom;
+    using nane::model_upload_space;
+    expect(model_heap_headroom(1000, 910, 800, 670) == 220 &&
+           model_heap_headroom(1000, 300, 800, 670) == 330 &&
+           model_heap_headroom(700, 910, 800, 670) == 0 &&
+           model_heap_headroom(1000, UINT64_MAX, 0, UINT64_MAX) == 0,
+           "heap headroom counts live allocations and external use without wrapping");
+    const auto full = model_upload_space(0, {112, 24}, 112, 24, 0);
+    expect(full && full->append && full->charge == 0 && full->extra_indices == 0,
+           "a full cache can fill a prepaid page without a second charge");
+    const auto partial = model_upload_space(12, {224, 80}, 112, 24, 8);
+    expect(partial && partial->append && partial->charge == 8 && partial->extra_indices == 56,
+           "only unshared storage consumes heap budget on append");
+    expect(!model_upload_space(7, {224, 80}, 112, 24, 8) &&
+           !model_upload_space(135, {111, 1000}, 112, 24, 0) &&
+           !model_upload_space(135, {1000, 23}, 112, 24, 0) &&
+           !model_upload_space(UINT64_MAX, {}, UINT64_MAX, 1, 0),
+           "partial pages cannot cover missing indices or vertices");
+    const auto page = model_upload_space(160, {112, 20}, 112, 24, 8);
+    expect(page && !page->append && page->charge == 144 && page->extra_indices == 16,
+           "a fresh page accounts for every byte exactly once");
+    constexpr std::uint64_t gib = 1ULL << 30;
+    auto available = model_heap_headroom(8*gib, 4*gib, 3*gib, 3*gib);
+    for (unsigned i = 0; i < 16; ++i) {
+        const auto next = model_upload_space(available, {}, gib/8, gib/8, 0);
+        expect(next.has_value(), "separate uploads can exceed two GiB on a larger heap");
+        available -= next->charge;
+    }
+    expect(available == 0 && !model_upload_space(available, {}, 112, 24, 0),
+           "the actual headroom still bounds new allocations");
     expect(nane::parse_model_vertex_format("auto") == nane::ModelVertexFormat::automatic &&
            nane::parse_model_vertex_format("float") == nane::ModelVertexFormat::float32 &&
            nane::parse_model_vertex_format("packed") == nane::ModelVertexFormat::packed &&

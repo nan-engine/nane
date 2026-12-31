@@ -18,7 +18,7 @@
 #endif
 #ifdef NANE_STATIC_BATCH
 layout(set=3,binding=6,std430) readonly buffer StaticLookup {
-    uvec4 entries[256], batches[128];
+    uvec4 offsets;
     uint materials[];
 };
 layout(location=3) flat out uint materialSlot;

@@ -35,6 +35,8 @@ public:
     GraphicsPipeline* wireframe{};
     GraphicsPipeline* visibility_resolve{};
     GraphicsPipeline* opaque{};
+    GraphicsPipeline* positions{};
+    bool position_only = false;
     GraphicsPipeline* standard{};
     GraphicsPipeline* skin{};
     GraphicsPipeline* covered_standard{};

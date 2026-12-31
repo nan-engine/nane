@@ -39,6 +39,7 @@ struct SpotAssetBucket {
     std::uint32_t cmd_base = 0U;
     std::uint32_t max_cmds = 0U;
     Bounds static_bounds{};
+    VkDeviceSize vertex_base{}, index_base{};
 };
 
 // A frame fence protects each slot's sampled 2D depth atlas, draw history, and GPU cull buffers.
@@ -82,7 +83,7 @@ struct SpotShadowFrame {
 struct SpotShadowPipeline {
     VkFormat depth_format = VK_FORMAT_UNDEFINED;
     bool depth_linear = false;
-    DeviceObject<VkSampler> cmp_sampler;
+    VkSampler cmp_sampler{}; // observer, VulkanContext owns the sampler
     DeviceObject<VkDescriptorSetLayout> depth_set_layout;
     DeviceObject<VkDescriptorPool> depth_descriptor_pool;
     DeviceObject<VkPipelineLayout> depth_layout;
@@ -148,6 +149,7 @@ struct SpotShadowPipeline {
         Bounds bounds;
         std::int32_t offset;
         unsigned source;
+        VkDeviceSize vertex_base, index_base;
     };
     struct DynamicLayerDraw {
         std::uint32_t draw_pos;

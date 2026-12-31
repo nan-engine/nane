@@ -45,7 +45,7 @@ void VulkanRenderer::DetailQueue::shutdown() noexcept {
 void VulkanRenderer::stop_detail() noexcept {
     detail_.shutdown();
     material_views_.clear();
-    detail_by_record_.clear();
+    for (auto& texture : editor_texture_assets_) texture.consumers.clear();
     pending_detail_.clear();
 }
 
@@ -92,48 +92,46 @@ void VulkanRenderer::prepare_tail_binding(VkDescriptorSet& set,const std::array<
 }
 
 void VulkanRenderer::publish_detail() {
-    bool changed=false;
-    for (auto& views:material_views_) {
-        if (!views.tail || std::ranges::find(views.textures,detail_.index)==views.textures.end()) continue;
-        const bool partial=std::ranges::any_of(views.textures,[this](unsigned i) {
-            return i!=UINT32_MAX && editor_texture_assets_[i].tail.get() && editor_texture_assets_[i].first_mip;
+    bool changed_coverage = false;
+    for (const auto use : editor_texture_assets_[detail_.index].consumers) {
+        auto& material = material_slots_[use.slot];
+        if (material.detail == UINT32_MAX) continue;
+        auto& views = material_views_[material.detail];
+        if (!views.tail) continue;
+        views.pending_bindings |= use.bindings;
+        const bool partial = std::ranges::any_of(views.textures,[this](unsigned i) {
+            return i != UINT32_MAX && editor_texture_assets_[i].tail.get() && editor_texture_assets_[i].first_mip;
         });
         if (partial && !profile_mips_) continue;
-        auto next=views.full;
+        auto next = views.full;
         if (partial) {
-            views.cursor=(views.cursor+1)%max_frames_in_flight;
-            next=views.versions[views.cursor];
+            views.cursor = (views.cursor + 1U) % max_frames_in_flight;
+            next = views.versions[views.cursor];
             bind_resident(views,next);
         }
-        const auto update=[&views,next](auto& part) {
-            if (part.material_descriptor_set==views.tail) part.material_descriptor_set=next;
-        };
-        for (auto& model:editor_model_assets_) for (auto& part:model.submeshes) update(part);
-        for (auto& draw:editor_model_draws_) update(draw);
-        for (auto& draw:visible_model_draws_) update(draw);
-        views.tail=partial ? next : VK_NULL_HANDLE;
-        changed=true;
+        material.active = next;
+        views.tail = partial ? next : VK_NULL_HANDLE;
+        mark_batch_textures(material);
+        changed_coverage |= (views.pending_bindings & material.shadow_bindings) != 0;
+        views.pending_bindings = 0;
     }
-    if (changed) {
-        for (auto& frame:frames_) frame.visibility.batch_revision=~gpu_scene_revision_;
+    if (changed_coverage) {
+        // A finer cutout or displacement can uncover a previously hidden
+        // surface without any camera, transform or scene revision change.
+        hiz_valid_ = false;
+        static_shadow_valid_ = static_shadow_clean_live_mask_ = peer_clean_mask_ = 0;
+        shadow_dirty_ = true;
+        point_shadow_valid_.fill(false);
         ++caster_revision_;
     }
 }
 
 void VulkanRenderer::demand_material(const EditorModelSubmesh& part,const EditorModelDraw& draw,bool compacted) {
-    const auto slot=part.material_record*sizeof(glm::vec4)/editor_material_emissive_stride_;
-    if (profile_mips_ && slot < mip_feedback_slots) return;
-    if (slot>=detail_by_record_.size() || detail_by_record_[slot]==UINT32_MAX) return;
-    auto& views=material_views_[detail_by_record_[slot]];
+    const auto slot = part.material_slot;
+    if (profile_mips_) return;
+    if (slot >= material_slots_.size() || material_slots_[slot].detail == UINT32_MAX) return;
+    auto& views = material_views_[material_slots_[slot].detail];
     if (!views.tail) return;
-    if (profile_mips_) {
-        // Existing shaders only write feedback for the first mip_feedback_slots.
-        // A visible draw beyond that range still needs its full mip chain.
-        for (auto index : views.textures)
-            if (index != UINT32_MAX && editor_texture_assets_[index].first_mip)
-                editor_texture_assets_[index].request_full_detail = true;
-        return;
-    }
     // Compare projected coverage to the measured entry frame. A small camera
     // sway must not turn every visible mip tail into a request for level zero.
     const auto extent=swapchain_.extent();
@@ -195,8 +193,7 @@ void VulkanRenderer::pump_detail() {
         // Required/visible SDK requests outrank speculative refinement.
         auto next=std::ranges::find_if(pending_detail_,[this](unsigned index) {
             const auto& request=editor_texture_assets_[index].deferred.metadata->detail;
-            return editor_texture_assets_[index].request_full_detail ||
-                   (request && request->load(std::memory_order_relaxed));
+            return request && request->load(std::memory_order_relaxed);
         });
         const bool explicit_request=next!=pending_detail_.end();
         if (!explicit_request) {

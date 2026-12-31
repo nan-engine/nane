@@ -3,23 +3,38 @@
 // Keeping order stable protects equal-depth coverage at coplanar seams.
 layout(local_size_x=64) in;
 struct Draw { uint count, instances, first; int vertex; uint base; };
-layout(set=0,binding=6,std430) readonly buffer StaticLookup { uvec4 entries[256], batches[128]; };
+layout(set=0,binding=6,std430) readonly buffer StaticLookup { uvec4 records[]; };
 layout(set=0,binding=7,std430) readonly buffer Visibility { Draw draws[]; };
-layout(set=0,binding=8,std430) writeonly buffer Packed { uint counts[128]; Draw result[]; };
+layout(set=0,binding=8,std430) writeonly buffer Packed { uint packed[]; };
+layout(set=0,binding=9,std430) readonly buffer Cut { uint words[]; };
+layout(push_constant) uniform Compact {
+    uint header, inputStride, outputWords, tileMask;
+} pc;
 shared uint prefix[64];
 void main() {
-    uint group = gl_WorkGroupID.x;
-    uvec4 batch = batches[group];
+    uint group = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    // Record offsets for draw sources, packets and the word count of the
+    // indirect counter array. Materials keep their existing vertex-stage ABI.
+    uint tile = gl_WorkGroupID.z;
+    if ((pc.tileMask & (1u << tile)) == 0u) return;
+    uvec4 offsets = records[pc.header];
+    if (group >= offsets.z) return;
+    uvec4 batch = records[offsets.y + group];
     uint lane = gl_LocalInvocationIndex;
-    uvec4 entry = lane < batch.y ? entries[batch.x+lane] : uvec4(0);
+    uvec4 entry = lane < batch.y ? records[offsets.x + batch.x + lane] : uvec4(0);
+    const uint absent = 0xffffffffu;
+    bool camera = pc.inputStride == 0u;
+    bool variable = camera && lane < batch.y && entry.w != absent;
     uint mask = 0u;
-    if (lane < batch.y) {
+    if (!variable && lane < batch.y && entry.x != absent) {
+        entry.x += tile * pc.inputStride;
         for (uint j=0; j<6; ++j) {
             Draw src = draws[entry.x+j];
             if (src.count != 0u && src.instances != 0u) mask |= 1u << j;
         }
     }
-    uint sum = bitCount(mask);
+    uint count = variable ? words[entry.w] : uint(bitCount(mask));
+    uint sum = count;
     prefix[lane] = sum;
     barrier();
     for (uint delta=1u; delta<64u; delta*=2u) {
@@ -29,13 +44,39 @@ void main() {
         prefix[lane] = sum;
         barrier();
     }
-    if (lane == 63u) counts[group] = sum;
-    uint dst = batch.x*6u + sum - bitCount(mask);
+    uint base = tile * pc.outputWords;
+    if (lane == 63u) packed[base + group] = sum;
+    uint first = camera ? batch.z : batch.w;
+    uint outputBase = base + offsets.z + 5u * first;
+    uint dst = outputBase + 5u * (sum - count);
     while (mask != 0u) {
         Draw src = draws[entry.x + findLSB(mask)];
-        src.first += entry.y;
-        src.vertex += int(entry.z);
-        result[dst++] = src;
+        packed[dst++] = src.count;
+        packed[dst++] = src.instances;
+        packed[dst++] = src.first + entry.y;
+        packed[dst++] = uint(src.vertex) + entry.z;
+        packed[dst++] = src.base;
         mask &= mask-1u;
+    }
+
+    // The prefix includes each visible cut at the original material's position.
+    // Cooperate on long runs instead of copying hundreds of draws on one lane.
+    if (camera && batch.w < batch.y) {
+        barrier();
+        for (uint j = batch.w; j < batch.y; ++j) {
+            uvec4 member = records[offsets.x + batch.x + j];
+            if (member.w == absent) continue;
+            uint begin = j == 0u ? 0u : prefix[j-1u];
+            uint length = prefix[j] - begin;
+            for (uint i = lane; i < length; i += gl_WorkGroupSize.x) {
+                uint src = member.x + i * 5u;
+                uint outIndex = outputBase + (begin+i) * 5u;
+                packed[outIndex] = words[src];
+                packed[outIndex+1u] = words[src+1u];
+                packed[outIndex+2u] = words[src+2u] + member.y;
+                packed[outIndex+3u] = words[src+3u] + member.z;
+                packed[outIndex+4u] = words[src+4u];
+            }
+        }
     }
 }

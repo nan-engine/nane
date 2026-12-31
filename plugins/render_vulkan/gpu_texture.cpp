@@ -416,8 +416,6 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
         .magFilter = filter,
         .minFilter = filter,
         // Nearest mipmap mode is used by integer/Hi-Z pyramids.
-
-
         .mipmapMode = (mip_levels > 1U && linear_mipmaps) ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST,
         .addressModeU = address_mode,
         .addressModeV = address_mode,
@@ -432,19 +430,11 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
         .borderColor = border_color,
         .unnormalizedCoordinates = VK_FALSE,
     };
-    if (samples == VK_SAMPLE_COUNT_1_BIT) {
-        const VkResult sampler_result = vkCreateSampler(
-            context.device(), &sampler_info, nullptr, &sampler_);
-        if (sampler_result != VK_SUCCESS) {
-            destroy();
-            check_vk(sampler_result, "vkCreateSampler", __FILE__, __LINE__);
-        }
-    }
+    if (samples == VK_SAMPLE_COUNT_1_BIT) sampler_ = context.sampler(sampler_info);
 
     if (!debug_name.empty()) {
         const std::string image_name(debug_name);
         const std::string view_name = image_name + " view";
-        const std::string sampler_name = image_name + " sampler";
         context.set_debug_name(
             VK_OBJECT_TYPE_IMAGE,
             handle_value(image_),
@@ -453,12 +443,6 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
             VK_OBJECT_TYPE_IMAGE_VIEW,
             handle_value(view_),
             view_name.c_str());
-        if (sampler_ != VK_NULL_HANDLE) {
-            context.set_debug_name(
-                VK_OBJECT_TYPE_SAMPLER,
-                handle_value(sampler_),
-                sampler_name.c_str());
-        }
         vmaSetAllocationName(
             context.allocator(), allocation_, image_name.c_str());
     }
@@ -466,9 +450,6 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
 
 void GpuTexture::destroy() noexcept {
     if (context_ != nullptr) {
-        if (sampler_ != VK_NULL_HANDLE) {
-            vkDestroySampler(context_->device(), sampler_, nullptr);
-        }
         if (view_ != VK_NULL_HANDLE) {
             vkDestroyImageView(context_->device(), view_, nullptr);
         }

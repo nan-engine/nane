@@ -189,6 +189,12 @@ static_assert(sizeof(GiTriangle) == 48);
 struct LightingStatistics {
     std::uint64_t shadow_passes = 0, shadow_tiles = 0;
     std::uint32_t last_shadow_mask = 0;
+    // Work submitted to the sun visibility pass, before GPU rejection.
+    // The last non-empty update remains available on a cached frame.
+    std::uint32_t shadow_scene_groups = 0, shadow_scene_sources = 0;
+    std::uint32_t shadow_work_groups = 0, shadow_work_sources = 0;
+    std::uint64_t shadow_compact_updates = 0;
+    std::uint64_t shadow_batch_calls = 0, shadow_batch_groups = 0;
     std::uint64_t geometry_updates = 0, radiance_updates = 0;
     std::uint64_t cloud_density_bakes = 0, cloud_shadow_bakes = 0;
     std::uint32_t ready_cascades = 0;

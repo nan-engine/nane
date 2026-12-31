@@ -1,4 +1,5 @@
 #include "cluster_lod.hpp"
+#include "asset_preparation.hpp"
 #include "model_lod.hpp"
 #include <meshoptimizer.h>
 #include <glm/common.hpp>
@@ -12,7 +13,13 @@
 namespace nane {
 namespace {
 constexpr unsigned leaf_triangles = 384;
-constexpr std::size_t maximum_index_bytes = 512ULL << 20;
+// The transfer arena is shared by the base mesh and its optional hierarchy.
+std::size_t free_geometry_bytes(const CookedModelAsset& model) noexcept {
+    constexpr auto capacity = maximum_prepared_asset_bytes - 512U;
+    if (model.vertices.size() > capacity / sizeof(CookedModelVertex)) return 0;
+    const auto bytes = capacity - model.vertices.size() * sizeof(CookedModelVertex);
+    return model.indices.size() <= bytes / sizeof(unsigned) ? bytes - model.indices.size() * sizeof(unsigned) : 0;
+}
 
 struct Builder {
     CookedModelAsset& model;
@@ -67,7 +74,9 @@ struct Builder {
             retained[p] = 0;
         }
         const auto& vertex = model.vertices.front();
-        constexpr std::array opaque_weights{.01F, .01F, .01F, .05F, .05F};
+        // A shallow ridge can carry a sharp specular highlight. Penalize
+        // normal changes alongside position before accumulating node error.
+        constexpr std::array opaque_weights{.1F, .1F, .1F, .05F, .05F};
         constexpr std::array cutout_weights{.03F, .03F, .03F, .5F, .5F};
         const auto& weights = foliage ? cutout_weights : opaque_weights;
         float step_error = 0;
@@ -91,14 +100,16 @@ struct Builder {
         }
         if (count == 0 || count >= input.size() || !std::isfinite(step_error)) return input;
         proxy.resize(count);
-        if (count > maximum_index_bytes / sizeof(unsigned) - model.indices.size())
-            throw std::length_error("Cluster LOD index budget exceeded");
+        if (count > free_geometry_bytes(model) / sizeof(unsigned) ||
+            !std::isfinite(node.center_error.w + step_error)) return input;
         node.first_index = static_cast<unsigned>(model.indices.size());
         node.index_count = static_cast<unsigned>(count);
         node.center_error.w += step_error;
         model.indices.insert(model.indices.end(), proxy.begin(), proxy.end());
         if (crown_material) {
-            const auto budget = std::min(input.size() - count - 1, maximum_index_bytes / sizeof(unsigned) - model.indices.size());
+            // A cutout interior needs at most one new vertex per index.
+            const auto budget = std::min(input.size() - count - 1,
+                free_geometry_bytes(model) / (sizeof(CookedModelVertex) + sizeof(unsigned)));
             const float crown_error = append_cluster_crown(model, *crown_material, opacity,
                 std::span{model.indices}.subspan(std::size_t{first} * 3, std::size_t{triangles} * 3),
                 lo, hi, budget, count);
@@ -111,61 +122,101 @@ struct Builder {
 };
 } // namespace
 
-ClusterLodForest prepare_cluster_lod(CookedModelAsset& model, const std::filesystem::path& asset_root) {
-    ClusterLodForest forest(model.submeshes.size());
-    if (model.vertices.empty() || model.is_skinned()) throw std::invalid_argument("Cluster LOD requires static geometry");
-    std::vector<unsigned> base;
-    for (auto& part : model.submeshes) {
-        if (!part.index_count || part.index_count % 3 || part.first_index > model.indices.size() ||
-            part.index_count > model.indices.size() - part.first_index ||
-            part.index_count > maximum_index_bytes / sizeof(unsigned) - base.size())
+bool cluster_lod_surface(const CookedModelMaterial& m) noexcept {
+    return !m.tessellation.enabled() && !m.morph.flags && m.factors.model != MaterialModel::gpu_grass &&
+           m.factors.model != MaterialModel::strand_hair && !(m.coverage & material_coverage_transparent_mask);
+}
+
+ClusterLodForest prepare_cluster_lod(CookedModelAsset& model, const std::filesystem::path& asset_root,
+                                     ClusterLodBuild policy) {
+    if (model.vertices.empty() || model.is_skinned() || model.tressfx.present()) return {};
+    if (model.indices.size() > UINT32_MAX || model.indices.size() % 3 || model.vertices.size() > UINT32_MAX)
+        throw std::invalid_argument("Invalid cluster LOD geometry");
+
+    // Unselected sections still lock coincident seams. No other material may
+    // simplify a shared boundary out from under an ordinary indexed draw.
+    std::vector<unsigned> first(model.submeshes.size(), UINT32_MAX);
+    const auto original = model.indices.size();
+    const auto capacity = original + free_geometry_bytes(model) / sizeof(unsigned);
+    auto next = original;
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        const auto& part = model.submeshes[i];
+        if (part.index_count % 3 || part.first_index % 3 || part.first_index > original ||
+            part.index_count > original - part.first_index || part.material_index >= model.materials.size())
             throw std::invalid_argument("Invalid cluster LOD base range");
-        const auto start = static_cast<unsigned>(base.size());
-        const auto indices = std::span{model.indices}.subspan(part.first_index, part.index_count);
-        base.insert(base.end(), indices.begin(), indices.end());
-        part.first_index = start;
-        part.lod_first = {start};
-        part.lod_count = {static_cast<unsigned>(indices.size())};
-        part.lod_error.fill(std::numeric_limits<float>::infinity());
-        part.lod_error[0] = 0;
+        const auto& m = model.materials[part.material_index];
+        if (part.index_count / 3 <= leaf_triangles || part.index_count / 3 < policy.minimum_triangles ||
+            !cluster_lod_surface(m) || (!policy.include_masked && (m.coverage & material_coverage_alpha_mask_bit)))
+            continue;
+        if (part.index_count > capacity - next) continue;
+        first[i] = static_cast<unsigned>(next);
+        next += part.index_count;
     }
-    model.indices = std::move(base);
-    optimize_model_geometry(model);
+    if (next == original) return {};
+    model.indices.resize(next);
     const auto& v = model.vertices.front();
     std::vector<unsigned> position(model.vertices.size());
     meshopt_generatePositionRemap(position.data(), v.position.data(), position.size(), sizeof(v));
     std::vector<unsigned> first_use(position.size(), UINT32_MAX), last_use(position.size());
-    for (const auto& part : model.submeshes) {
+    for (std::size_t i = 0; i < first.size(); ++i) {
+        const auto& part = model.submeshes[i];
         auto indices = std::span{model.indices}.subspan(part.first_index, part.index_count);
-        if (indices.size() > std::size_t{leaf_triangles} * 3)
-            meshopt_spatialSortTriangles(indices.data(), indices.data(), indices.size(),
+        if (std::ranges::any_of(indices, [&](auto index) { return index >= position.size(); }))
+            throw std::invalid_argument("Invalid cluster LOD vertex");
+        if (first[i] != UINT32_MAX) {
+            auto leaves = std::span{model.indices}.subspan(first[i], part.index_count);
+            meshopt_spatialSortTriangles(leaves.data(), indices.data(), indices.size(),
                                          v.position.data(), position.size(), sizeof(v));
-        for (std::size_t i = 0; i < indices.size(); ++i) {
-            const auto p = position[indices[i]];
-            const auto tri = static_cast<unsigned>((part.first_index + i) / 3);
+            indices = leaves;
+        }
+        const auto start = first[i] == UINT32_MAX ? part.first_index : first[i];
+        for (std::size_t j = 0; j < indices.size(); ++j) {
+            const auto p = position[indices[j]];
+            const auto tri = static_cast<unsigned>((start + j) / 3);
             first_use[p] = std::min(first_use[p], tri);
-            last_use[p] = tri;
+            last_use[p] = std::max(last_use[p], tri);
         }
     }
+
+    ClusterLodForest forest(model.submeshes.size());
     std::vector<unsigned char> locks(position.size()), retained(position.size());
     for (std::size_t i = 0; i < forest.size(); ++i) {
+        if (first[i] == UINT32_MAX) continue;
         const auto& part = model.submeshes[i];
-        const auto coverage = part.material_index < model.materials.size() ? model.materials[part.material_index].coverage : 0;
+        const auto& material = model.materials[part.material_index];
+        const auto coverage = material.coverage;
         const bool masked = (coverage & material_coverage_alpha_mask_bit) != 0;
-        const auto* crown = masked && part.index_count > std::size_t{leaf_triangles} * 3 &&
-            (model.vegetation || is_vegetation_material(model.materials[part.material_index].factors))
-            ? &model.materials[part.material_index] : nullptr;
+        const auto* crown = masked && (model.vegetation || is_vegetation_material(material.factors))
+            ? &material : nullptr;
         const auto opacity = crown ? load_foliage_opacity(*crown, asset_root) : std::nullopt;
         Builder builder{model, position, first_use, last_use, locks, retained, forest[i],
                         (coverage & material_landscape_detail_bit) != 0, masked, crown, opacity};
-        builder.build(static_cast<unsigned>(part.first_index / 3), static_cast<unsigned>(part.index_count / 3));
-        if (part.material_index < model.materials.size()) {
-            const auto& wind = model.materials[part.material_index].grass_wind;
-            if (wind.enabled) for (auto& node : forest[i]) {
-                node.extent.x += wind.bend;
-                node.extent.z += wind.bend;
-            }
+        builder.build(first[i] / 3, static_cast<unsigned>(part.index_count / 3));
+        const auto& wind = material.grass_wind;
+        if (wind.enabled) for (auto& node : forest[i]) {
+            node.extent.x += wind.bend;
+            node.extent.z += wind.bend;
         }
+    }
+
+    // Sorting by position can evict shared vertices. Optimize each emitted run
+    // independently, with scratch space proportional to its own vertex set.
+    std::vector<unsigned> local(model.vertices.size(), UINT32_MAX), ids, compact;
+    for (const auto& tree : forest) for (const auto& node : tree) {
+        if (!node.index_count || model.vertices.size() != position.size()) continue;
+        auto run = std::span{model.indices}.subspan(node.first_index, node.index_count);
+        ids.clear();
+        compact.clear();
+        for (auto index : run) {
+            if (local[index] == UINT32_MAX) {
+                local[index] = static_cast<unsigned>(ids.size());
+                ids.push_back(index);
+            }
+            compact.push_back(local[index]);
+        }
+        meshopt_optimizeVertexCache(run.data(), compact.data(), compact.size(), ids.size());
+        for (auto& index : run) index = ids[index];
+        for (auto index : ids) local[index] = UINT32_MAX;
     }
     return forest;
 }

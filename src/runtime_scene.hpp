@@ -97,5 +97,7 @@ struct VisibilityStatistics {
     std::uint32_t impostors = 0, impostor_triangles = 0;
     std::uint64_t impostor_atlas_bytes = 0;
     std::uint32_t clusters = 0, cluster_leaves = 0, model_groups = 0, cluster_groups = 0;
+    std::uint32_t cluster_input_triangles{}, cluster_triangles{}, cluster_instances{}, cluster_coarse_draws{};
+    std::uint32_t cluster_fallbacks{}, cluster_command_bytes{};
 };
 } // namespace nane

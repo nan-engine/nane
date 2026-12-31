@@ -1,4 +1,4 @@
-param([switch]$ModelGeometryOnly, [switch]$SsilvbOnly, [switch]$VoxelGiOnly, [switch]$LightVolumeOnly, [switch]$SpotShadowOnly, [switch]$ClusterLightsOnly, [switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly, [switch]$DisplayOnly, [switch]$SurfaceGridOnly, [switch]$GameUiOnly, [switch]$SunShadowOnly)
+param([switch]$ClusterLodOnly, [switch]$ModelGeometryOnly, [switch]$SsilvbOnly, [switch]$VoxelGiOnly, [switch]$LightVolumeOnly, [switch]$SpotShadowOnly, [switch]$ClusterLightsOnly, [switch]$SpomOnly, [switch]$TressFxOnly, [switch]$ModelOnly, [switch]$WeatherOnly, [switch]$DisplayOnly, [switch]$SurfaceGridOnly, [switch]$GameUiOnly, [switch]$SunShadowOnly)
 $ErrorActionPreference = "Stop"
 
 $rendererRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -37,7 +37,7 @@ $spirvOpt = Resolve-VulkanTool "spirv-opt.exe" -AllowMissing
 $spirvVal = Resolve-VulkanTool "spirv-val.exe" -AllowMissing
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 
-if (!$SunShadowOnly -and !$ModelGeometryOnly -and !$VoxelGiOnly -and !$SsilvbOnly -and !$LightVolumeOnly -and !$SpotShadowOnly -and !$ClusterLightsOnly -and !$SpomOnly -and !$ModelOnly -and !$WeatherOnly -and !$DisplayOnly -and !$SurfaceGridOnly -and !$GameUiOnly) {
+if (!$ClusterLodOnly -and !$SunShadowOnly -and !$ModelGeometryOnly -and !$VoxelGiOnly -and !$SsilvbOnly -and !$LightVolumeOnly -and !$SpotShadowOnly -and !$ClusterLightsOnly -and !$SpomOnly -and !$ModelOnly -and !$WeatherOnly -and !$DisplayOnly -and !$SurfaceGridOnly -and !$GameUiOnly) {
     $dxc = Resolve-VulkanTool "dxc.exe"
     $tressfx = Join-Path $outputRoot 'tressfx.comp.spv'
     # DXC's Vulkan 1.2 target emits SPIR-V 1.5 as required by the engine.
@@ -56,8 +56,10 @@ function Compile-Shader {
         [string[]]$ExtraArguments = @()
     )
 
-    if ($ModelGeometryOnly -and $Source -notin @('editor_model.vert','editor_model_aa.vert',
-        'editor_model_depth.vert','editor_model_shadow.vert','point_shadow.vert','spot_shadow.vert')) { return }
+    if ($ClusterLodOnly -and $Source -notin @('cluster_select.comp','static_draws.comp')) { return }
+    if ($ModelGeometryOnly -and $Source -notin @('static_draws.comp','editor_model.vert','editor_model_aa.vert',
+        'scene_visibility.comp','scene_visibility_prefix.comp','scene_visibility_scatter.comp',
+        'editor_model_depth.vert','editor_model_shadow.vert','position_depth.vert','point_shadow.vert','spot_shadow.vert')) { return }
     if ($SurfaceGridOnly -and $Source -notin @('surface_grid.comp','surface_draw.comp','surface_guard.comp')) { return }
     if ($VoxelGiOnly -and $Source -notin @('voxel_debug.frag','voxel_debug_geometry.frag',
             'voxel_geometry.comp','voxel_light.comp','voxel_probes.comp')) { return }
@@ -66,7 +68,7 @@ function Compile-Shader {
             'smaa_edge.frag','smaa_neighborhood.frag','smaa_neighborhood_history.frag','smaa_temporal_resolve.frag')) { return }
     if ($ClusterLightsOnly -and $Source -notin @("cluster_lights.comp","cluster_allocate.comp","froxel_volume.comp","snowfall.vert")) { return }
     if ($SpotShadowOnly -and $Source -notin @("spot_shadow.vert","spot_visibility.comp","spot_depth_restore.frag")) { return }
-    if ($SunShadowOnly -and $Output -notin @('shadow_visibility.comp.spv','octahedral_shadow.vert.spv',
+    if ($SunShadowOnly -and $Output -notin @('shadow_init.comp.spv','shadow_visibility.comp.spv','position_shadow.vert.spv','octahedral_shadow.vert.spv',
             'spom_shadow.vert.spv','spom_shadow.frag.spv')) { return }
     if ($LightVolumeOnly -and $Source -notin @("point_volume.vert","point_volume.frag","point_volume_resolve.frag","froxel_volume.comp")) { return }
     if ($TressFxOnly -and $Source -notin @('model_skinning.comp','tressfx.vert')) { return }
@@ -130,6 +132,11 @@ if ($GameUiOnly) {
 # Every ordinary source must get fresh SPIR-V. SMAA's preset shaders are
 # compiled separately below; a hand-maintained subset previously missed sky.vert.
 $presetShaders = @(
+    # Surface SDK templates require a project_surface.glsl supplied by the project.
+    'surface_batch_editor_model.frag',
+    'surface_batch_editor_model_aa.frag',
+    'surface_batch_shared_editor_model.frag',
+    'surface_batch_shared_editor_model_aa.frag',
     'smaa_edge.frag',
     'smaa_blend.frag',
     'smaa_neighborhood.frag',
@@ -197,6 +204,7 @@ Compile-Shader -Source 'editor_model_aa.vert' -Output 'editor_model_aa_task.mesh
 Compile-Shader -Source 'editor_model.vert' -Output 'editor_model.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1')
 Compile-Shader -Source 'editor_model_aa.vert' -Output 'editor_model_aa.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1')
 Compile-Shader -Source 'editor_model_depth.frag' -Output 'editor_model_depth_temporal.frag.spv' -ExtraArguments @('-DNANE_TEMPORAL_COVERAGE=1')
+Compile-Shader -Source 'position_depth.vert' -Output 'position_shadow.vert.spv' -ExtraArguments @('-DNANE_SUN_DEPTH=1')
 Compile-Shader -Source 'editor_model_depth.vert' -Output 'editor_model_depth_coverage.vert.spv' -ExtraArguments @('-DNANE_DEPTH_MATERIAL_COVERAGE=1')
 $selection = @('-DNANE_SELECTION=1')
 Compile-Shader -Source 'triangle_edges.vert' -Output 'selection.vert.spv' -ExtraArguments $selection
@@ -211,7 +219,6 @@ foreach ($stage in @('vert', 'frag')) {
 Compile-Shader -Source 'triangle_edges.vert' -Output 'triangle_edges_terrain.vert.spv' -ExtraArguments @('-DNANE_EDGE_TERRAIN=1')
 Compile-Shader -Source 'triangle_edges.frag' -Output 'triangle_edges_plain.frag.spv' -ExtraArguments @('-DNANE_EDGE_PLAIN=1')
 Compile-Shader -Source 'tonemap.frag' -Output 'tonemap_quad.frag.spv' -ExtraArguments @('-DNANE_QUAD=1')
-Compile-Shader -Source 'cluster_select.comp' -Output 'cluster_select_shadow.comp.spv' -ExtraArguments @('-DNANE_CLUSTER_SHADOW=1')
 Compile-Shader -Source 'scene_visibility.comp' -Output 'scene_visibility_binned.comp.spv' -ExtraArguments @('-DNANE_VISIBILITY_BINNED=1')
 $subsurfaceGeometryShaders = @(
     'ocean.frag',

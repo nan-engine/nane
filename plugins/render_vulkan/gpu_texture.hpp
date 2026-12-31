@@ -154,7 +154,7 @@ private:
   VulkanContext *context_ = nullptr;
   VkImage image_ = VK_NULL_HANDLE;
   VkImageView view_ = VK_NULL_HANDLE;
-  VkSampler sampler_ = VK_NULL_HANDLE;
+  VkSampler sampler_ = VK_NULL_HANDLE; // observer, VulkanContext owns immutable samplers
   VmaAllocation allocation_ = VK_NULL_HANDLE;
   std::uint32_t width_ = 0;
   std::uint32_t height_ = 0;

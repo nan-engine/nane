@@ -457,12 +457,45 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
         if (id.index < node_record_heads_.size()) {
             for (auto i = node_record_heads_[id.index]; i < visibility_sources_.size() &&
                  i < node_record_next_.size(); i = node_record_next_[i]) {
+                shadow_source_pages_.mark_moving(i);
                 const auto group = visibility_sources_[i].group_lod & VisibilitySource::group_mask;
                 if (group < 2U || group - 2U >= editor_model_draws_.size()) continue;
                 auto& draw = editor_model_draws_[group - 2U];
                 if (draw.static_caster) {
                     draw.static_caster = false;
                     draw.outside_camera_frustum = false;
+                    // A promoted caster leaves only its own lane. A new host
+                    // head still issues the packet when the first member moves.
+                    // Each frame picks up the change after its own fence.
+                    if (!sun_batches_.empty()) {
+                        auto& packet = draw_sun_batches_[group - 2U];
+                        if (packet != UINT32_MAX) {
+                            auto& batch = sun_batches_[packet];
+                            // Preserve equal-depth order inside the packet. The reserved
+                            // range stays in place, only its live prefix shrinks.
+                            const auto begin = sun_sources_.begin() + batch.first;
+                            const auto end = begin + batch.count;
+                            const auto live = std::remove_if(begin, end, [group](const glm::uvec4& entry) {
+                                return entry.w == group - 2U;
+                            });
+                            assert(end - live == 1);
+                            batch.count = static_cast<unsigned>(live - begin);
+                            batch.head = batch.count ? begin->w : UINT32_MAX;
+                            packet = UINT32_MAX;
+                            ++sun_membership_revision_;
+                        }
+                    }
+                    // A moving member can enter a previously rejected packet
+                    // without a camera change or a new frustum test.
+                    if (!static_draw_plan_.empty()) {
+                        const auto packet = draw_batches_[group - 2U];
+                        if (packet != UINT32_MAX) {
+                            auto& batch = static_draw_plan_[packet];
+                            assert(batch.rigid_count);
+                            --batch.rigid_count;
+                            editor_model_draws_[batch.head].outside_camera_frustum = false;
+                        }
+                    }
                     // The old transform may still contribute to a cached rigid pyramid.
                     if (hiz_rigid_only_) hiz_valid_ = false;
                     point_partition_valid_ = false;

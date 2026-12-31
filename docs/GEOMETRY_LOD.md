@@ -1,10 +1,36 @@
 # Geometry LOD and vegetation
 
-Mesh LOD is the default. To switch a running editor, open **Renderer → Geometry LOD** and choose **Cluster LOD (CLOD)**. The editor rebuilds scene geometry and keeps the camera. The selection lasts for the editor session. Set `"cluster_lod": true` in the project manifest to start in CLOD. The renderer makes CLOD available when GPU visibility and its required device features are available.
+## Hybrid cluster LOD
 
-**CLOD polygon reduction with distance** sets the maximum projected error from 0.1 to 8 pixels. Increasing it lets the renderer draw coarser clusters sooner. Mesh LOD uses its own thresholds. The game exposes the same slider under **Settings → Graphics**. To compare modes from the command line, use `--geometry-lod mesh` or `--geometry-lod cluster --cluster-error 5`.
+The editor offers **Mesh LOD** and **Hybrid cluster LOD** under **Renderer → Geometry LOD**. Switching modes reloads model geometry and keeps the camera. The editor remembers the choice in the workspace. Use `--geometry-lod mesh` or `--geometry-lod cluster` to override the saved choice. The live command `editor.renderer.set_geometry_lod` accepts the same two mode values.
 
-CLOD builds a per-material hierarchy for eligible static opaque and alpha-masked meshes. GPU selection uses projected error and visibility for the camera and selects shadow geometry for each cascade. Skinned geometry, SPOM materials and transparent geometry retain their existing rendering paths. For cutout foliage, coarse representatives sample the source alpha texture and preserve source UV footprints to retain crown coverage. Empty parts of a leaf card still reveal the background.
+A project can set `"cluster_lod": true` to select hybrid geometry at startup. The default is mesh LOD. **Cluster screen error** controls the projected simplification target in pixels, from 0.1 to 8. Higher values allow coarser geometry. At startup, `--cluster-error` takes precedence over the scene's `lod_error_pixels`, then the manifest's `cluster_error_pixels` (default 1). This is a geometric error estimate. It does not bound changes in lighting or texture samples.
+
+### Geometry selection
+
+Ordinary visibility and the mesh ladder first determine which instances enter each level. Only visible LOD 0 instances of prepared sections use a camera cluster cut. A single instance can select different depths across the model, with individual frustum and valid depth-pyramid tests. Multiple fine instances share a cut based on the tightest projected error budget and draw each selected range once with the original instance stream. A member intersecting the near plane can retain the complete base range. Coarser instances still use the authored or generated indexed levels, including per-instance fades and impostors. Disabling LOD retains the original index order.
+
+Depth and color consume the same selected ranges. A static draw packet can contain ordinary and clustered sections together. If a project binds a material directly, its individual draw reads the same range list. Shadows keep their light-space LOD, batching and cached tiles. Mesh shaders can serve other eligible sections on supported hardware.
+
+A hierarchy covers one material section. The builder preserves shared border vertices and keeps the original streams intact. Skinned, morphed, strand, GPU grass, transparent, displaced and impostor sections follow their own rendering paths. Eligible masked foliage can include alpha-aware crown geometry. A project can exclude masked sections at cook time.
+
+### Preparing geometry
+
+With `cluster_lod` enabled, the standard cooker builds supplementary trees by default. Set `"cluster_lod_auto_bake": false` when a project publishes a selected set. Pass a `ClusterLodBuild` policy to `bake_cluster_lods` to choose minimum triangle count and masked-surface inclusion. Publish each nonempty result as a typed `clusters` entry with the model key followed by `.nanecluster`. A separate `.nanelod` entry can extend the ordinary ladder. A mounted prebaked model without a matching tree keeps its mesh levels. Loose and unprepared geometry can build a hierarchy during model preparation. The loader checks the original vertex stream, material sections, LOD 0 indices, bounds, errors and node ranges before using a supplement.
+
+### Verifying a capture
+
+Check `geometry_lod` and `cluster_error_pixels` together with the following counters. The hybrid path requires GPU visibility, indexed indirect count, multi-draw and sufficient storage descriptors. The CPU path uses the mesh ladder.
+
+| Counter | Meaning |
+| --- | --- |
+| `cluster_groups` | Prepared draw groups in the camera plan, including offscreen groups. |
+| `cluster_instances` | Visible fine instances that enter cluster selection. |
+| `cluster_input_triangles` and `cluster_triangles` | Fine triangles before and after selection, including instance multiplicity. The reported frame triangle total already includes the difference. |
+| `clusters` and `cluster_leaves` | Selected ranges and the subset at full detail. A repeated range counts once. |
+| `cluster_coarse_draws` | Ordinary draws retained by prepared groups, including full-detail draws when LOD is disabled. |
+| `cluster_command_bytes` | Per-frame storage for selection counts, feedback and the cut command list. This excludes mesh data and the shared static packet buffer. |
+| `cluster_fallbacks` | Prepared groups that kept their ordinary mesh ladder because the device could not address their indirect or storage ranges. |
 
 ## Material and texture detail
 
@@ -21,7 +47,7 @@ Select a folder, model, vegetation layer or planting preset. In **Inspector → 
 | Control | Effect |
 | --- | --- |
 | Detail scale | Multiplies projected geometric error before testing mesh and cluster thresholds. Values above 1 retain detail farther away. The renderer quantizes the scale to steps of 1/128. |
-| Last mesh LOD | Sets the coarsest level of an authored mesh chain, from LOD 0 through LOD 5. Cluster selection uses its own hierarchy. |
+| Last mesh LOD | Sets the coarsest level of an authored mesh chain, from LOD 0 through LOD 5. The hybrid camera may still simplify within LOD 0. |
 | Mesh LOD fade | Inherit scene, off, bayer4 or bayer8. Applies to transitions between mesh levels. |
 | Fade seconds | Enable the override to set 0.05 through 2 seconds. Clear it to use the current renderer duration. |
 | Impostor scale | Multiplies the renderer switch diameter and the asset scale. Higher values switch sooner. Zero keeps the mesh. Renderer Off and missing bakes still take precedence. |

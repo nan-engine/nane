@@ -15,8 +15,14 @@ struct alignas(16) ClusterLodNode {
 static_assert(sizeof(ClusterLodNode) == 48 && offsetof(ClusterLodNode, first_index) == 32);
 
 using ClusterLodForest = std::vector<std::vector<ClusterLodNode>>;
-// Replaces authored coarse ranges with cluster proxies. LOD0 stays contiguous for
-// collision, GI and full-detail tools. Nodes never cross a material boundary.
-[[nodiscard]] ClusterLodForest prepare_cluster_lod(CookedModelAsset& model, const std::filesystem::path& asset_root = {});
+// Only selected sections get an additional, independently cullable representation.
+// All original indices, vertex IDs, material boundaries and LODs stay intact.
+struct ClusterLodBuild {
+    std::uint32_t minimum_triangles{};
+    bool include_masked = true;
+};
+[[nodiscard]] bool cluster_lod_surface(const CookedModelMaterial& material) noexcept;
+[[nodiscard]] ClusterLodForest prepare_cluster_lod(CookedModelAsset& model,
+    const std::filesystem::path& asset_root = {}, ClusterLodBuild policy = {});
 
 } // namespace nane

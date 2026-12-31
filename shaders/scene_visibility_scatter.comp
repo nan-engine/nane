@@ -12,9 +12,19 @@ layout(set=0,binding=0,std140) uniform VisibilityUniforms {
     uvec4 flags;
     vec4 grid[144];
 } config;
+layout(set=0,binding=3,std430) readonly buffer Groups { Group groups[]; };
 layout(set=0,binding=4,std430) buffer Visible { uint counters[kVisibilityCounters]; uint indices[]; };
 
 #include "visibility_bins_common.glsl"
+
+uint destination(uvec2 range, uint lod, uint bin, uint offset) {
+    uint first = range.x + lod * config.flags.x;
+    uint base = kBinCountsBase + first;
+    if (range.y == 1u) return first;
+    uint prefix = range.y >= kDepthBins ? indices[base + bin]
+        : ((indices[base + (bin >> 3u)] >> binShift(bin)) & 15u);
+    return first + prefix + offset;
+}
 
 void main() {
     uint id = gl_GlobalInvocationID.x;
@@ -24,17 +34,17 @@ void main() {
     if ((header & 1u) == 0u) return;
 
     uint depthBin = (header >> 1u) & 15u;
-    uint commandIndex = (header >> 5u) & 0xffffu;
+    uint commandIndex = (header >> 5u) & kBinCommandMask;
     uint binOffset = indices[scratchOffset + 1u];
     uint token = indices[scratchOffset + 2u];
-    uint dst = indices[kBinCountsBase + commandIndex * kDepthBins + depthBin] + binOffset;
+    uvec2 range = groups[commandIndex / kModelLods].range.xy;
+    uint dst = destination(range, commandIndex % kModelLods, depthBin, binOffset);
     indices[dst] = token;
 
-    if ((header & (1u << 21u)) != 0u) {
-        uint oldLod = (header >> 22u) & 7u;
-        uint oldCommand = commandIndex - commandIndex % kModelLods + oldLod;
+    if ((header & kBinFade) != 0u) {
+        uint oldLod = (header >> kBinOldLodShift) & 7u;
         uint oldBinOffset = indices[scratchOffset + 3u];
-        uint oldDst = indices[kBinCountsBase + oldCommand * kDepthBins + depthBin] + oldBinOffset;
+        uint oldDst = destination(range, oldLod, depthBin, oldBinOffset);
         indices[oldDst] = token | (1u << 29u);
     }
 }

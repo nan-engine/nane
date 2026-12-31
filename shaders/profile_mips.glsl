@@ -2,6 +2,9 @@
 // samples whose explicit gradients match. A SPOM correction or UV seam may
 // produce other gradients. In that case leave the corresponding mip unknown.
 layout(set=0,binding=10,std430) buffer SampleFeedback { uint sampledMips[]; };
+// The last three words track the surface maps. The bound range covers
+// this frame's material slots only, even if the allocation has spare space.
+uint feedbackSlots() { return uint(sampledMips.length()) / 5u; }
 #ifdef NANE_PROJECT_SURFACE
 // A second texture with constant, level-specific colours is sampled with
 // exactly the same explicit gradients and sampler, including divergent paths.
@@ -16,7 +19,7 @@ vec4 profileSurfaceGrad(uint channel,sampler2D imageSampler,vec2 uv,vec2 dx,vec2
     }
     if (bitCount(mask)==0 || bitCount(mask)>2 || any(notEqual(textureSize(imageSampler,0),textureSize(profileFootprint,0))))
         mask=0x80000000u;
-    if (channel<3u && !gl_HelperInvocation) atomicOr(sampledMips[4096u*5u+channel],mask);
+    if (channel<3u && !gl_HelperInvocation) atomicOr(sampledMips[feedbackSlots()*5u+channel],mask);
     return sampleValue;
 }
 #endif
@@ -42,7 +45,7 @@ void profileHeight(float mip) {
     recordedHeight=true;
     uint id=uint(materialEmission.traceSlot);
     float lod=clamp(mip,0.0,float(min(30,textureQueryLevels(heightMap)-1)));
-    if (id<4096u) atomicOr(sampledMips[id*5u+4u],(1u<<uint(floor(lod)))|(1u<<uint(ceil(lod))));
+    if (id<feedbackSlots()) atomicOr(sampledMips[id*5u+4u],(1u<<uint(floor(lod)))|(1u<<uint(ceil(lod))));
 }
 
 vec2 adjustedDx, adjustedDy;
@@ -95,7 +98,7 @@ vec4 profileSample(uint slot, sampler2D tex, vec2 uv, vec2 dx, vec2 dy) {
         levels=0u;
 #endif
         if (finer>0u) levels|=1u<<(15u+finer);
-        if (id<4096u && levels!=0u) atomicOr(sampledMips[id*5u+slot],levels);
+        if (id<feedbackSlots() && levels!=0u) atomicOr(sampledMips[id*5u+slot],levels);
     }
     return value;
 }

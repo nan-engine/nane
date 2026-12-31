@@ -205,10 +205,7 @@ void VulkanRenderer::create_lighting_resources() {
             .minLod = 0.0F,
             .maxLod = 0.0F,
         };
-        VK_CHECK(vkCreateSampler(context_->device(), &cmp_info, nullptr,
-                                 spot_fallback_cmp_sampler_.put(context_->device(), vkDestroySampler)));
-        context_->set_debug_name(VK_OBJECT_TYPE_SAMPLER, handle_value(spot_fallback_cmp_sampler_.get()),
-                                 "Spot shadow fallback comparison sampler");
+        spot_fallback_cmp_sampler_ = context_->sampler(cmp_info);
         asset_upload_.begin(*context_, UploadBatch::alignment);
         const VkCommandBuffer init_cmd = asset_upload_.command_buffer();
         transition_image(init_cmd, spot_fallback_texture_.image(), VK_IMAGE_ASPECT_DEPTH_BIT,
@@ -558,6 +555,10 @@ void VulkanRenderer::create_lighting_descriptor_layout() {
     const VkDescriptorSetLayoutCreateInfo layout{
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0,
         static_cast<std::uint32_t>(bindings.size()) - (surface_shader_directory_.empty() ? 3U : profile_mips_ ? 0U : 1U), bindings.data()};
+#if NANE_EDITOR_ENABLED
+    lighting_descriptor_use_ = {};
+    lighting_descriptor_use_.add(std::span{bindings}.first(layout.bindingCount));
+#endif
     VK_CHECK(vkCreateDescriptorSetLayout(
         context_->device(), &layout, nullptr,
         lighting_layout_.put(context_->device(), vkDestroyDescriptorSetLayout)));
@@ -589,7 +590,7 @@ void VulkanRenderer::create_lighting_pipelines() {
     // Valid 2D depth placeholders even in scenes with no active shadowed spots.
     const VkDescriptorImageInfo placeholder{spot_fallback_texture_.sampler(), spot_fallback_texture_.view(),
                                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    const VkDescriptorImageInfo placeholder_cmp{spot_fallback_cmp_sampler_.get(), spot_fallback_texture_.view(),
+    const VkDescriptorImageInfo placeholder_cmp{spot_fallback_cmp_sampler_, spot_fallback_texture_.view(),
                                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     const VkDescriptorBufferInfo placeholder_atlas{spot_fallback_atlas_ubo_.handle(), 0U, sizeof(SpotAtlasUniforms)};
     for (auto &frame : frames_) {
@@ -1011,9 +1012,8 @@ std::uint32_t VulkanRenderer::append_gi_triangles(std::span<const GiTriangle> tr
     lighting_statistics_.mesh_bytes = sizeof(GiTriangle) * voxel_triangle_count_;
     return first;
 }
-std::size_t VulkanRenderer::gi_model_upload_bytes(const PreparedModel &prepared) {
-    if (!gi_provisioned_ || !prepared.model)
-        return 0;
+VulkanRenderer::GiUploadSize VulkanRenderer::gi_model_upload_size(const PreparedModel &prepared) const {
+    if (!gi_provisioned_ || !prepared.model) return {};
     std::uint64_t triangles = 0;
     for (const auto &submesh : prepared.model->submeshes) {
         if (submesh.material_index >= prepared.model->materials.size() ||
@@ -1023,10 +1023,7 @@ std::size_t VulkanRenderer::gi_model_upload_bytes(const PreparedModel &prepared)
     // Every submesh is staged separately; its alignment gap also consumes the arena.
     const auto bytes = triangles * sizeof(GiTriangle) +
                        prepared.model->submeshes.size() * (UploadBatch::alignment - 1);
-    if (prepared.upload_bytes + bytes > 512ULL * 1024 * 1024)
-        fatal("GI asset upload exceeds the 512 MiB batch budget");
-    ensure_gi_triangle_capacity(static_cast<std::uint64_t>(voxel_triangle_count_) + triangles);
-    return static_cast<std::size_t>(bytes);
+    return {triangles, static_cast<std::size_t>(bytes)};
 }
 void VulkanRenderer::snapshot_voxel_scene() {
     voxel_scene_.begin_snapshot();
@@ -1419,7 +1416,7 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
         if (allocated > 0U && atlas_edge > 0U) {
             spot_shadow_->prepare_static_depth(*context_, atlas_edge, format);
             shadows.prepare_depth(*context_, frame.lighting_descriptor_set, atlas_edge, format,
-                                  spot_shadow_->cmp_sampler.get());
+                                  spot_shadow_->cmp_sampler);
             SpotAtlasUniforms atlas_ubo{};
             const float inv_edge = 1.0F / static_cast<float>(atlas_edge);
             for (unsigned i = 0U; i < allocated; ++i) {
@@ -1569,8 +1566,9 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
     }
     const double shadow_hour = std::floor(lighting_settings_.hour * 3600.0) / 3600.0;
     const float shadow_phase = moonlight > 0 ? weather_.moon().phase : -1.0F;
+    shadow_clock_refresh_ = false;
     if (mode_ != RunMode::instancing &&
-        (!lighting_shadow_initialized_ || lighting_shadow_view_ != view ||
+        (shadow_clock_pending_ || !lighting_shadow_initialized_ || lighting_shadow_view_ != view ||
          lighting_shadow_hour_ != shadow_hour || lighting_shadow_moon_phase_ != shadow_phase ||
          lighting_shadow_aspect_ != aspect ||
          lighting_shadow_fov_ != vertical_fov_degrees_)) {
@@ -1590,6 +1588,21 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
             retain_covered_shadow_cascades(matrices, u.shadow_matrices, view, aspect,
                                            vertical_fov_degrees_, tile_resolution);
         }
+        const double step_seconds = (shadow_hour - lighting_shadow_hour_) * 3600.0;
+        shadow_clock_refresh_ = (shadow_clock_pending_ || step_seconds > 0.0) &&
+            lighting_settings_.cascade_cache && lighting_settings_.dynamic &&
+            lighting_settings_.cycle && lighting_shadow_initialized_ &&
+            lighting_shadow_aspect_ == aspect && lighting_shadow_fov_ == vertical_fov_degrees_ &&
+            lighting_shadow_moon_phase_ == shadow_phase && !directional_shadows_occluded_by_clouds_ &&
+            static_shadow_valid_ && shadow_gpu_visibility_active();
+        auto reusable = shadow_clock_refresh_ ? static_shadow_valid_ : 0U;
+        if (reusable && !shadow_clock_pending_ && lighting_shadow_view_ != view) {
+            reusable &= stabilize_shadow_cascades_
+                ? covered_shadow_cascades(u.shadow_matrices, view, aspect, vertical_fov_degrees_, tile_resolution)
+                : 0U;
+        }
+        shadow_clock_pending_ = stage_shadow_clock_update(
+            matrices, u.shadow_matrices, reusable, shadow_clock_pending_, step_seconds);
 #endif
         if (!lighting_shadow_initialized_ || matrices != u.shadow_matrices) {
             for (unsigned i = 0; i < matrices.size(); ++i) {
@@ -2815,7 +2828,7 @@ void VulkanRenderer::destroy_lighting() noexcept {
     for (auto& view : radiance_mips_) view.reset();
     voxel_storage_view_.reset();
     spot_fallback_view_.reset();
-    spot_fallback_cmp_sampler_.reset();
+    spot_fallback_cmp_sampler_ = VK_NULL_HANDLE;
     spot_fallback_atlas_ubo_.destroy();
     profile_footprint_.destroy();
     surface_map_paths_={};

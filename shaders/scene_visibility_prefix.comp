@@ -13,6 +13,7 @@ layout(set=0,binding=0,std140) uniform VisibilityUniforms {
     vec4 grid[144];
 } config;
 struct Draw { uint indexCount,instanceCount,firstIndex; int vertexOffset; uint firstInstance; };
+layout(set=0,binding=3,std430) readonly buffer Groups { Group groups[]; };
 layout(set=0,binding=4,std430) buffer Visible { uint counters[kVisibilityCounters]; uint indices[]; };
 layout(set=0,binding=5,std430) buffer Commands { Draw draws[]; };
 
@@ -22,13 +23,37 @@ void main() {
     uint cmd = gl_GlobalInvocationID.x;
     uint commandCount = config.flags.w >> 4u;
     if (cmd >= commandCount) return;
-    uint firstInstance = draws[cmd].firstInstance;
-    uint base = kBinCountsBase + cmd * kDepthBins;
+    // Ordinary visibility accumulates into this counter. Binned visibility
+    // replaces it with the histogram total after classification instead.
+    if ((config.flags.w & 8u) == 0u) {
+        draws[cmd].instanceCount = 0u;
+        return;
+    }
+    uint size = groups[cmd / kModelLods].range.y;
+    uint base = kBinCountsBase + draws[cmd].firstInstance;
     uint running = 0u;
-    for (uint bin = 0u; bin < kDepthBins; ++bin) {
-        uint count = indices[base + bin];
-        indices[base + bin] = firstInstance + running;
-        running += count;
+    if (size >= kDepthBins) {
+        for (uint bin = 0u; bin < kDepthBins; ++bin) {
+            uint count = indices[base + bin];
+            indices[base + bin] = running;
+            running += count;
+        }
+    } else if (size > 1u) {
+        for (uint word = 0u; word < 2u; ++word) {
+            uint counts = indices[base + word];
+            uint offsets = 0u;
+            for (uint shift = 0u; shift < 32u; shift += 4u) {
+                offsets |= running << shift;
+                running += (counts >> shift) & 15u;
+            }
+            indices[base + word] = offsets;
+        }
+    } else if (size == 1u) {
+        running = indices[base];
     }
     draws[cmd].instanceCount = running;
+    // Includes both halves of a cross-fade after bin reduction.
+    uint feedback = config.flags.z >> 4u;
+    if (feedback != 0u && running != 0u && draws[cmd].indexCount != 0u)
+        atomicOr(indices[feedback + cmd / kModelLods], 1u << (cmd % kModelLods));
 }

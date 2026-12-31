@@ -1,6 +1,7 @@
 #include "startup_trace.hpp"
 #include "vulkan_context.hpp"
 #include "model_lod_limits.hpp"
+#include "model_upload_space.hpp"
 
 #include <SDL3/SDL_vulkan.h>
 
@@ -15,6 +16,7 @@
 #include <set>
 #include <span>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 namespace nane {
@@ -112,6 +114,28 @@ void VulkanContext::initialize(SDL_Window* window, const bool validation_request
     trace_startup("Vulkan device ready");
 }
 
+VkSampler VulkanContext::sampler(const VkSamplerCreateInfo& info) {
+    if (info.pNext || info.sType != VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO)
+        throw std::invalid_argument("Unexpected sampler extension or structure");
+    // Compare initialized fields only. Structure padding is unspecified.
+    const auto key = [](const VkSamplerCreateInfo& state) {
+        return std::tie(state.flags, state.magFilter, state.minFilter, state.mipmapMode,
+                        state.addressModeU, state.addressModeV, state.addressModeW,
+                        state.mipLodBias, state.anisotropyEnable, state.maxAnisotropy,
+                        state.compareEnable, state.compareOp, state.minLod, state.maxLod,
+                        state.borderColor, state.unnormalizedCoordinates);
+    };
+    for (const auto& cached : samplers_)
+        if (key(info) == key(cached.info)) return cached.handle.get();
+    if (samplers_.size() >= properties_.limits.maxSamplerAllocationCount)
+        throw std::runtime_error("Distinct sampler states exceed maxSamplerAllocationCount");
+    Sampler cached{info, {}};
+    VK_CHECK(vkCreateSampler(device_, &info, nullptr, cached.handle.put(device_, vkDestroySampler)));
+    set_debug_name(VK_OBJECT_TYPE_SAMPLER, handle_value(cached.handle.get()), "Shared texture sampler");
+    samplers_.push_back(std::move(cached));
+    return samplers_.back().handle.get();
+}
+
 void VulkanContext::shutdown() noexcept {
     if (device_ != VK_NULL_HANDLE) {
         const VkResult idle = vkDeviceWaitIdle(device_);
@@ -119,6 +143,9 @@ void VulkanContext::shutdown() noexcept {
             std::fprintf(stderr, "Device cleanup wait failed: %d\n", idle);
         }
     }
+    if (validation_enabled_ && !samplers_.empty())
+        std::fprintf(stderr, "Shared sampler states: %zu\n", samplers_.size());
+    samplers_.clear();
     if (allocator_ != VK_NULL_HANDLE) {
         if (validation_enabled_) {
             VmaTotalStatistics statistics{};
@@ -505,6 +532,8 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
     std::vector<const char*> enabled_extensions(
         kRequiredDeviceExtensions.begin(),
         kRequiredDeviceExtensions.end());
+    memory_budget_ = has_extension(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    if (memory_budget_) enabled_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
     if (has_fsr_memory_extensions) {
         // The FidelityFX Vulkan backend resolves the KHR entry point names
         // explicitly even though both extensions are promoted to core.
@@ -558,9 +587,14 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
     VkPhysicalDeviceFeatures2 features2{};
     features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     features2.pNext = &features11;
-    VkPhysicalDeviceSubgroupProperties mip_subgroup{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+    VkPhysicalDeviceMaintenance4Properties buffers{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_4_PROPERTIES};
+    VkPhysicalDeviceMaintenance3Properties allocation{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_3_PROPERTIES,
+        .pNext=&buffers};
+    VkPhysicalDeviceSubgroupProperties mip_subgroup{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+        .pNext=&allocation};
     VkPhysicalDeviceProperties2 mip_props{.sType=VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,.pNext=&mip_subgroup};
     vkGetPhysicalDeviceProperties2(physical_device_,&mip_props);
+    max_buffer_bytes_ = std::min(allocation.maxMemoryAllocationSize, buffers.maxBufferSize);
     mip_feedback_=supported2.features.fragmentStoresAndAtomics && properties_.limits.maxPerStageDescriptorStorageBuffers>=16 &&
         (mip_subgroup.supportedStages&VK_SHADER_STAGE_FRAGMENT_BIT) &&
         (mip_subgroup.supportedOperations&VK_SUBGROUP_FEATURE_QUAD_BIT);
@@ -575,14 +609,10 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
                            properties_.limits.maxDrawIndirectCount >= model_lod_count;
     indirect_count_ = multi_draw_indirect_ && supported12.drawIndirectCount;
     features12.drawIndirectCount = indirect_count_;
-    const auto& limits = properties_.limits;
+    // Resource counts depend on the scene, lighting and surface layouts.
+    // Decide which materials fit after those layouts have been assembled.
     indexed_materials_ = indirect_count_ && indirect_first_instance_ && supported12.descriptorIndexing &&
-        supported12.shaderSampledImageArrayNonUniformIndexing &&
-        supported12.descriptorBindingPartiallyBound && limits.maxBoundDescriptorSets >= 4 &&
-        limits.maxDrawIndirectCount >= 384 && limits.maxPerStageResources >= 1408 &&
-        limits.maxPerStageDescriptorSamplers >= 1088 && limits.maxDescriptorSetSamplers >= 1088 &&
-        limits.maxPerStageDescriptorSampledImages >= 1088 && limits.maxDescriptorSetSampledImages >= 1088 &&
-        limits.maxPerStageDescriptorStorageBuffers >= 16 && limits.maxDescriptorSetStorageBuffers >= 16;
+        supported12.shaderSampledImageArrayNonUniformIndexing && supported12.descriptorBindingPartiallyBound;
     if (indexed_materials_) {
         features12.descriptorIndexing = VK_TRUE;
         features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
@@ -716,6 +746,28 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
     } else {
         std::cout << "unavailable\n";
     }
+}
+
+VkDeviceSize VulkanContext::local_upload_headroom() const noexcept {
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT live{
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    VkPhysicalDeviceMemoryProperties2 heaps{.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2,
+        .pNext = memory_budget_ ? &live : nullptr};
+    vkGetPhysicalDeviceMemoryProperties2(physical_device_, &heaps);
+    std::array<VmaBudget, VK_MAX_MEMORY_HEAPS> cached{};
+    vmaGetHeapBudgets(allocator_, cached.data());
+    VkDeviceSize available{};
+    for (std::uint32_t i = 0; i < heaps.memoryProperties.memoryHeapCount; ++i) {
+        const auto& heap = heaps.memoryProperties.memoryHeaps[i];
+        if (!(heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) continue;
+        const auto& state = cached[i];
+        // Never sum independent heaps. A whole geometry page must fit on one.
+        const auto limit = std::min(heap.size, memory_budget_ ? live.heapBudget[i] : state.budget);
+        available = std::max(available, model_heap_headroom(limit,
+            memory_budget_ ? live.heapUsage[i] : state.usage,
+            state.statistics.blockBytes, state.statistics.allocationBytes));
+    }
+    return available;
 }
 
 void VulkanContext::create_allocator() {

@@ -2106,9 +2106,17 @@ void EditorApplication::execute_mcp_command(
         }
         succeed("geometry LOD selected", Json{{"mode", command.enabled ? "cluster" : "mesh"}});
         return;
-    case McpCommandType::debug_get_metrics:
-        succeed("performance metrics", performance_metrics_json(renderer_.metrics_snapshot()));
+    case McpCommandType::debug_get_metrics: {
+        auto metrics = performance_metrics_json(renderer_.metrics_snapshot());
+        const auto& light = renderer_.lighting_statistics();
+        metrics["sun_visibility"] = {
+            {"scene_groups", light.shadow_scene_groups}, {"scene_sources", light.shadow_scene_sources},
+            {"work_groups", light.shadow_work_groups}, {"work_sources", light.shadow_work_sources},
+            {"compact_updates_total", light.shadow_compact_updates},
+            {"batch_calls_total", light.shadow_batch_calls}, {"batched_groups_total", light.shadow_batch_groups}};
+        succeed("performance metrics", std::move(metrics));
         return;
+    }
     case McpCommandType::debug_reset_metrics:
         renderer_.reset_metrics();
         succeed("performance metrics reset", Json{{"reset", true}});
@@ -2147,6 +2155,18 @@ void EditorApplication::execute_mcp_command(
                 {"weather_rejected", renderer_.weather_rejected()},
                 {"window_title", SDL_GetWindowTitle(window_.get())},
                 {"cluster_groups", renderer_.visibility_statistics().cluster_groups},
+                {"model_groups", renderer_.visibility_statistics().model_groups},
+                {"clusters", renderer_.visibility_statistics().clusters},
+                {"cluster_leaves", renderer_.visibility_statistics().cluster_leaves},
+                {"cluster_input_triangles", renderer_.visibility_statistics().cluster_input_triangles},
+                {"cluster_triangles", renderer_.visibility_statistics().cluster_triangles},
+                {"cluster_instances", renderer_.visibility_statistics().cluster_instances},
+                {"cluster_coarse_draws", renderer_.visibility_statistics().cluster_coarse_draws},
+                {"cluster_fallbacks", renderer_.visibility_statistics().cluster_fallbacks},
+                {"cluster_command_bytes", renderer_.visibility_statistics().cluster_command_bytes},
+                {"static_batches", renderer_.mesh_shader_stats().static_batches},
+                {"static_groups", renderer_.mesh_shader_stats().static_groups},
+                {"hiz_dispatches", renderer_.mesh_shader_stats().hiz_dispatches},
                 {"mesh_shaders", to_token(renderer_.mesh_shader_stats().mode)},
                 {"mesh_shaders_enabled", renderer_.mesh_shader_stats().enabled},
                 {"mesh_shader_draws", renderer_.mesh_shader_stats().draw_commands},

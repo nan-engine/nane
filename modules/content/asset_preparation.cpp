@@ -5,6 +5,8 @@
 #include "texture_compression.hpp"
 #include "model_lod.hpp"
 #include "gpu_grass.hpp"
+#include <meshoptimizer.h>
+#include <cstring>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -13,6 +15,7 @@
 #include <exception>
 #include <functional>
 #include <limits>
+#include <stdexcept>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -101,11 +104,7 @@ void append_spherical_impostor(CookedModelAsset& model, ClusterLodForest& cluste
     part.lod_error[0] = 0.F;
     for (auto index : faces) model.indices.push_back(first_vertex + index);
     append_impostor_material(model,part,proxy,false);
-    if (!clusters.empty()) {
-        clusters.push_back({ClusterLodNode{.center_error = glm::vec4(proxy.center, 0),
-            .extent = glm::vec4(1.259F * proxy.radii, 0), .first_index = part.lod_first[0],
-            .index_count = part.lod_count[0], .end = 1, .leaves = 1}});
-    }
+    if (!clusters.empty()) clusters.emplace_back();
     model.submeshes.push_back(std::move(part));
 }
 
@@ -133,11 +132,7 @@ void append_card(CookedModelAsset& model, ClusterLodForest& clusters, const Impo
     part.lod_error.fill(std::numeric_limits<float>::infinity());
     part.lod_error[0] = 0.F;
     append_impostor_material(model,part,{card.atlas,card.center,card.radii,card.normal_depth,card.surface},true);
-    if (!clusters.empty()) {
-        clusters.push_back({ClusterLodNode{.center_error = glm::vec4(card.center,0),
-            .extent = glm::vec4(1.6F*card.radii,0), .first_index=part.lod_first[0],
-            .index_count=part.lod_count[0], .end=1, .leaves=1}});
-    }
+    if (!clusters.empty()) clusters.emplace_back();
     model.submeshes.push_back(std::move(part));
 }
 
@@ -192,9 +187,7 @@ void prepare_fiber_indices(PreparedModel& out, const CookedModelAsset& model) {
 [[nodiscard]] bool prepare_model_geometry(PreparedModel &result, CookedModelAsset &out_model, bool clustered,unsigned requested_lod) {
     CookedModelLoadOptions options;
     options.maximum_mesh_file_bytes = maximum_prepared_asset_bytes;
-    options.maximum_submeshes = 4096;
-    options.maximum_materials = 4096;
-    auto loaded = requested_lod && !clustered
+    auto loaded = requested_lod
         ? load_startup_geometry(result.root,result.path,options,result.morphs,result.entry_lod,requested_lod)
         : load_model_with_morphs(result.root, result.path, options, result.morphs);
     if (!loaded) {
@@ -202,13 +195,7 @@ void prepare_fiber_indices(PreparedModel& out, const CookedModelAsset& model) {
         return false;
     }
     auto model = std::move(loaded).value();
-    const bool clusterable = !model.is_skinned() && std::ranges::none_of(model.materials, [](const auto& material) {
-        return material.tessellation.enabled() || material.factors.model == MaterialModel::gpu_grass ||
-               (material.coverage & material_coverage_transparent_mask) != 0;
-    });
-    if (clustered && clusterable) {
-        if (!load_cluster_topology(result,model)) result.clusters = prepare_cluster_lod(model, result.root);
-    } else if (!model.prebaked_lods) {
+    if (!model.prebaked_lods) {
         if (model.lods.empty()) {
             prepare_model_lods(model, result.root);
         } else {
@@ -244,6 +231,16 @@ void prepare_fiber_indices(PreparedModel& out, const CookedModelAsset& model) {
             prepare_authored_model_lods(model, levels, geometry_budget, result.root);
         }
         if (result.morphs.empty()) optimize_model_geometry(model);
+    } else if (!result.entry_lod && result.morphs.empty()) {
+        result.index_lods = load_index_lods(result, model);
+    }
+    // The normal ladder owns streaming, impostors and shadows. A mounted
+    // prepared model opts individual sections into the camera cut at cook time.
+    if (clustered && !result.entry_lod && result.morphs.empty() && !model.is_skinned() && !model.tressfx.present()) {
+        if (model.prebaked_lods && mounted_assets(result.root))
+            static_cast<void>(load_cluster_topology(result, model));
+        else
+            result.clusters = prepare_cluster_lod(model, result.root);
     }
     if (model.is_skinned()) model.impostors.clear();
     for (const auto& card : model.impostors) append_card(model,result.clusters,card);
@@ -322,7 +319,8 @@ void prepare_optional_meshlets(PreparedModel& entry, const CookedModelAsset& mod
     // Keep the ordinary geometry and textures resident first. An optional topology cache
     // must not consume the space needed to stage an existing material.
     if (mode == MeshShaderMode::off || entry.upload_bytes >= maximum_prepared_asset_bytes - 256U) return;
-    if (!load_meshlet_topology(entry,model,mode))
+    // A separately cooked meshlet cache describes the original ranges.
+    if (entry.index_lods || !load_meshlet_topology(entry,model,mode))
         entry.meshlets = prepare_meshlets(model, mode, maximum_prepared_asset_bytes - entry.upload_bytes - 256U);
     if (!entry.meshlets.words.empty())
         entry.upload_bytes += entry.meshlets.words.size() * sizeof(std::uint32_t) + 256U;
@@ -470,8 +468,13 @@ void build_texture_mip_chain(
     assert(offset == total_bytes);
 }
 
-PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
-    const std::span<const std::string> resident_textures, bool clustered, MeshShaderMode mesh_shaders,unsigned requested_lod) {
+namespace {
+// The owner keeps the immutable path snapshot alive for every model in the
+// request. One lookup table replaces a full path scan for each material map.
+using ResidentTexturePaths = std::unordered_set<std::string_view>;
+
+PreparedModel prepare_one_model(std::filesystem::path root, std::string path,
+    const ResidentTexturePaths& resident_textures, bool clustered, MeshShaderMode mesh_shaders, unsigned requested_lod) {
     PreparedModel result{.root = std::move(root), .path = std::move(path)};
     try {
         CookedModelAsset model{};
@@ -479,6 +482,7 @@ PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
             return result;
         }
         std::vector<float> texture_mip_cutoffs;
+        TransparentStringIndexMap texture_indices;
         const auto texture = [&](const std::optional<std::filesystem::path> &reference,
                                  const bool build_mips_if_partial_alpha = false,
                                  const float alpha_cutoff = 0.0F) {
@@ -486,23 +490,18 @@ PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
                 return;
             }
             const auto key = reference->lexically_normal().generic_string();
-            const bool is_resident =
-                std::ranges::find(resident_textures, key) != resident_textures.end();
-            if (is_resident) {
-                return;
-            }
-            const auto existing = std::ranges::find_if(
-                result.textures, [&](const auto &t) { return t.path == key; });
-            if (existing != result.textures.end()) {
-                const auto existing_index =
-                    static_cast<std::size_t>(existing - result.textures.begin());
+            if (resident_textures.contains(key)) return;
+            const auto [found, inserted] = texture_indices.try_emplace(key, result.textures.size());
+            if (!inserted) {
+                const auto existing_index = found->second;
+                auto& existing = result.textures[existing_index];
                 const bool needs_upgrade =
                     build_mips_if_partial_alpha &&
                     (texture_mip_cutoffs[existing_index] < 0.0F ||
                      (alpha_cutoff > 0.0F && texture_mip_cutoffs[existing_index] <= 0.0F));
-                if (existing->texture.has_value() && needs_upgrade) {
+                if (existing.texture.has_value() && needs_upgrade) {
                     build_texture_mip_chain(
-                        *existing->texture, alpha_cutoff, *existing, result.upload_bytes);
+                        *existing.texture, alpha_cutoff, existing, result.upload_bytes);
                     texture_mip_cutoffs[existing_index] = alpha_cutoff;
                 }
                 return;
@@ -537,12 +536,20 @@ PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
         for (const auto &material : model.materials) {
             for_each_material_texture_request(material, texture);
         }
-        prepare_optional_meshlets(result, model, clustered ? MeshShaderMode::off : mesh_shaders);
+        prepare_optional_meshlets(result, model, mesh_shaders);
         result.model = std::move(model);
     } catch (const std::exception &e) {
         result.error = e.what();
     }
     return result;
+}
+
+} // namespace
+
+PreparedModel prepare_model_asset(std::filesystem::path root, std::string path,
+    const std::span<const std::string> resident_textures, bool clustered, MeshShaderMode mesh_shaders, unsigned requested_lod) {
+    const ResidentTexturePaths resident(resident_textures.begin(), resident_textures.end());
+    return prepare_one_model(std::move(root), std::move(path), resident, clustered, mesh_shaders, requested_lod);
 }
 
 BatchPreparedAssets prepare_model_assets_batch(
@@ -593,7 +600,7 @@ BatchPreparedAssets prepare_model_assets_batch(
                         });
                     });
             }
-            prepare_optional_meshlets(entry, model, clustered ? MeshShaderMode::off : mesh_shaders);
+            prepare_optional_meshlets(entry, model, mesh_shaders);
             entry.model = std::move(model);
         } catch (const std::exception &e) {
             entry.model.reset();
@@ -683,90 +690,374 @@ BatchPreparedAssets prepare_model_assets_batch(
 
     return batch;
 }
-void AssetPreparation::start() {
-    if (worker_.joinable()) {
-        return;
+namespace {
+// Reject sheets, inconsistent winding and non-manifold edges. The scratch
+// list is reused across sections and never retained by the GPU upload.
+bool closed_shadow_shell(const CookedModelAsset& model, std::span<const std::uint32_t> ids,
+                         std::vector<std::uint64_t>& edges) {
+    if (ids.size() < 12 || ids.size() > 262144 || ids.size() % 3) return false;
+    edges.clear();
+    edges.reserve(ids.size());
+    double volume = 0;
+    const auto position = [&](unsigned index) {
+        const auto& xyz = model.vertices[index].position;
+        return glm::dvec3{xyz[0],xyz[1],xyz[2]};
+    };
+    for (std::size_t i = 0; i < ids.size(); i += 3) {
+        const auto a = position(ids[i]), b = position(ids[i+1]), c = position(ids[i+2]);
+        volume += glm::dot(a, glm::cross(b,c));
+        for (unsigned k=0;k<3;++k) {
+            const auto x = ids[i+k], y = ids[i+(k+1)%3];
+            // Cooked geometry is bounded well below 2^31 vertices.
+            edges.push_back((std::uint64_t(std::min(x,y)) << 32) |
+                (std::uint64_t(std::max(x,y)) << 1) | (x < y));
+        }
     }
+    if (!(volume > 1e-10) || edges.size()%2) return false;
+    std::ranges::sort(edges);
+    for (std::size_t i = 0; i < edges.size(); i += 2) {
+        if ((edges[i] & 1U) || edges[i] + 1 != edges[i+1] || (i && edges[i-2] == edges[i])) return false;
+    }
+    return true;
+}
+} // namespace
+
+bool ModelDrawOptions::skin_shadow(const PreparedModel& source) const noexcept {
+    return skin_shadow_lod && !source.entry_lod && source.model && source.model->skinned_lods &&
+           source.model->lods.empty() && source.model->is_skinned();
+}
+
+std::size_t ModelDrawOptions::shadow_index_limit(const PreparedModel& source) const noexcept {
+    if (!source.model || (!spot_shadows && !skin_shadow(source))) return 0;
+    // Optional light geometry scales with the model. It cannot displace
+    // required geometry or textures from a single upload.
+    const auto free = maximum_prepared_asset_bytes - std::min(source.upload_bytes, maximum_prepared_asset_bytes);
+    return std::min(source.model->indices.size() / 5, free / sizeof(std::uint32_t));
+}
+
+void PreparedDrawData::fit_shadow_indices(const CookedModelAsset& model, std::size_t limit) {
+    const auto base_count = model.indices.size();
+    if (shadow_indices.size() <= limit) return;
+    std::size_t used = 0;
+    for (auto& part : sections) {
+        auto& range = part.shadow;
+        if (!range.count) continue;
+        if (range.count > limit - used) {
+            range = {};
+            continue;
+        }
+        if (range.first < base_count) throw std::invalid_argument("Shadow range overlaps camera indices");
+        const auto from = range.first - base_count;
+        if (from < used || from > shadow_indices.size() || range.count > shadow_indices.size() - from)
+            throw std::invalid_argument("Invalid prepared shadow range");
+        if (from != used) {
+            std::memmove(shadow_indices.data() + used, shadow_indices.data() + from, range.count * sizeof(std::uint32_t));
+            range.first = static_cast<unsigned>(base_count + used);
+        }
+        used += range.count;
+    }
+    shadow_indices.resize(used);
+}
+
+std::size_t PreparedDrawData::storage_bytes() const noexcept {
+    auto bytes = packed.capacity() * sizeof(PackedModelVertex) + sections.capacity() * sizeof(PreparedSection);
+    bytes += shadow_indices.capacity() * sizeof(std::uint32_t);
+    for (const auto& section : sections) bytes += section.joint_bounds.capacity() * sizeof(PreparedJointBounds);
+    return bytes;
+}
+
+PreparedDrawData prepare_model_draw_data(const PreparedModel& prepared, ModelDrawOptions options) {
+    PreparedDrawData data;
+    if (!prepared.model) return data;
+    const auto& model = *prepared.model;
+    // Preview models may be supplied in memory without going through the
+    // file loader. Validate their index domain before creating any spans.
+    if (model.vertices.size() > maximum_prepared_asset_bytes / sizeof(CookedModelVertex) ||
+        model.indices.size() > maximum_prepared_asset_bytes / sizeof(std::uint32_t) ||
+        std::ranges::any_of(model.indices, [&](auto i) { return i >= model.vertices.size(); }))
+        throw std::invalid_argument("Invalid vertex range for geometry preparation");
+    if (!prepared.clusters.empty()) {
+        if (prepared.clusters.size() != model.submeshes.size())
+            throw std::invalid_argument("Cluster topology does not match the section table");
+        for (std::size_t i = 0; i < prepared.clusters.size(); ++i)
+            if (!prepared.clusters[i].empty())
+                validate_cluster_tree(prepared.clusters[i], model.submeshes[i], model.indices.size());
+    }
+    const auto valid_range = [&](std::uint64_t first, std::uint64_t count) {
+        return first <= model.indices.size() && count <= model.indices.size() - first;
+    };
+    glm::vec3 minimum(
+        std::numeric_limits<float>::max());
+    glm::vec3 maximum(
+        std::numeric_limits<float>::lowest());
+    // The enclosing shell is a rasterization surface, not part of model/physics bounds.
+    auto original_vertices = model.vertices.size();
+    const auto remove_proxy = [&](std::size_t count) {
+        if (count > original_vertices) throw std::invalid_argument("Impostor exceeds its vertex range");
+        original_vertices -= count;
+    };
+    if (model.spherical_impostor) remove_proxy(spherical_impostor_vertex_count);
+    for (const auto& card : model.impostors) {
+        if (card.points.size() < 3) throw std::invalid_argument("Missing impostor vertices");
+        remove_proxy(card.geometry == ImpostorGeometry::horizontal_strips
+            ? card.points.size()/4*6 : (card.points.size()-2)*3);
+    }
+    for (const CookedModelVertex& source : std::span(model.vertices).first(original_vertices)) {
+        const glm::vec3 position{
+            source.position[0U],
+            source.position[1U],
+            source.position[2U],
+        };
+        minimum = glm::min(minimum, position);
+        maximum = glm::max(maximum, position);
+    }
+
+    if (prepared.entry_lod) {
+        const auto& shape = model.collision.local_bounds;
+        for (int axis = 0; axis < 3; ++axis) {
+            const auto i = static_cast<std::size_t>(axis);
+            minimum[axis] = shape.center.at(i) - shape.half_extents.at(i);
+            maximum[axis] = shape.center.at(i) + shape.half_extents.at(i);
+        }
+    }
+    data.minimum = minimum;
+    data.maximum = maximum;
+    if (options.vertices == ModelVertexFormat::packed) {
+        data.packed.reserve(model.vertices.size());
+        for (const auto& vertex : model.vertices) data.packed.push_back(pack_model_vertex(vertex));
+    }
+
+    const auto extent = maximum - minimum;
+    const float largest = std::max({extent.x, extent.y, extent.z});
+    const bool skin_shadow = options.skin_shadow(prepared);
+    const bool spot_shadow = options.spot_shadows && (model.is_skinned() || largest <= 9.F);
+    const auto budget = options.shadow_index_limit(prepared);
+    const auto proxies = model.impostors.size() + std::size_t(model.spherical_impostor.has_value());
+    if (proxies > model.submeshes.size()) throw std::invalid_argument("Missing impostor sections");
+    std::vector<std::uint64_t> edges;
+    std::vector<std::uint32_t> scratch;
+    data.sections.reserve(model.submeshes.size());
+    for (std::size_t submesh_index = 0; submesh_index < model.submeshes.size(); ++submesh_index) {
+        const auto& source = model.submeshes[submesh_index];
+        if (!valid_range(source.first_index, source.index_count))
+            throw std::invalid_argument("Invalid primary draw range");
+        for (std::size_t lod = 0; lod < model_lod_count; ++lod)
+            if (!valid_range(source.lod_first[lod], source.lod_count[lod]))
+                throw std::invalid_argument("Invalid draw LOD range");
+        auto& section = data.sections.emplace_back();
+        const auto& materials = model.materials;
+        const bool assigned = source.material_index < materials.size();
+        const auto coverage = assigned ? materials[source.material_index].coverage : 0U;
+        const auto morph = assigned ? materials[source.material_index].morph : StaticMorph{};
+        const auto material_type = assigned ? materials[source.material_index].factors.model : PbrMaterial{}.model;
+        if (!model.is_skinned() && !morph.flags &&
+            !(coverage & (material_coverage_two_sided_bit | material_coverage_alpha_mask_bit |
+                          material_coverage_transparent_mask))) {
+            section.closed_shadow_shell = closed_shadow_shell(model,
+                std::span{model.indices}.subspan(source.first_index, source.index_count), edges);
+        }
+        // Keep the vertex shader's flipped V and LOD0 bounds at every
+        // distance so that fading stays stationary.
+        glm::vec2 minimum_uv(std::numeric_limits<float>::max());
+        glm::vec2 maximum_uv(std::numeric_limits<float>::lowest());
+        const bool skinned_lods = model.skinned_lods && model.is_skinned();
+        glm::vec3 lo(std::numeric_limits<float>::max()), hi(std::numeric_limits<float>::lowest());
+        for (std::uint64_t i = source.first_index;
+             i < source.first_index + source.index_count; ++i) {
+            const auto& vertex = model.vertices[model.indices[static_cast<std::size_t>(i)]];
+            if (skinned_lods) {
+                const glm::vec3 p(vertex.position[0], vertex.position[1], vertex.position[2]);
+                lo = glm::min(lo, p);
+                hi = glm::max(hi, p);
+            }
+            const auto& uv = vertex.texcoord;
+            const glm::vec2 coordinate(uv[0], 1.0F - uv[1]);
+            minimum_uv = glm::min(minimum_uv, coordinate);
+            maximum_uv = glm::max(maximum_uv, coordinate);
+        }
+        glm::vec4 lod_sphere{};
+        std::array<std::uint32_t, model_lod_count> vertex_end{};
+        if (skinned_lods && source.index_count) {
+            if (prepared.entry_lod && submesh_index<model.collision.submesh_boxes.size()) {
+                const auto& box = model.collision.submesh_boxes[submesh_index];
+                for (int axis = 0; axis < 3; ++axis) {
+                    const auto i = static_cast<std::size_t>(axis);
+                    lo[axis] = box.center.at(i) - box.half_extents.at(i);
+                    hi[axis] = box.center.at(i) + box.half_extents.at(i);
+                }
+            }
+            lod_sphere = glm::vec4((lo + hi) * .5F, std::max(glm::length(hi - lo) * .5F, 1.e-5F));
+            for (std::size_t lod = 0; lod < model_lod_count; ++lod) {
+                const auto indices = std::span{model.indices}.subspan(source.lod_first[lod], source.lod_count[lod]);
+                if (!indices.empty()) vertex_end[lod] = 1U + *std::ranges::max_element(indices);
+            }
+        }
+        section.uv_bounds = glm::vec4(minimum_uv, maximum_uv);
+        section.lod_sphere = lod_sphere;
+        section.vertex_end = vertex_end;
+        // Coarse light geometry only. Camera indices, coverage, and the
+        // active skinned vertex prefix must remain valid independently.
+        if ((skin_shadow || spot_shadow) && budget > data.shadow_indices.size() &&
+            !morph.flags && source.index_count >= 2400 && source.index_count <= 3000000 &&
+            submesh_index < model.submeshes.size() - proxies &&
+            !(coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask)) &&
+            material_type != MaterialModel::strand_hair && material_type != MaterialModel::gpu_grass) {
+            const auto input = std::span{model.indices}.subspan(source.first_index, source.index_count);
+            scratch.resize(input.size());
+            constexpr float target_error = .018F;
+            float relative_error = 0.F;
+            const auto count = meshopt_simplifySloppy(scratch.data(), input.data(), input.size(),
+                model.vertices.front().position.data(), model.vertices.size(), sizeof(CookedModelVertex),
+                nullptr, std::clamp<std::size_t>(input.size() / 16U, 300U, 4800U), target_error, &relative_error);
+            if (count >= 12 && count < input.size() && count <= budget - data.shadow_indices.size()) {
+                const auto simplified = std::span{scratch}.first(count);
+                ShadowIndexRange range{};
+                if (skin_shadow && std::isfinite(relative_error) && largest > 0.F) {
+                    const auto last = *std::ranges::max_element(simplified);
+                    range.levels = skin_shadow_levels(static_cast<unsigned>(count), last, source.lod_count, vertex_end);
+                    range.error = std::max(relative_error, target_error) * largest;
+                }
+                if (options.spot_shadows || range.levels) {
+                    range.first = static_cast<unsigned>(model.indices.size() + data.shadow_indices.size());
+                    range.count = static_cast<unsigned>(count);
+                    section.shadow = range;
+                    data.shadow_indices.insert(data.shadow_indices.end(), simplified.begin(), simplified.end());
+                }
+            }
+        }
+        auto& joint_bounds = section.joint_bounds;
+        if ((!model.vegetation || morph.flags) && material_type != MaterialModel::gpu_grass &&
+            !(coverage & material_grass_wind_bit)) {
+            struct Range {
+                glm::vec3 lo{std::numeric_limits<float>::max()}, hi{std::numeric_limits<float>::lowest()};
+                void add(glm::vec3 p) { lo = glm::min(lo, p); hi = glm::max(hi, p); }
+                Bounds bounds() const { return {(lo + hi) * .5F, (hi - lo) * .5F + glm::vec3(.0001F)}; }
+            };
+            Range part;
+            std::vector<Range> influences(model.skeleton.bones.size());
+            if (model.is_skinned() && (influences.empty() || model.skin_vertices.size() != model.vertices.size()))
+                throw std::invalid_argument("Invalid skin ranges for geometry preparation");
+            for (std::size_t lod = 0; lod < model_lod_count; ++lod) {
+                if (lod && source.lod_first[lod] == source.lod_first[lod - 1] &&
+                    source.lod_count[lod] == source.lod_count[lod - 1]) continue;
+                for (const auto index : std::span{model.indices}.subspan(source.lod_first[lod], source.lod_count[lod])) {
+                    const auto& pos = model.vertices[index].position;
+                    const glm::vec3 p(pos[0], pos[1], pos[2]);
+                    part.add(p);
+                    if (morph.flags) {
+                        const auto& vertex = model.vertices[index];
+                        const float distance = vertex.texcoord[0];
+                        if (morph.flags & StaticMorph::along_tangent) {
+                            // Also cover SNORM quantization and normalization on packed uploads.
+                            const glm::vec3 direction(vertex.tangent[0], vertex.tangent[1], vertex.tangent[2]);
+                            const auto reach = glm::max(glm::abs(direction), glm::vec3(1)) * std::abs(distance);
+                            part.add(p - reach);
+                            part.add(p + reach);
+                        } else {
+                            part.add(p - glm::vec3(0, distance, 0));
+                        }
+                    }
+                    if (!model.is_skinned()) continue;
+                    const auto& skin = model.skin_vertices[index];
+                    for (std::size_t k = 0; k < skin.weights.size(); ++k) {
+                        if (skin.weights[k] > 0.F || k == 0U)
+                            influences[std::min<std::size_t>(skin.joints[k], influences.size() - 1U)].add(p);
+                    }
+                }
+            }
+            if (part.lo.x <= part.hi.x) section.geometry_bounds = part.bounds();
+            for (std::size_t j = 0; j < influences.size(); ++j)
+                if (influences[j].lo.x <= influences[j].hi.x)
+                    joint_bounds.push_back({static_cast<std::uint32_t>(j), influences[j].bounds()});
+        }
+    }
+    return data;
+}
+
+void AssetPreparation::start() {
+    if (worker_.joinable()) return;
     stopping_ = false;
+    high_water_bytes_ = 0;
     worker_ = std::jthread([this] {
         for (;;) {
             Request request;
             {
                 std::unique_lock lock(mutex_);
-                wake_.wait(lock, [this] {
-                    return stopping_ || std::ranges::any_of(
-                                            requests_, [](const auto &r) { return r.has_value(); });
-                });
-                if (stopping_) {
-                    return;
-                }
-                auto request_slot =
-                    std::ranges::find_if(requests_, [](const auto &r) { return r.has_value(); });
-                if (request_slot == requests_.end() || !request_slot->has_value()) {
-                    continue;
-                }
-                request = std::move(request_slot->value());
-                request_slot->reset();
+                wake_.wait(lock, [this] { return stopping_ || next_.has_value(); });
+                if (stopping_) return;
+                request = std::move(*next_);
+                next_.reset();
+                accepting_.store(true, std::memory_order_release);
             }
-            auto result = prepare_model_asset(std::move(request.root), std::move(request.path),
-                                              request.resident_textures, request.clustered, request.mesh_shaders,request.requested_lod);
-            {
-                std::lock_guard lock(mutex_);
-                if (stopping_) {
-                    return;
+            const ResidentTexturePaths resident(request.resident_textures.begin(), request.resident_textures.end());
+            for (auto& source : request.sources) {
+                PreparedModelUpload result;
+                result.source = prepare_one_model(std::move(source.root), std::move(source.path),
+                    resident, request.clustered, request.mesh_shaders, source.requested_lod);
+                try {
+                    result.draws = prepare_model_draw_data(result.source, request.draw_options);
+                } catch (const std::exception& e) {
+                    result.source.model.reset();
+                    result.source.error = e.what();
                 }
-                auto slot =
-                    std::ranges::find_if(results_, [](const auto &r) { return !r.has_value(); });
-                assert(slot != results_.end());
-                slot->emplace(std::move(result));
-                ready_.fetch_add(1, std::memory_order_release);
+                // One complete model can exceed the queue watermark when its
+                // packed representation coexists with the source. Admit it
+                // alone and report its actual size instead of stalling forever.
+                const auto bytes = result.source.upload_bytes + result.draws.storage_bytes() + sizeof(result);
+                std::unique_lock lock(mutex_);
+                wake_.wait(lock, [this,bytes] {
+                    return stopping_ || results_.empty() || (ready_bytes_ < maximum_prepared_asset_bytes &&
+                        bytes <= maximum_prepared_asset_bytes - ready_bytes_);
+                });
+                if (stopping_) return;
+                ready_bytes_ += bytes;
+                results_.push_back(std::move(result));
+                ready_.store(true, std::memory_order_release);
             }
         }
     });
+    accepting_.store(true, std::memory_order_release);
 }
+
 void AssetPreparation::stop() noexcept {
-    if (!worker_.joinable()) {
-        return;
-    }
+    if (!worker_.joinable()) return;
     {
         std::lock_guard lock(mutex_);
         stopping_ = true;
+        accepting_.store(false, std::memory_order_release);
     }
     wake_.notify_one();
     worker_.join();
-    for (auto &r : requests_) {
-        r.reset();
-    }
-    for (auto &r : results_) {
-        r.reset();
-    }
-    ready_.store(0, std::memory_order_relaxed);
-    outstanding_ = 0;
+    next_.reset();
+    results_.clear();
+    ready_.store(false, std::memory_order_relaxed);
+    ready_bytes_ = 0;
 }
-bool AssetPreparation::request(std::filesystem::path root, std::string path,
-    std::vector<std::string> resident_textures, bool clustered, MeshShaderMode mesh_shaders,unsigned requested_lod) {
-    std::lock_guard lock(mutex_);
-    if (stopping_ || !worker_.joinable() || outstanding_ == requests_.size()) {
-        return false;
+
+bool AssetPreparation::request(std::vector<Source> sources, std::vector<std::string> resident_textures,
+                               bool clustered, MeshShaderMode mesh_shaders, ModelDrawOptions draw_options) {
+    if (sources.empty()) return false;
+    {
+        std::lock_guard lock(mutex_);
+        if (stopping_ || !worker_.joinable() || next_) return false;
+        next_.emplace(Request{std::move(sources), std::move(resident_textures), clustered, mesh_shaders, draw_options});
+        accepting_.store(false, std::memory_order_release);
     }
-    const auto slot = std::ranges::find_if(requests_, [](const auto &r) { return !r.has_value(); });
-    slot->emplace(Request{std::move(root), std::move(path), std::move(resident_textures), clustered, mesh_shaders,requested_lod});
-    high_water_ = std::max(high_water_, static_cast<std::size_t>(++outstanding_));
     wake_.notify_one();
     return true;
 }
-std::optional<PreparedModel> AssetPreparation::poll() {
-    // Idle steady state never takes the worker mutex. Acquire publishes a
-    // completed result; mutex protects transfer and reuse of its bounded slot.
-    if (ready_.load(std::memory_order_acquire) == 0) {
-        return {};
+
+std::vector<PreparedModelUpload> AssetPreparation::poll() {
+    if (!ready_.load(std::memory_order_acquire)) return {};
+    std::vector<PreparedModelUpload> result;
+    {
+        std::lock_guard lock(mutex_);
+        result.swap(results_);
+        high_water_bytes_ = std::max(high_water_bytes_, ready_bytes_);
+        ready_bytes_ = 0;
+        ready_.store(false, std::memory_order_relaxed);
     }
-    std::lock_guard lock(mutex_);
-    auto slot = std::ranges::find_if(results_, [](const auto &r) { return r.has_value(); });
-    auto result = std::move(*slot);
-    slot->reset();
-    ready_.fetch_sub(1, std::memory_order_relaxed);
-    --outstanding_;
+    wake_.notify_one();
     return result;
 }
 } // namespace nane

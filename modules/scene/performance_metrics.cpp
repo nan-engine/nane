@@ -613,6 +613,12 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     integer("cluster_groups", result.cluster_groups);
     integer("visible_clusters", result.clusters);
     integer("visible_cluster_leaves", result.cluster_leaves);
+    integer("cluster_input_triangles", result.cluster_input_triangles);
+    integer("cluster_triangles", result.cluster_triangles);
+    integer("cluster_instances", result.cluster_instances);
+    integer("cluster_coarse_draws", result.cluster_coarse_draws);
+    integer("cluster_fallbacks", result.cluster_fallbacks);
+    integer("cluster_command_bytes", result.cluster_command_bytes);
     integer("lod0_instances", result.lod_instances[0]);
     integer("lod1_instances", result.lod_instances[1]);
     integer("lod2_instances", result.lod_instances[2]);
@@ -648,6 +654,13 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     boolean("cascade_cache", result.lighting.cascade_cache);
     integer("shadow_passes_total", result.lighting_statistics.shadow_passes);
     integer("shadow_tiles_total", result.lighting_statistics.shadow_tiles);
+    integer("shadow_scene_groups", result.lighting_statistics.shadow_scene_groups);
+    integer("shadow_scene_sources", result.lighting_statistics.shadow_scene_sources);
+    integer("shadow_work_groups", result.lighting_statistics.shadow_work_groups);
+    integer("shadow_work_sources", result.lighting_statistics.shadow_work_sources);
+    integer("shadow_compact_updates_total", result.lighting_statistics.shadow_compact_updates);
+    integer("shadow_batch_calls_total", result.lighting_statistics.shadow_batch_calls);
+    integer("shadow_batch_groups_total", result.lighting_statistics.shadow_batch_groups);
     append_key(output, "tone_mapper");
     append_json_string(output, to_token(result.tone_mapper));
     output.append(",\n");

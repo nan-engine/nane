@@ -68,12 +68,13 @@ def run(cooker, root):
     folder = assets / "models/_studio_versions/v2/_game"
     folder.mkdir(parents=True)
     files.extend(folder / name for name in ("body.nanemesh", "body.naneskin", "body.nanemorph",
-                                           "body.nanecluster", "body.nanemeshlets",
+                                           "body.nanecluster", "body.nanemeshlets", "body.nanelod",
                                            "skin.nanematerial.json", "base.PNG", "extra.nanetex", "pose.naneanim"))
     for path in files:
         path.write_text("invalid external data")
     tree = check(len(files))
-    assert tree["examples"] == sorted(p.relative_to(root).as_posix() for p in files)
+    assert tree["examples"] == sorted(p.relative_to(root).as_posix() for p in files)[:12]
+    assert "assets/models/_studio_versions/v2/_game/body.nanelod" in tree["examples"]
     before = snapshot()
     for action in ("--inspect-storage", "--storage-report"):
         assert json.loads(call(action, root, diagnostic=True))["physical_assets"] == tree

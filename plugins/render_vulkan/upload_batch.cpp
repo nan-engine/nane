@@ -50,13 +50,17 @@ void UploadBatch::begin(VulkanContext &context, std::size_t capacity) {
     offset_ = 0;
     recording_ = true;
 }
-VkDeviceSize UploadBatch::stage(std::span<const std::byte> bytes) {
+VkDeviceSize UploadBatch::stage(std::span<const std::byte> bytes, std::span<const std::byte> tail) {
     const auto offset = (offset_ + alignment - 1) & ~(alignment - 1);
-    if (!recording_ || offset > staging_.size() || bytes.size() > staging_.size() - offset) {
+    if (!recording_ || offset > staging_.size() || bytes.size() > staging_.size() - offset ||
+        tail.size() > staging_.size() - offset - bytes.size()) {
         throw std::length_error("Asset upload arena overflow");
     }
     staging_.write(bytes, offset);
-    offset_ = offset + bytes.size();
+    // The index tail is contiguous in the destination. No intermediate
+    // concatenation or alignment gap is needed between the two source spans.
+    if (!tail.empty()) staging_.write(tail, offset + bytes.size());
+    offset_ = offset + bytes.size() + tail.size();
     high_water_ = std::max(high_water_, offset_);
     return offset;
 }

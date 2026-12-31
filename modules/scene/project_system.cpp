@@ -1267,6 +1267,7 @@ bool save_project_manifest(
     if (manifest.scene_draw_capacity != default_scene_draw_capacity) encoded["scene_draw_capacity"] = manifest.scene_draw_capacity;
     if (manifest.mesh_shaders != MeshShaderMode::off) encoded["mesh_shaders"] = to_token(manifest.mesh_shaders);
     if (manifest.cluster_lod) encoded["cluster_lod"] = true;
+    if (!manifest.cluster_lod_auto_bake) encoded["cluster_lod_auto_bake"] = false;
     if (manifest.temporal_anti_aliasing) encoded["temporal_anti_aliasing"] = true;
     if (const auto& sun = manifest.solar_day) {
         if (!sun->valid()) { error = "Invalid solar_day."; return false; }
@@ -1391,6 +1392,13 @@ bool load_project_manifest(
             return false;
         }
         parsed.cluster_lod = root["cluster_lod"].get<bool>();
+    }
+    if (root.contains("cluster_lod_auto_bake")) {
+        if (!root["cluster_lod_auto_bake"].is_boolean()) {
+            error = "cluster_lod_auto_bake must be a boolean.";
+            return false;
+        }
+        parsed.cluster_lod_auto_bake = root["cluster_lod_auto_bake"].get<bool>();
     }
     if (root.contains("temporal_anti_aliasing")) {
         if (!root["temporal_anti_aliasing"].is_boolean()) {

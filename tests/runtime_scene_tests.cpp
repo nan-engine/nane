@@ -5,6 +5,7 @@
 #include "model_lod.hpp"
 #include "gpu_grass.hpp"
 #include "asset_preparation.hpp"
+#include "prepared_topology.hpp"
 #include <filesystem>
 #include <fstream>
 #include <glm/gtc/matrix_transform.hpp>
@@ -22,6 +23,85 @@ void expect(bool result, const char *message) {
         std::fprintf(stderr, "FAILED: %s\n", message);
         std::exit(1);
     }
+}
+
+void prepared_section_tests() {
+    nane::PreparedModel entry;
+    auto& model = entry.model.emplace();
+    model.vertices = {{.position={0,0,0}}, {.position={1,0,0}}, {.position={0,1,0}}, {.position={0,0,1}}};
+    model.indices = {0,2,1, 0,3,2, 0,1,3, 1,2,3};
+    model.materials.resize(1);
+    auto& part = model.submeshes.emplace_back();
+    part.index_count = part.lod_count[0] = 12;
+    auto draws = nane::prepare_model_draw_data(entry, {});
+    const auto& shell = draws.sections.at(0);
+    expect(shell.closed_shadow_shell && shell.geometry_bounds &&
+           shell.geometry_bounds->center == glm::vec3(.5F) && draws.maximum == glm::vec3(1.F),
+           "oriented closed shell and dimensions are ready before GPU publication");
+    std::swap(model.indices[0], model.indices[1]);
+    expect(!nane::prepare_model_draw_data(entry, {}).sections.at(0).closed_shadow_shell,
+           "inconsistent face winding remains double-sided for shadows");
+    std::swap(model.indices[0], model.indices[1]);
+    model.materials[0].coverage = nane::material_coverage_two_sided_bit;
+    expect(!nane::prepare_model_draw_data(entry, {}).sections.at(0).closed_shadow_shell,
+           "authored two-sided coverage overrides topology");
+    draws.sections.resize(3);
+    draws.sections[0].shadow = {12, 3, 0, 0};
+    draws.sections[1].shadow = {15, 6, 0, 0};
+    draws.sections[2].shadow = {21, 3, 0, 0};
+    draws.shadow_indices = {1, 2, 3, 0, 2, 1, 0, 1, 3, 0, 3, 2};
+    draws.fit_shadow_indices(model, 6);
+    expect(draws.shadow_indices == std::vector<unsigned>({1, 2, 3, 0, 3, 2}) &&
+           !draws.sections[1].shadow.count && draws.sections[2].shadow.first == 15,
+           "a range can still fit after a larger skipped section");
+}
+
+void prepared_shadow_tests() {
+    nane::PreparedModel entry;
+    auto& mesh = entry.model.emplace();
+    // The grid spacing must be finer than the simplifier's error bound.
+    constexpr unsigned width = 193;
+    for (unsigned y = 0; y < width; ++y) {
+        for (unsigned x = 0; x < width; ++x) {
+            mesh.vertices.push_back({.position = {float(x) / (width-1), 0, float(y) / (width-1)}});
+            if (x + 1 == width || y + 1 == width) continue;
+            const auto i = y * width + x;
+            mesh.indices.insert(mesh.indices.end(), {i, i + width, i + 1, i + 1, i + width, i + width + 1});
+        }
+    }
+    const auto original = mesh.indices;
+    const auto base = mesh.indices.size();
+    mesh.submeshes.push_back({.index_count = base});
+    mesh.materials.resize(1);
+    mesh.submeshes.front().lod_count[0] = static_cast<unsigned>(base);
+    entry.upload_bytes = mesh.vertices.size()*sizeof(nane::CookedModelVertex) + base*sizeof(unsigned) + 512;
+    const nane::ModelDrawOptions light{nane::ModelVertexFormat::float32, true, false};
+    auto prepared = nane::prepare_model_draw_data(entry, light);
+    const auto range = prepared.sections.at(0).shadow;
+    expect(range.count >= 12 && range.first == base && prepared.shadow_indices.size() == range.count &&
+           prepared.shadow_bytes() == range.count*sizeof(unsigned) && !range.levels &&
+           mesh.indices == original && prepared.sections.front().geometry_bounds,
+           "a small rigid caster gets a separate shadow range after the unchanged camera mesh");
+    expect(nane::prepare_model_draw_data(entry, {}).shadow_indices.empty(),
+           "no separate indices without a shadow consumer");
+    mesh.materials.front().coverage = nane::material_coverage_alpha_mask_bit;
+    expect(nane::prepare_model_draw_data(entry, light).shadow_indices.empty(),
+           "simplified shadows cannot replace alpha coverage");
+    mesh.materials.front().coverage = 0U;
+    entry.upload_bytes = nane::maximum_prepared_asset_bytes - 8;
+    expect(nane::prepare_model_draw_data(entry, light).shadow_indices.empty(),
+           "required upload data wins over optional light geometry");
+    prepared.fit_shadow_indices(mesh, range.count - 1U);
+    expect(prepared.shadow_indices.empty() && !prepared.sections.front().shadow.count,
+           "an incomplete shadow range is never published");
+    mesh.submeshes.front().first_index = UINT64_MAX;
+    bool rejected = false;
+    try {
+        (void)nane::prepare_model_draw_data(entry, light);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    expect(rejected, "in-memory preview ranges are checked before indexing");
 }
 
 void cluster_lod_tests() {
@@ -42,7 +122,18 @@ void cluster_lod_tests() {
     terrain.submeshes.push_back({.index_count = base});
     // A prebaked asset may contain unreferenced coarse geometry after its base.
     terrain.indices.push_back(0); terrain.indices.push_back(1); terrain.indices.push_back(2);
+    auto& source = terrain.submeshes[0];
+    source.lod_count = {static_cast<unsigned>(base), 3};
+    source.lod_first[1] = static_cast<unsigned>(base);
+    source.lod_error[1] = 0.25F;
+    const auto original = terrain;
+    const auto leaves_at = original.indices.size();
     const auto forest = nane::prepare_cluster_lod(terrain);
+    expect(std::ranges::equal(original.indices, std::span{terrain.indices}.first(leaves_at)) &&
+           terrain.submeshes[0].lod_count == original.submeshes[0].lod_count &&
+           terrain.submeshes[0].lod_first == original.submeshes[0].lod_first &&
+           terrain.submeshes[0].lod_error == original.submeshes[0].lod_error,
+           "Hybrid leaves all ordinary levels intact");
     const auto& tree = forest.at(0);
     expect(tree.size() > 3 && tree[0].end == tree.size() && tree[0].index_count < base && tree[0].index_count,
            "CLOD builds a simplified root from base geometry");
@@ -52,8 +143,10 @@ void cluster_lod_tests() {
         expect(node.end > i && node.end <= tree.size() && node.first_index + node.index_count <= terrain.indices.size(),
                "CLOD escape and index bounds");
         if (node.leaves == 1) {
-            expect(node.end == i + 1 && node.first_index + node.index_count <= base, "CLOD exact leaf geometry");
-            for (unsigned t = node.first_index / 3; t < (node.first_index + node.index_count) / 3; ++t) ++coverage[t];
+            expect(node.end == i + 1 && node.first_index >= leaves_at &&
+                   node.first_index + node.index_count <= leaves_at + base, "CLOD exact leaf geometry");
+            for (unsigned t = node.first_index / 3; t < (node.first_index + node.index_count) / 3; ++t)
+                ++coverage[t - leaves_at / 3];
             continue;
         }
         const auto& left = tree[i + 1];
@@ -70,6 +163,49 @@ void cluster_lod_tests() {
         if (p[0] == 0 || p[2] == 0 || p[0] == width-1 || p[2] == width-1)
             expect(in_root[i], "CLOD preserves every landscape tile seam vertex");
     }
+
+    auto mixed = original;
+    mixed.materials.emplace_back().tessellation.enabled_flag = 1U;
+    mixed.submeshes.push_back({.first_index=base,.index_count=3,.material_index=1});
+    const auto bytes = nane::bake_cluster_lods(mixed, {});
+    expect(!bytes.empty() && nane::bake_cluster_lods(mixed, {}, {8192}).empty(), "per-project cook policy");
+    auto stale = mixed;
+    stale.vertices[0].position[0] += 1;
+    nane::ClusterLodForest loaded;
+    expect(!nane::apply_cluster_lods(stale, loaded, bytes) && loaded.empty() && stale.indices == mixed.indices,
+           "stale supplement leaves the original model unchanged");
+    auto damaged = bytes;
+    damaged.back() ^= 1; // wrong leaf count would invalidate the draw capacity proof
+    bool rejected = false;
+    try { static_cast<void>(nane::apply_cluster_lods(mixed, loaded, damaged)); }
+    catch (const std::runtime_error&) { rejected = true; }
+    expect(rejected && loaded.empty() && mixed.indices == original.indices, "broken tree rejected atomically");
+    mixed.indices.insert(mixed.indices.end(), {1,2,3}); // another prepared LOD may have arrived first
+    expect(nane::apply_cluster_lods(mixed, loaded, bytes) && loaded.size() == 2 &&
+           !loaded[0].empty() && loaded[1].empty() && loaded[0].front().first_index >= leaves_at + 3 &&
+           mixed.submeshes[0].lod_first[1] == base && mixed.indices[leaves_at] == 1,
+           "mounted hybrid tree and ordinary levels may share an asset");
+
+    nane::PreparedModel preview;
+    preview.model = mixed;
+    const auto invalid_preview = [&] {
+        try { static_cast<void>(nane::prepare_model_draw_data(preview, {})); }
+        catch (const std::exception&) { return true; }
+        return false;
+    };
+    preview.clusters = loaded;
+    expect(!invalid_preview(), "valid mixed preview");
+    preview.clusters[0].front().extent.x = 0.F;
+    expect(invalid_preview(), "reject a parent that does not enclose its children");
+    preview.clusters = loaded;
+    preview.clusters[0].back().first_index = UINT32_MAX;
+    expect(invalid_preview(), "reject out-of-bounds leaf indices");
+    preview.clusters = loaded;
+    preview.clusters[0][1].center_error.w = std::numeric_limits<float>::quiet_NaN();
+    expect(invalid_preview(), "reject unordered cluster error");
+    preview.clusters = loaded;
+    preview.clusters.pop_back();
+    expect(invalid_preview(), "reject incomplete cluster section tables");
 }
 
 void spom_lod_tests() {
@@ -479,6 +615,8 @@ void geometry_optimization_tests() {
 }
 
 int main() {
+    prepared_section_tests();
+    prepared_shadow_tests();
     cluster_lod_tests();
     lod_transform_scale_tests();
     spom_lod_tests();
@@ -1173,41 +1311,69 @@ int main() {
         nane::AssetPreparation resident_worker;
         resident_worker.start();
         auto owned_snapshot = resident;
-        expect(resident_worker.request(root, "triangle.naneasset.json", owned_snapshot), "queue resident-texture snapshot");
+        expect(resident_worker.request({{root, "triangle.naneasset.json"}}, owned_snapshot, false,
+                                       nane::MeshShaderMode::off, {nane::ModelVertexFormat::packed}), "queue resident-texture snapshot");
         owned_snapshot.clear();
-        std::optional<nane::PreparedModel> result;
+        std::vector<nane::PreparedModelUpload> result;
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (!result && std::chrono::steady_clock::now() < until) {
+        while (result.empty() && std::chrono::steady_clock::now() < until) {
             result = resident_worker.poll();
-            if (!result) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (result.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
-        expect(result && result->model && result->textures.empty(), "worker owns resident snapshot after caller clears it");
+        expect(result.size() == 1 && result.front().source.model && result.front().source.textures.empty(),
+               "worker owns resident snapshot after caller clears it");
+        if (result.size() == 1 && result.front().source.model) {
+            const auto& upload = result.front();
+            const auto& original = *upload.source.model;
+            const auto& draws = upload.draws;
+            bool matches = draws.packed.size() == original.vertices.size() && !draws.packed.empty();
+            for (std::size_t i = 0; matches && i < draws.packed.size(); ++i) {
+                const auto packed = nane::pack_model_vertex(original.vertices[i]);
+                const auto& actual = draws.packed[i];
+                matches = packed.position == actual.position && packed.texcoord == actual.texcoord &&
+                          packed.tangent == actual.tangent && packed.normal == actual.normal;
+            }
+            expect(matches && resident_worker.high_water_bytes() >=
+                   upload.source.upload_bytes + draws.storage_bytes() + sizeof(upload),
+                   "queue owns and charges the exact packed vertex stream");
+            const auto floats = nane::prepare_model_draw_data(upload.source, {nane::ModelVertexFormat::float32});
+            expect(floats.packed.empty() && draws.sections.size() == 1 && floats.sections.size() == 1 &&
+                   !draws.sections.front().closed_shadow_shell && draws.sections.front().geometry_bounds &&
+                   draws.sections.front().uv_bounds == floats.sections.front().uv_bounds &&
+                   floats.minimum == draws.minimum && floats.maximum == draws.maximum,
+                   "float32 needs no duplicate vertex stream and retains the same open section");
+        }
         resident_worker.stop();
         std::filesystem::remove_all(root);
     }
     nane::AssetPreparation worker;
     worker.start();
-    expect(worker.request(std::filesystem::current_path(), "missing-a.naneasset.json"),
-           "queue asset preparation");
-    expect(worker.request(std::filesystem::current_path(), "missing-b.naneasset.json"),
-           "second bounded job");
-    expect(!worker.request(std::filesystem::current_path(), "missing-c.naneasset.json"),
-           "outstanding job limit includes completed results");
+    constexpr unsigned jobs = 41;
+    const auto missing = [](unsigned index) { return "missing-" + std::to_string(index) + ".naneasset.json"; };
+    std::vector<nane::AssetPreparation::Source> paths;
+    for (unsigned i = 0; i < jobs; ++i) paths.push_back({std::filesystem::current_path(),missing(i)});
+    expect(worker.accepting() && worker.request(std::move(paths)), "queue a list of model preparations");
     unsigned completed = 0;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (completed < 2 && std::chrono::steady_clock::now() < deadline) {
-        if (auto result = worker.poll()) {
-            expect(!result->model && !result->error.empty(), "owned preparation error");
-            ++completed;
-        } else {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    bool second = false;
+    while (completed < jobs+1 && std::chrono::steady_clock::now() < deadline) {
+        if (!second && worker.accepting()) {
+            second = worker.request({{std::filesystem::current_path(),missing(jobs)}});
         }
+        const auto results = worker.poll();
+        for (const auto& result : results) {
+            expect(!result.source.model && !result.source.error.empty() && result.source.path == missing(completed),
+                   "successive request lists retain FIFO order, including failures");
+            ++completed;
+        }
+        if (results.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    expect(completed == 2 && worker.high_water() == 2, "both bounded jobs complete");
+    expect(second && completed == jobs+1 && worker.high_water_bytes() >= sizeof(nane::PreparedModel) &&
+           worker.high_water_bytes() <= nane::maximum_prepared_asset_bytes, "bounded ready bytes");
     worker.stop();
+    expect(!worker.accepting() && worker.poll().empty(), "no completed work after stop");
     worker.start();
-    expect(worker.request(std::filesystem::current_path(), "cancel.naneasset.json"),
-           "restart worker");
+    expect(worker.request({{std::filesystem::current_path(), "cancel.naneasset.json"}}), "restart worker");
     worker.stop();
     worker.stop();
     std::puts("Runtime history, conservative visibility and LOD tests passed.");

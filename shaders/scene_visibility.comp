@@ -73,9 +73,11 @@ bool occludedGrid(vec3 center,vec3 extent) {
     return true;
 }
 #define NANE_HIZ_VIEW config
+#define NANE_HIZ_CAMERA
 #include "hiz_occlusion.glsl"
 bool occludedHiz(Instance instance,vec3 center,vec3 extent) {
-    if (instance.row0!=instance.previous0 || instance.row1!=instance.previous1 || instance.row2!=instance.previous2) {
+    if ((config.flags.z & 8u)==0u &&
+        (instance.row0!=instance.previous0 || instance.row1!=instance.previous1 || instance.row2!=instance.previous2)) {
         return false;
     }
     return occludedBounds(center,extent,config.hizViewProjection,config.hizParams,config.guardError.xy);
@@ -260,6 +262,20 @@ shared uint reservations[kModelLods];
 #ifdef NANE_VISIBILITY_BINNED
 shared uint localBinCounts[kModelLods*kDepthBins];
 shared uint binReservations[kModelLods*kDepthBins];
+
+// Each source enters a given LOD at most once, including a transition.
+// For 2..15 instances all 16 counters fit in two words without carries.
+// A singleton has only one possible output position.
+uint reserveBin(uint cmd, uint bin, uint count) {
+    uvec2 range = groups[cmd / kModelLods].range.xy;
+    uint size = range.y;
+    uint base = kBinCountsBase + range.x + (cmd % kModelLods) * config.flags.x;
+    if (size >= kDepthBins) return atomicAdd(indices[base + bin], count);
+    if (size == 1u) return atomicAdd(indices[base], count);
+    uint shift = binShift(bin);
+    uint old = atomicAdd(indices[base + (bin >> 3u)], count << shift);
+    return (old >> shift) & 15u;
+}
 #endif
 void main() {
     uint lane=gl_LocalInvocationID.x,id=gl_GlobalInvocationID.x;
@@ -318,7 +334,7 @@ void main() {
         uint bLod=lane/kDepthBins;
         uint bBin=lane-bLod*kDepthBins;
         uint cmd=commonGroup*kModelLods+bLod;
-        binReservations[lane]=atomicAdd(indices[kBinCountsBase+cmd*kDepthBins+bBin],localBinCounts[lane]);
+        binReservations[lane]=reserveBin(cmd,bBin,localBinCounts[lane]);
     }
 #else
     if (homogeneous && lane<kModelLods && localCounts[lane]>0) {
@@ -343,17 +359,17 @@ void main() {
             uint commandIndex = groupIndex * kModelLods + lod;
             uint binOffset = homogeneous
                 ? binReservations[lod * kDepthBins + depthBin] + offset
-                : atomicAdd(indices[kBinCountsBase + commandIndex * kDepthBins + depthBin], 1u);
+                : reserveBin(commandIndex, depthBin, 1u);
             uint token = fading
                 ? lodToken(id, uintBitsToFloat(history.z), false, pattern) : representationToken;
             uint header = 1u | (depthBin << 1u) | (commandIndex << 5u)
-                | (fading ? (1u << 21u) : 0u) | ((history.x & 7u) << 22u);
+                | (fading ? kBinFade : 0u) | ((history.x & 7u) << kBinOldLodShift);
             uint oldBinOffset = 0u;
             if (fading) {
                 uint oldCommand = groupIndex * kModelLods + history.x;
                 oldBinOffset = homogeneous
                     ? binReservations[history.x * kDepthBins + depthBin] + oldOffset
-                    : atomicAdd(indices[kBinCountsBase + oldCommand * kDepthBins + depthBin], 1u);
+                    : reserveBin(oldCommand, depthBin, 1u);
             }
             indices[scratchOffset + 0u] = header;
             indices[scratchOffset + 1u] = binOffset;
@@ -367,11 +383,18 @@ void main() {
     if (result==0) {
         uint commandIndex=groupIndex*kModelLods+lod;
         offset=homogeneous ? reservations[lod]+offset : atomicAdd(draws[commandIndex].instanceCount,1);
+        // The first instance of each nonempty command marks its LOD once.
+        // This tail is only present while demand or profiling is active.
+        uint feedback = config.flags.z >> 4u;
+        if (feedback != 0u && offset == 0u && draws[commandIndex].indexCount != 0u)
+            atomicOr(indices[feedback + groupIndex], 1u << lod);
         indices[draws[commandIndex].firstInstance+offset]=fading
             ? lodToken(id,uintBitsToFloat(history.z),false,pattern) : representationToken;
         if (fading) {
             uint oldCommand=groupIndex*kModelLods+history.x;
             oldOffset=homogeneous ? reservations[history.x]+oldOffset : atomicAdd(draws[oldCommand].instanceCount,1);
+            if (feedback != 0u && oldOffset == 0u && draws[oldCommand].indexCount != 0u)
+                atomicOr(indices[feedback + groupIndex], 1u << history.x);
             indices[draws[oldCommand].firstInstance+oldOffset]=lodToken(id,uintBitsToFloat(history.z),true,pattern);
         }
     }

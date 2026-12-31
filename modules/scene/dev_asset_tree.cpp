@@ -36,7 +36,7 @@ bool loose_asset(const fs::path& relative) {
     if (name.starts_with("saves/") && name.ends_with(".nanesave.json")) return false;
     constexpr std::string_view extensions[]{
         ".json", ".nanecanvas", ".nanemesh", ".naneskin", ".nanemorph", ".naneanim", ".nanetex",
-        ".nanecollision", ".nanetopology", ".nanecluster", ".nanemeshlets",
+        ".nanecollision", ".nanetopology", ".nanecluster", ".nanemeshlets", ".nanelod",
         ".bin", ".rgba8", ".png", ".jpg", ".jpeg", ".pgm",
         ".tga", ".hdr", ".bmp", ".dds", ".ktx", ".ktx2", ".exr", ".webp", ".tif", ".tiff",
         ".wav", ".ogg", ".flac", ".mp3", ".fbx", ".obj", ".gltf", ".glb", ".dae", ".ply", ".stl", ".3ds"

@@ -611,6 +611,8 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     REQUIRE(!nane::save_project_manifest(manifest, manifest_path, error));
     manifest.ocean_shader = "harbour";
     manifest.temporal_anti_aliasing = true;
+    manifest.cluster_lod = true;
+    manifest.cluster_lod_auto_bake = false;
     REQUIRE_MSG(nane::save_project_manifest(manifest, manifest_path, error), error);
     REQUIRE(!nane::ship_project(project, destination, shipped, error));
     REQUIRE(!std::filesystem::exists(destination));
@@ -625,6 +627,12 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     const auto surfaces = std::filesystem::path("assets/shaders/custom");
     for (const auto variant : nane::surface_shader_files)
         write_bytes_file(project / surfaces / variant, read_binary_file(*bin / "shaders" / variant));
+    // Only a subset of optional batch stages is present. Ship must validate
+    // and preserve them without making a complete new family mandatory.
+    constexpr std::array companions{nane::surface_batch_shader_files.front(), nane::surface_batch_shader_files.back()};
+    for (const auto variant : companions)
+        write_bytes_file(project / surfaces / variant,
+                         read_binary_file(*bin / "shaders" / variant.substr(std::string_view("surface_").size())));
     // Shipping validates the compute entry point. The separate Vulkan test
     // supplies the full ABI for dispatch and drawing.
     write_bytes_file(project / surfaces / nane::surface_topology_shader,
@@ -715,6 +723,9 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     for (const auto variant : nane::surface_shader_files)
         REQUIRE(read_binary_file(destination / surfaces / variant) ==
                 read_binary_file(project / surfaces / variant));
+    for (const auto variant : companions)
+        REQUIRE(read_binary_file(destination / surfaces / variant) == read_binary_file(project / surfaces / variant));
+    REQUIRE(!std::filesystem::exists(destination / surfaces / nane::surface_batch_shader_files[1]));
     for (const auto variant : nane::ocean_shader_files) {
         REQUIRE(read_binary_file(destination / shader_dir / variant) ==
                 read_binary_file(project / shader_dir / variant));
@@ -723,6 +734,7 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     REQUIRE_MSG(nane::load_project_manifest(destination / nane::project_manifest_filename, installed, error), error);
     REQUIRE(installed.temporal_anti_aliasing && installed.ocean_shader == manifest.ocean_shader);
     REQUIRE(installed.surface_shader == manifest.surface_shader);
+    REQUIRE(installed.cluster_lod && !installed.cluster_lod_auto_bake);
     REQUIRE(shipped.output_directory == std::filesystem::canonical(destination));
 #if defined(_WIN32)
     const std::filesystem::path shipped_executable_name = "shipping_test.exe";

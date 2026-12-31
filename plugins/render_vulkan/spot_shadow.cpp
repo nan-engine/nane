@@ -186,9 +186,7 @@ void VulkanRenderer::create_spot_depth_pipeline() {
         .minLod = 0.0F,
         .maxLod = 0.0F,
     };
-    VK_CHECK(vkCreateSampler(device, &cmp_info, nullptr, p.cmp_sampler.put(device, vkDestroySampler)));
-    context_->set_debug_name(VK_OBJECT_TYPE_SAMPLER, handle_value(p.cmp_sampler.get()),
-                             "Spot shadow comparison sampler");
+    p.cmp_sampler = context_->sampler(cmp_info);
 
     // Keep the same morph slots for direct and GPU-compacted draws.
     const std::array depth_bindings{
@@ -657,7 +655,8 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                 if (!i || key != m.bucket_index) {
                     key = m.bucket_index;
                     const auto& asset = editor_model_assets_[key];
-                    p.asset_buckets.push_back({asset.vertex_buffer.handle(), asset.index_buffer.handle(), i, 0U, bounds});
+                    p.asset_buckets.push_back({asset.vertex_buffer.handle(), asset.index_buffer.handle(), i, 0U,
+                                               bounds, asset.vertex_buffer.offset, asset.index_buffer.offset});
                 } else {
                     auto& old = p.asset_buckets.back().static_bounds;
                     const auto lo = glm::min(bounds.center - bounds.extent, old.center - old.extent);
@@ -774,22 +773,13 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
             VkDeviceSize{batch_tile_idx} * meta_count * sizeof(VkDrawIndexedIndirectCommand);
         const VkDeviceSize count_base_tile =
             VkDeviceSize{batch_tile_idx} * bucket_count * sizeof(std::uint32_t);
-        VkBuffer last_vb = VK_NULL_HANDLE;
-        VkBuffer last_ib = VK_NULL_HANDLE;
         for (std::uint32_t b = 0U; b < bucket_count; ++b) {
             const auto& bucket = p.asset_buckets[b];
             if (!intersects_spot(lamp, bucket.static_bounds) ||
                 !receiver.accepts(bucket.static_bounds, glm::vec3(lamp.position_range))) continue;
-            const VkBuffer vb = bucket.vertex;
-            if (vb != last_vb) {
-                last_vb = vb;
-                constexpr VkDeviceSize zero = 0U;
-                vkCmdBindVertexBuffers(cmd, 0U, 1U, &last_vb, &zero);
-            }
-            if (bucket.index != last_ib) {
-                last_ib = bucket.index;
-                vkCmdBindIndexBuffer(cmd, last_ib, 0U, VK_INDEX_TYPE_UINT32);
-            }
+            // Adjacent buckets may share a buffer but address distinct ranges.
+            vkCmdBindVertexBuffers(cmd, 0U, 1U, &bucket.vertex, &bucket.vertex_base);
+            vkCmdBindIndexBuffer(cmd, bucket.index, bucket.index_base, VK_INDEX_TYPE_UINT32);
             vkCmdDrawIndexedIndirectCount(
                 cmd,
                 f.cull_indirect.handle(),
@@ -839,7 +829,9 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
         const auto& draw = editor_model_draws_[entry.draw_index];
         const auto& asset = editor_model_assets_[draw.asset_index];
         const auto& mesh = asset.submeshes[draw.submesh_index];
-        const auto& vertices = draw.uses_skinned_pool ? skinned_vertex_pool_[skinning_pool_parity_] : asset.vertex_buffer;
+        const auto& skinned = skinned_vertex_pool_[skinning_pool_parity_];
+        const auto vertices = draw.uses_skinned_pool
+            ? ModelBufferRange{skinned.handle(), 0, skinned.size()} : asset.vertex_buffer;
         if (!vertices || (VkDeviceSize(draw.vertex_offset) + asset.vertex_count) * model_vertex_stride_ > vertices.size())
             continue;
         unsigned first = 0, count = 0;
@@ -864,7 +856,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
             p.casters.push_back({entry.order, src, entry.draw_index, first, count, draw.vertex_offset,
                                  pose, caster, {m.x, m.y, m.z}});
             p.raster_draws.push_back({vertices.handle(), asset.index_buffer.handle(), first, count,
-                                      caster, draw.vertex_offset, src});
+                                      caster, draw.vertex_offset, src, vertices.offset, asset.index_buffer.offset});
         }
     }
 
@@ -907,7 +899,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
     stamp(0);
 
     const auto draw_static = [&](const SpotShadowSet::Light& lamp, const SpotReceiver& receiver) {
-        VkBuffer last_vertex{}, last_index{};
+        unsigned last_asset = UINT32_MAX;
         for (const auto& range : p.static_draws) {
             if (!intersects_spot(lamp, range.bounds) ||
                 !receiver.accepts(range.bounds, glm::vec3(lamp.position_range))) continue;
@@ -916,14 +908,11 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
             unsigned instances = 0U;
             const auto flush = [&](unsigned end) {
                 if (!instances) return;
-                if (last_vertex != asset.vertex_buffer.handle()) {
-                    constexpr VkDeviceSize zero = 0;
-                    last_vertex = asset.vertex_buffer.handle();
-                    vkCmdBindVertexBuffers(cmd, 0, 1, &last_vertex, &zero);
-                }
-                if (last_index != asset.index_buffer.handle()) {
-                    last_index = asset.index_buffer.handle();
-                    vkCmdBindIndexBuffer(cmd, last_index, 0, VK_INDEX_TYPE_UINT32);
+                if (draw.asset_index != last_asset) {
+                    last_asset = draw.asset_index;
+                    const auto vb = asset.vertex_buffer.handle();
+                    vkCmdBindVertexBuffers(cmd, 0, 1, &vb, &asset.vertex_buffer.offset);
+                    vkCmdBindIndexBuffer(cmd, asset.index_buffer.handle(), asset.index_buffer.offset, VK_INDEX_TYPE_UINT32);
                 }
                 vkCmdDrawIndexed(cmd, range.index_count, instances, range.first_index, draw.vertex_offset, end - instances);
                 instances = 0;
@@ -1174,6 +1163,7 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
             if (!p.layer_dynamic_draws.empty()) {
                 SpotProjection(lamp, morph_weights_).bind(cmd, p.depth_layout.get());
                 VkBuffer last_v{}, last_i{};
+                VkDeviceSize last_vertex_base{}, last_index_base{};
                 for (unsigned r = 0U; r < dirty.count; ++r) {
                     const auto rect = dirty.rects[r];
                     if (rect.empty()) continue;
@@ -1191,20 +1181,22 @@ void VulkanRenderer::record_spot_shadow(VkCommandBuffer cmd, FrameContext& frame
                         if (!rect.intersects(item.region)) continue;
                         const auto& draw = p.raster_draws[item.draw_pos];
                         if (instances && last_v == draw.vertex && last_i == draw.index &&
+                            last_vertex_base == draw.vertex_base && last_index_base == draw.index_base &&
                             first == draw.first && count == draw.count && vertex_offset == draw.offset &&
                             source + instances == draw.source) {
                             ++instances;
                             continue;
                         }
                         flush();
-                        if (draw.vertex != last_v) {
+                        if (draw.vertex != last_v || last_vertex_base != draw.vertex_base) {
                             last_v = draw.vertex;
-                            constexpr VkDeviceSize zero = 0U;
-                            vkCmdBindVertexBuffers(cmd, 0U, 1U, &last_v, &zero);
+                            last_vertex_base = draw.vertex_base;
+                            vkCmdBindVertexBuffers(cmd, 0U, 1U, &last_v, &last_vertex_base);
                         }
-                        if (draw.index != last_i) {
+                        if (draw.index != last_i || last_index_base != draw.index_base) {
                             last_i = draw.index;
-                            vkCmdBindIndexBuffer(cmd, last_i, 0U, VK_INDEX_TYPE_UINT32);
+                            last_index_base = draw.index_base;
+                            vkCmdBindIndexBuffer(cmd, last_i, last_index_base, VK_INDEX_TYPE_UINT32);
                         }
                         first = draw.first;
                         count = draw.count;
