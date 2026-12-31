@@ -457,6 +457,7 @@ bool VulkanRenderer::set_runtime_transform(SceneNodeId id, TransformRows transfo
         if (id.index < node_record_heads_.size()) {
             for (auto i = node_record_heads_[id.index]; i < visibility_sources_.size() &&
                  i < node_record_next_.size(); i = node_record_next_[i]) {
+                hlod_.detach(i);
                 shadow_source_pages_.mark_moving(i);
                 const auto group = visibility_sources_[i].group_lod & VisibilitySource::group_mask;
                 if (group < 2U || group - 2U >= editor_model_draws_.size()) continue;
@@ -514,6 +515,9 @@ void VulkanRenderer::set_visibility_settings(VisibilitySettings settings) noexce
     settings.lod_pixel_error = std::isfinite(settings.lod_pixel_error)
                                    ? std::clamp(settings.lod_pixel_error, min_lod_error_pixels, max_lod_error_pixels)
                                    : 1.0F;
+    if (!std::isfinite(settings.hlod_pixels) || settings.hlod_pixels < 0.F) settings.hlod_pixels = 0.F;
+    if (settings.hlod != visibility_settings_.hlod || settings.hlod_pixels != visibility_settings_.hlod_pixels)
+        invalidate_temporal_history();
     settings.cluster_error_pixels = valid_lod_error_pixels(settings.cluster_error_pixels)
         ? settings.cluster_error_pixels : 1.0F;
     if (!valid_impostor_diameter_pixels(settings.impostor_diameter_pixels))

@@ -619,6 +619,16 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
     integer("cluster_coarse_draws", result.cluster_coarse_draws);
     integer("cluster_fallbacks", result.cluster_fallbacks);
     integer("cluster_command_bytes", result.cluster_command_bytes);
+    integer("hlod_candidates", result.hlod_candidates);
+    integer("hlod_nodes", result.hlod_nodes);
+    integer("hlod_draws", result.hlod_draws);
+    integer("hlod_sources", result.hlod_sources);
+    integer("hlod_triangles", result.hlod_triangles);
+    integer("hlod_input_triangles", result.hlod_input_triangles);
+    integer("hlod_parents", result.hlod_parents);
+    integer("hlod_culled_sources", result.hlod_culled_sources);
+    integer("hlod_geometry_bytes", result.hlod_geometry_bytes);
+    integer("hlod_frame_bytes", result.hlod_frame_bytes);
     integer("lod0_instances", result.lod_instances[0]);
     integer("lod1_instances", result.lod_instances[1]);
     integer("lod2_instances", result.lod_instances[2]);
@@ -629,6 +639,7 @@ std::string benchmark_result_to_json(const BenchmarkResult& result) {
         append_key(output, key);
         output += value ? "true,\n" : "false,\n";
     };
+    boolean("hlod_active", result.hlod_active);
     boolean("frustum_culling", result.frustum_culling);
     boolean("occlusion_culling", result.occlusion_culling);
     boolean("lod", result.lod);

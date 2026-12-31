@@ -27,6 +27,7 @@ public:
 
     // Observers of sibling entries in the renderer-owned pipeline table.
     GraphicsPipeline* mesh{};
+    GraphicsPipeline* hlod{};
     GraphicsPipeline* batch{};
     GraphicsPipeline* batch_shared_maps{};
     GraphicsPipeline* grass{};

@@ -590,6 +590,130 @@ void write_skinned_hero_asset(
 
 // Two near copies, one far copy and small, independently batched sections
 // share the same asset. Exercise both frame slots and both LOD streams.
+int run_hlod() {
+    using namespace nane;
+    TemporaryDirectory temp;
+    const auto& root = temp.path();
+    require(!root.empty(), "HLOD fixture directory");
+    // With no authored ladder, simplify an interior grid. Open boundaries
+    // and the placement-dependent material must remain pixel exact.
+    constexpr unsigned width=16;
+    std::vector<TestVertex> vertices;
+    std::vector<unsigned> indices;
+    for (unsigned y=0; y<=width; ++y) for (unsigned x=0; x<=width; ++x) {
+        float u=float(x)/width, v=float(y)/width;
+        vertices.push_back({{.8F*u-.4F,.8F*v-.4F,0},{0,0,1},{u,v},{1,0,0,1}});
+        if (x<width && y<width) {
+            const auto i=y*(width+1)+x, j=i+width+1;
+            indices.insert(indices.end(),{i,i+1,j,j,i+1,j+1});
+        }
+    }
+    const std::vector<TestSubmesh> parts{{0,indices.size(),0}};
+    require(write_bytes(root/"panel.nanemesh",make_mesh_bytes(vertices,indices,parts)), "HLOD mesh");
+    std::array<std::string,8> keys;
+    std::array<SceneModelInstance,8> models;
+    for (unsigned i = 0; i < models.size(); ++i) {
+        const auto id = std::to_string(i);
+        const auto mat = id + ".nanematerial.json";
+        const auto key = id + ".naneasset.json";
+        require(write_json(root/mat, {{"schema","nane.asset"},{"version",1},
+            {"kind","material"},{"name",id},{"double_sided",true},{"textures",Json::object()},
+            {"pbr",{{"base_color",{.1F*i,.9F-.1F*i,.3F,1.F}},{"metallic",0},{"roughness",.8F},{"ambient_occlusion",1}}}}),
+            "HLOD material");
+        const Json part{{"name",id},{"first_index",0},{"index_count",indices.size()},{"material_index",0},{"material",mat}};
+        require(write_json(root/key, {{"schema","nane.asset"},{"version",1},{"kind","model"},
+            {"name",id},{"mesh","panel.nanemesh"},{"generate_lods",false},{"materials",{mat}},
+            {"submeshes",{part}},{"geometry",{{"vertex_count",vertices.size()},{"index_count",indices.size()},
+                {"index_type","uint32"},{"primitive","triangles"},{"vertex_stride",cooked_mesh_vertex_stride}}}}),
+            "HLOD model");
+        keys[i] = key;
+        models[i].asset_path = keys[i];
+        models[i].id = {i+1,1};
+        models[i].model_row_0.w = float(i % 4) - 1.5F;
+        models[i].model_row_1.w = float(i / 4) - .5F;
+    }
+    SdlLifetime sdl;
+    std::unique_ptr<SDL_Window,WindowDeleter> window(SDL_CreateWindow("Static HLOD",960,640,
+        Renderer::window_flags()|SDL_WINDOW_HIDDEN));
+    require(bool(window), SDL_GetError());
+    Renderer renderer;
+    renderer.initialize(window.get(),true,PresentPreference::immediate,RunMode::scene,64,64,
+        {.method=AntiAliasingMethod::off},true,false,true,{.dynamic=false,.voxel_gi=false,.cycle=false},
+        RenderFixture::none,ModelVertexFormat::packed,{},false,default_scene_draw_capacity,MeshShaderMode::off);
+    if (!renderer.hlod_supported()) {
+        renderer.shutdown();
+        return 77;
+    }
+    require(renderer.set_depth_prepass(DepthPrepass::full),"HLOD full depth");
+    VisibilitySettings settings{.occlusion=false,.lod=true,.dynamic_shadows=false,
+        .backend=VisibilitySettings::Backend::gpu,.hlod_pixels=2048.F};
+    renderer.set_visibility_settings(settings);
+    std::string error;
+    const SceneRenderView scene{.models=models,.revision=2,.diagnostic_hud=false};
+    if (!renderer.update_editor_scene(scene,root,error)) throw std::runtime_error(error);
+    const auto capture = [&](bool enabled, float pixels, bool binned, float shift = 0.F) {
+        settings.hlod = enabled;
+        settings.hlod_pixels = pixels;
+        settings.coarse_front_to_back = binned;
+        renderer.set_visibility_settings(settings);
+        const auto view = glm::lookAt(glm::vec3(shift,0,5),glm::vec3(shift,0,0),glm::vec3(0,1,0));
+        for (unsigned frame=0;frame<16;++frame) {
+            SDL_PumpEvents();
+            if (frame==5) require(renderer.request_screenshot(), "HLOD screenshot");
+            FrameTimings timing{};
+            if (!renderer.draw_frame(timing,view,nullptr)) continue;
+            if (auto shot=renderer.take_completed_screenshot()) {
+                require(bool(*shot),shot->error);
+                const auto vis = renderer.visibility_statistics();
+                std::cout << "HLOD " << enabled << " px " << pixels << " candidates " << vis.hlod_candidates
+                    << " nodes " << vis.hlod_nodes << " sources " << vis.hlod_sources << " draws " << vis.hlod_draws
+                    << " parents " << vis.hlod_parents << " triangles " << vis.triangles << " visible " << vis.visible << std::endl;
+                require(shift > 10.F ? vis.visible == 0 :
+                        shift ? vis.visible > 0 && vis.visible < models.size() : vis.visible == models.size(),
+                        "HLOD source visibility");
+                require(vis.triangles + vis.hlod_input_triangles == vis.visible * indices.size()/3 + vis.hlod_triangles,
+                        "HLOD lost or doubled geometry");
+                return std::pair{std::move(shot->rgba),vis};
+            }
+        }
+        throw std::runtime_error("HLOD timeout");
+    };
+    const auto direct = capture(false,2048.F,false);
+    const auto root_cut = capture(true,2048.F,false);
+    require(!direct.second.hlod_active && root_cut.second.hlod_active &&
+            root_cut.second.hlod_geometry_bytes && root_cut.second.hlod_frame_bytes, "HLOD activation and memory");
+    require(root_cut.second.hlod_sources == 8 && root_cut.second.hlod_draws == 1 &&
+            root_cut.second.hlod_parents == 1 && root_cut.second.hlod_nodes == 15, "HLOD hierarchy not used");
+    require(root_cut.second.hlod_triangles < root_cut.second.hlod_input_triangles &&
+            root_cut.second.triangles < direct.second.triangles, "HLOD must simplify the grid");
+    require(root_cut.first == direct.first, "HLOD changed instance material or position");
+    const auto near = capture(true,1.F,true);
+    require(near.first == direct.first && !near.second.hlod_draws, "HLOD near representation");
+    for (bool binned : {false,true}) {
+        const auto hidden = capture(true,2048.F,binned,50.F);
+        require(hidden.second.hlod_culled_sources == models.size() && !hidden.second.hlod_draws &&
+                !hidden.second.hlod_sources && hidden.first == capture(false,2048.F,binned,50.F).first,
+                "Offscreen branch must skip source classification and clear previous draws");
+    }
+    const auto partial = capture(true,2048.F,true,4.F);
+    const auto clipped = capture(false,2048.F,true,4.F);
+    require(partial.second.hlod_sources == clipped.second.visible && partial.second.hlod_draws == 1 &&
+            partial.first == clipped.first, "partial visibility must retain only contributing surfaces");
+    auto rows = TransformRows{models[0].model_row_0,models[0].model_row_1,models[0].model_row_2};
+    rows.y.w -= .65F;
+    require(renderer.set_runtime_transform(models[0].id,rows), "HLOD promote one member");
+    const auto moved = capture(true,2048.F,true);
+    require(moved.second.hlod_sources == 7 && moved.second.hlod_draws == 1 && moved.second.hlod_parents == 2,
+            "HLOD motion affected unrelated groups");
+    require(moved.first != direct.first && moved.first == capture(false,2048.F,true).first, "stale HLOD member");
+    require(renderer.set_depth_prepass(DepthPrepass::off), "HLOD direct color");
+    const auto color = capture(true,2048.F,false);
+    require(color.second.hlod_sources == 7 && color.first == capture(false,2048.F,false).first,
+            "HLOD direct color changed");
+    renderer.shutdown();
+    return 0;
+}
+
 int run_hybrid_lod() {
     using namespace nane;
     TemporaryDirectory temp;
@@ -987,7 +1111,7 @@ int run_dense_batches() {
 
 // An optional profile project must contain the SDK's compiled diagnostic
 // fragments. Use the real model loader and keep the final material at center.
-int run_material_pages(const std::filesystem::path& profile_assets) {
+int run_material_pages(const std::filesystem::path& profile_assets, bool hlod = false) {
     using namespace nane;
     constexpr unsigned columns = 65, rows = 64, count = columns * rows;
     constexpr unsigned center = rows / 2 * columns + columns / 2;
@@ -1062,8 +1186,8 @@ int run_material_pages(const std::filesystem::path& profile_assets) {
             RenderFixture::none,ModelVertexFormat::packed,{},false,default_scene_draw_capacity,MeshShaderMode::off,
             {},std::nullopt,profile_assets);
         require(renderer.set_depth_prepass(DepthPrepass::off), "page depth");
-        renderer.set_visibility_settings({.occlusion=false,.lod=false,.dynamic_shadows=false,
-            .backend=VisibilitySettings::Backend::gpu,.coarse_front_to_back=batch});
+        renderer.set_visibility_settings({.occlusion=false,.lod=hlod,.dynamic_shadows=false,
+            .backend=VisibilitySettings::Backend::gpu,.coarse_front_to_back=batch,.hlod_pixels=hlod ? 2048.F : 0.F});
         std::string error;
         require(renderer.replace_editor_preview_model(prepared,error), error);
         require(renderer.update_editor_scene(scene,root,error), error);
@@ -1092,6 +1216,12 @@ int run_material_pages(const std::filesystem::path& profile_assets) {
                   << " groups " << stats.static_groups << " batches " << stats.static_batches
                   << " center " << int(pixels[middle]) << ',' << int(pixels[middle+1]) << ',' << int(pixels[middle+2]) << '\n';
         require(stats.static_groups == (batch ? count : 0U), "commands missing from material pages");
+        if (hlod && batch) {
+            const auto& v = renderer.visibility_statistics();
+            std::cout << "HLOD material pages " << v.hlod_sources << " -> " << v.hlod_draws << std::endl;
+            require(v.hlod_sources == count && v.hlod_draws > 1 && v.hlod_draws < v.hlod_sources &&
+                v.hlod_triangles == 2U * count, "missing HLOD material pages");
+        }
         if (mount) {
             const auto coverage = renderer.confirm_content(*mount);
             std::cout << "Reported LOD0 " << coverage.lod_draws[0] << " ordered "
@@ -3192,6 +3322,10 @@ int main(int argc, char** argv) {
             return run_material_pages(argc == 3 ? argv[2] : "");
         if (argc == 2 && std::string_view(argv[1]) == "--hybrid-lod")
             return run_hybrid_lod();
+        if (argc == 2 && std::string_view(argv[1]) == "--hlod")
+            return run_hlod();
+        if (argc == 2 && std::string_view(argv[1]) == "--hlod-pages")
+            return run_material_pages({}, true);
         if (argc == 2 && std::string_view(argv[1]) == "--dense-batches")
             return run_dense_batches();
         if (argc == 3 && std::string_view(argv[1]) == "--surface-batches")

@@ -33,7 +33,8 @@ public:
     VulkanContext(VulkanContext&&) = delete;
     VulkanContext& operator=(VulkanContext&&) = delete;
 
-    void initialize(SDL_Window* window, bool validation_requested, bool request_mesh_shaders = false);
+    void initialize(SDL_Window* window, bool validation_requested, bool request_mesh_shaders = false,
+                    bool request_vertex_addresses = false);
     void shutdown() noexcept;
 
     // The submission owner creates textures. Their descriptors borrow
@@ -87,6 +88,7 @@ public:
     [[nodiscard]] bool task_shaders() const noexcept { return task_shaders_; }
     [[nodiscard]] bool conservative_rasterization() const noexcept { return conservative_rasterization_; }
     [[nodiscard]] bool mesh_shaders_enabled() const noexcept { return mesh_shaders_enabled_; }
+    [[nodiscard]] bool vertex_addresses() const noexcept { return vertex_addresses_; }
     [[nodiscard]] const VkPhysicalDeviceMeshShaderPropertiesEXT& mesh_limits() const noexcept { return mesh_limits_; }
     [[nodiscard]] bool multi_draw_indirect() const noexcept {
         return multi_draw_indirect_;
@@ -119,6 +121,7 @@ private:
   bool mip_feedback_ = false;
   bool indirect_first_instance_ = false;
   bool mesh_shaders_enabled_ = false;
+  bool vertex_addresses_ = false;
   bool task_shaders_ = false;
   bool conservative_rasterization_ = false;
   VkPhysicalDeviceMeshShaderPropertiesEXT mesh_limits_{};
@@ -136,7 +139,7 @@ private:
   void create_debug_messenger();
   void create_surface(SDL_Window *window);
   void select_physical_device();
-  void create_device(bool request_mesh_shaders);
+  void create_device(bool request_mesh_shaders, bool request_vertex_addresses);
   void create_allocator();
 
   [[nodiscard]] QueueFamilySelection find_queue_families(VkPhysicalDevice device) const;

@@ -369,7 +369,8 @@ void repack_contiguous_lod0_indices(CookedModelAsset& model) {
     const std::filesystem::path& root,
     const PendingModelCook& item,
     CookedModelOutput& out,
-    std::string& local_error,bool clusters=false,MeshShaderMode mode=MeshShaderMode::off,bool prepared=false) {
+    std::string& local_error,bool clusters=false,MeshShaderMode mode=MeshShaderMode::off,bool prepared=false,
+    ClusterLodBuild cluster_policy = {}) {
     try {
         auto loaded = load_cooked_model_asset(root, item.rel);
         if (!loaded) {
@@ -573,7 +574,7 @@ void repack_contiguous_lod0_indices(CookedModelAsset& model) {
         out.mesh_key = utf8(model.mesh_relative_path.lexically_normal());
         out.has_cooked_mesh = true;
         if (clusters || mode!=MeshShaderMode::off)
-            out.topology=bake_topology(model,root,clusters,mode);
+            out.topology=bake_topology(model,root,clusters,mode,cluster_policy);
         return true;
     } catch (const std::exception& exception) {
         local_error =
@@ -1335,11 +1336,11 @@ template <typename Fn>
 
 } // namespace
 
-ModelBake prepare_model(const std::filesystem::path& root,const std::string& name,Json doc,bool clusters,MeshShaderMode mode) {
+ModelBake prepare_model(const std::filesystem::path& root,const std::string& name,Json doc,bool clusters,MeshShaderMode mode, ClusterLodBuild policy) {
     ModelBake out;
     std::string error;
     doc.erase("source");
-    if (!cook_exported_model(root,{from_utf8(name),name,std::move(doc)},out,error,clusters,mode,true)) throw std::runtime_error(error);
+    if (!cook_exported_model(root,{from_utf8(name),name,std::move(doc)},out,error,clusters,mode,true,policy)) throw std::runtime_error(error);
     return out;
 }
 

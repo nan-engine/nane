@@ -22,7 +22,8 @@ constexpr VkDeviceSize group_buffer_bytes(std::uint32_t source_capacity, bool sk
 }
 constexpr VkDeviceSize shadow_bytes_per_group = 4ULL * model_lod_count * sizeof(VkDrawIndexedIndirectCommand);
 constexpr VkDeviceSize cluster_feedback_bytes = cluster_counters * sizeof(std::uint32_t);
-constexpr VkDeviceSize coverage_offset = visibility_header_bytes + cluster_feedback_bytes;
+constexpr VkDeviceSize hlod_feedback_offset = visibility_header_bytes + cluster_feedback_bytes;
+constexpr VkDeviceSize coverage_offset = hlod_feedback_offset + hlod_counters * sizeof(std::uint32_t);
 constexpr VkDeviceSize initial_shadow_bytes = builtin_visibility_groups * shadow_bytes_per_group;
 // One counter word per source and LOD. A short group packs its sixteen
 // bins into this space. The scatter header carries a 21-bit command index.
@@ -585,9 +586,22 @@ void VulkanRenderer::create_gpu_visibility() {
         "GPU shadow visibility descriptor layout");
     if (cluster_lod_enabled_ && !cluster_lod_supported()) cluster_lod_enabled_ = false;
     if (cluster_lod_enabled_) create_cluster_pipelines();
+    if (context_->vertex_addresses() && context_->indirect_count() && context_->multi_draw_indirect() &&
+        limits.maxPerStageDescriptorStorageBuffers >= 9 && limits.maxDescriptorSetStorageBuffers >= 9)
+        create_hlod_pipeline();
 }
 
 void VulkanRenderer::destroy_gpu_visibility() noexcept {
+    hlod_binned_pipeline_.reset();
+    hlod_pipeline_.reset();
+    hlod_pipeline_layout_.reset();
+    hlod_pool_.reset();
+    hlod_layout_.reset();
+    hlod_geometry_.destroy();
+    hlod_geometry_revision_ = 0;
+    hlod_active_ = false;
+    hlod_.clear();
+    hlod_packets_.clear();
     cluster_pipeline_.reset();
     cluster_pipeline_layout_.reset();
     cluster_pool_.reset();
@@ -598,6 +612,13 @@ void VulkanRenderer::destroy_gpu_visibility() noexcept {
     cluster_group_count_ = 0;
     cluster_fallbacks_ = 0;
     for (auto& frame : frames_) {
+        frame.visibility.hlod_nodes.destroy();
+        frame.visibility.hlod_draws.destroy();
+        frame.visibility.hlod_staging.destroy();
+        frame.visibility.hlod_retired.destroy();
+        frame.visibility.hlod_set = VK_NULL_HANDLE;
+        frame.visibility.hlod_revision = 0;
+        frame.visibility.hlod_statistics = false;
         frame.visibility.cluster_nodes.destroy();
         frame.visibility.cluster_tasks.destroy();
         frame.visibility.cluster_staging.destroy();
@@ -1366,6 +1387,11 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
                                                bool weather_changed) {
     const bool fade_enabled = !editor_model_draws_.empty() && visibility_settings_.lod &&
                               (local_lod_fades_ || lod_fade_actual() != LodFadePattern::off);
+    const bool use_hlod = !hlod_packets_.empty() && visibility_settings_.hlod && visibility_settings_.lod &&
+        visibility_settings_.hlod_pixels > 0.F && !wireframe_ && lod_fade_actual() == LodFadePattern::off;
+    const bool hlod_changed = use_hlod != hlod_active_;
+    hlod_active_ = use_hlod;
+    if (hlod_changed) hiz_valid_ = false;
     const float camera_step = hiz_valid_ ? glm::length(camera - hiz_camera_) : 0.0F;
     const bool runtime_changed = hiz_runtime_revision_ != runtime_transforms_.revision();
     const bool hiz_ready = should_use_hiz_occlusion() && hiz_valid_ && hiz_mip_count_ > 0U &&
@@ -1449,7 +1475,7 @@ void VulkanRenderer::prepare_gpu_scene_packet(const glm::mat4 &vp, glm::vec3 cam
     const bool frustum_changed = scene_reset || packet_document_revision_ != editor_scene_revision_ ||
                                  packet_extent_.width != extent.width || packet_extent_.height != extent.height ||
                                  vp != packet_view_projection_;
-    const bool changed = frustum_changed || packet_runtime_revision_ != runtime_transforms_.revision() ||
+    const bool changed = hlod_changed || frustum_changed || packet_runtime_revision_ != runtime_transforms_.revision() ||
                          weather_changed || skin_changed || skin_draws_changed ||
                          reset_lod_history_ || (fade_enabled && lod_fades_active_) ||
                          surface_changed || (hiz_ready && packet_hiz_generation_ != hiz_generation_) ||
@@ -1748,7 +1774,9 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
     const bool upload_commands = f.scene_revision != gpu_scene_revision_;
     // Allocate the cut buffer before writing the batch descriptor for this slot.
     if (upload_commands && cluster_stride_words_) upload_cluster_scene(command, f);
-    if ((!static_draw_plan_.empty() || !sun_batches_.empty()) && f.batch_revision != gpu_scene_revision_) {
+    if (f.hlod_revision != hlod_revision_ || f.hlod_dirty != hlod_.changes().size() || f.hlod_staging.size() || f.hlod_retired.size())
+        prepare_hlod_scene(command, f);
+    if ((!static_draw_plan_.empty() || !sun_batches_.empty() || !hlod_packets_.empty()) && f.batch_revision != gpu_scene_revision_) {
         prepare_static_batches(f);
         f.view_revision = 0;
     } else if (!f.changed_batch_textures.empty()) {
@@ -1876,6 +1904,10 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
         vkCmdCopyBuffer(command, f.staging.handle(), f.indirect.handle(), 1, &commands);
     }
     vkCmdFillBuffer(command, f.visible.handle(), 0, visibility_header_bytes, 0);
+    f.hlod_statistics = hlod_active_;
+    if (hlod_active_)
+        vkCmdFillBuffer(command, f.hlod_draws.handle(), 0,
+                        VkDeviceSize{hlod_header_words_} * sizeof(unsigned), 0);
     if (cluster_stride_words_)
         vkCmdFillBuffer(command, f.cluster_draws.handle(), 0,
                         (cluster_tasks_.size() + cluster_counters) * sizeof(unsigned), 0);
@@ -1923,9 +1955,16 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT, 0U, commands_bytes);
     }
-    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE,
+    if (hlod_active_) bind_hlod_visibility(command, f, binned);
+    else vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE,
         binned ? visibility_binned_pipeline_.get() : visibility_pipeline_.get());
-    vkCmdDispatch(command, (static_cast<unsigned>(scene_metadata_.size()) + 127) / 128, 1, 1);
+    const auto groups = hlod_active_ ? hlod_.camera_groups() :
+        (static_cast<unsigned>(scene_metadata_.size()) + 127U) / 128U;
+    vkCmdDispatch(command, groups, 1, 1);
+    // The HLOD variant uses an extra set and push constants. Restore the
+    // original layout for prefix/scatter, mesh commands and cluster selection.
+    if (hlod_active_) vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE,
+        visibility_pipeline_layout_.get(), 0, 1, &f.descriptor, 0, nullptr);
     if (binned) {
         barrier(command, f.visible.handle(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -1951,6 +1990,12 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
                 (cluster_stride_words_ ? VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT : 0),
             VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT, 0U,
             main_visible_bytes);
+    if (hlod_active_) {
+        barrier(command, f.hlod_draws.handle(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT,
+                VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT);
+    }
     if (mesh_bytes || cluster_stride_words_) {
         barrier(command, f.indirect.handle(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
                 VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -1980,6 +2025,10 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, mask_offset, mask_bytes);
         const VkBufferCopy copy{mask_offset, coverage_offset, mask_bytes};
         vkCmdCopyBuffer(command, f.visible.handle(), f.readback.handle(), 1, &copy);
+    }
+    if (hlod_active_) {
+        const VkBufferCopy counts{0, hlod_feedback_offset, hlod_counters * sizeof(unsigned)};
+        vkCmdCopyBuffer(command, f.hlod_draws.handle(), f.readback.handle(), 1, &counts);
     }
     const VkBufferCopy counters{0, 0, visibility_header_bytes};
     vkCmdCopyBuffer(command, f.visible.handle(), f.readback.handle(), 1, &counters);
@@ -2059,7 +2108,7 @@ void VulkanRenderer::read_gpu_visibility(FrameContext &frame) {
     // The frame fence has already completed. No GPU wait or allocation here.
     const auto bytes = f.readback.read_completed_bytes(f.content_feedback
         ? coverage_offset + feedback_bytes(f.statistics_groups)
-        : visibility_header_bytes + (cluster_stride_words_ ? cluster_feedback_bytes : 0));
+        : coverage_offset);
     if (f.content_feedback && f.statistics_groups == editor_model_draws_.size() + builtin_visibility_groups) {
         // An unchanged camera reuses the previous command buffer indefinitely.
         // Demand lasts for that visibility revision, not a fixed number of frames.
@@ -2114,6 +2163,24 @@ void VulkanRenderer::read_gpu_visibility(FrameContext &frame) {
         stats.cluster_instances = cut[4];
         stats.cluster_coarse_draws = cut[5];
         stats.triangles = std::uint64_t{counters[3] - cut[2]} + cut[3];
+    }
+    stats.hlod_candidates = hlod_.sources;
+    stats.hlod_nodes = static_cast<unsigned>(hlod_.nodes.size());
+    stats.hlod_geometry_bytes = hlod_geometry_.size();
+    stats.hlod_active = f.hlod_statistics;
+    for (const auto& slot : frames_)
+        stats.hlod_frame_bytes += slot.visibility.hlod_nodes.size() + slot.visibility.hlod_draws.size();
+    if (f.hlod_statistics) {
+        std::array<std::uint32_t, hlod_counters> cut{};
+        std::memcpy(cut.data(), bytes.data() + hlod_feedback_offset, sizeof(cut));
+        stats.hlod_draws = cut[0];
+        stats.hlod_sources = cut[1];
+        stats.hlod_triangles = cut[2];
+        stats.hlod_parents = cut[3];
+        stats.hlod_input_triangles = cut[4];
+        stats.hlod_culled_sources = cut[5];
+        assert(cut[2] <= cut[4] && cut[4] <= stats.triangles);
+        stats.triangles = stats.triangles - cut[4] + cut[2];
     }
     stats.packet_revision = packet_revision_;
     assert(stats.visible + stats.frustum_rejected + stats.occlusion_rejected == stats.submitted);

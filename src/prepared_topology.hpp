@@ -25,7 +25,7 @@ void validate_cluster_tree(std::span<const ClusterLodNode> tree, const CookedMod
                                       std::span<const std::uint8_t> data);
 
 [[nodiscard]] AssetBytes bake_topology(CookedModelAsset& model,const std::filesystem::path& root,
-                                       bool clusters,MeshShaderMode mode);
+                                       bool clusters,MeshShaderMode mode, ClusterLodBuild policy = {});
 [[nodiscard]] bool load_cluster_topology(PreparedModel& entry,CookedModelAsset& model);
 [[nodiscard]] bool load_meshlet_topology(PreparedModel& entry,const CookedModelAsset& model,MeshShaderMode mode);
 }

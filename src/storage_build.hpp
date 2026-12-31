@@ -1,6 +1,7 @@
 #pragma once
 #include "prepared_document.hpp"
 #include "mesh_shader_mode.hpp"
+#include "cluster_lod_build.hpp"
 #include <functional>
 #include <stdexcept>
 
@@ -20,6 +21,14 @@ struct DocumentEdit {
 };
 std::shared_ptr<AssetVfs> commit_documents(const std::filesystem::path& assets,
     std::span<DocumentEdit> edits, std::string& error);
+// Append only previously missing derived trees. The catalog generation and
+// import settings must still match the inputs verified by the cooker.
+struct ClusterSupplement {
+    std::string model;
+    std::uint64_t model_hash{}, tree_hash{};
+};
+std::uint64_t add_cluster_supplements(const std::filesystem::path& project, std::uint64_t generation,
+    ClusterLodBuild policy, std::span<const ClusterSupplement> additions);
 struct ModelBake {
     std::string json_key;
     AssetBytes json_bytes;
@@ -34,7 +43,7 @@ struct TextureBake {
     std::string nanetex_key;
     AssetBytes nanetex_bytes;
 };
-ModelBake prepare_model(const std::filesystem::path&, const std::string&, nlohmann::json,bool,MeshShaderMode);
+ModelBake prepare_model(const std::filesystem::path&, const std::string&, nlohmann::json,bool,MeshShaderMode, ClusterLodBuild policy = {});
 TextureBake prepare_texture(const std::filesystem::path&, const std::string&, nlohmann::json, float);
 struct BuildSummary {
     std::uint64_t generation{}, converted{}, written{}, textures{};

@@ -612,6 +612,8 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     manifest.ocean_shader = "harbour";
     manifest.temporal_anti_aliasing = true;
     manifest.cluster_lod = true;
+    manifest.hlod_pixels = 675.5F;
+    manifest.cluster_build = {.minimum_triangles=4321, .include_masked=false};
     manifest.cluster_lod_auto_bake = false;
     REQUIRE_MSG(nane::save_project_manifest(manifest, manifest_path, error), error);
     REQUIRE(!nane::ship_project(project, destination, shipped, error));
@@ -735,6 +737,9 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     REQUIRE(installed.temporal_anti_aliasing && installed.ocean_shader == manifest.ocean_shader);
     REQUIRE(installed.surface_shader == manifest.surface_shader);
     REQUIRE(installed.cluster_lod && !installed.cluster_lod_auto_bake);
+    REQUIRE(installed.hlod_pixels == manifest.hlod_pixels);
+    REQUIRE(installed.cluster_build.minimum_triangles == manifest.cluster_build.minimum_triangles);
+    REQUIRE(!installed.cluster_build.include_masked);
     REQUIRE(shipped.output_directory == std::filesystem::canonical(destination));
 #if defined(_WIN32)
     const std::filesystem::path shipped_executable_name = "shipping_test.exe";

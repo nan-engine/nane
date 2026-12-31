@@ -12,7 +12,6 @@
 
 namespace nane {
 namespace {
-constexpr unsigned leaf_triangles = 384;
 // The transfer arena is shared by the base mesh and its optional hierarchy.
 std::size_t free_geometry_bytes(const CookedModelAsset& model) noexcept {
     constexpr auto capacity = maximum_prepared_asset_bytes - 512U;
@@ -37,7 +36,7 @@ struct Builder {
     std::vector<unsigned> build(unsigned first, unsigned triangles) {
         const auto id = tree.size();
         tree.emplace_back();
-        const unsigned leaves = (triangles + leaf_triangles - 1) / leaf_triangles;
+        const unsigned leaves = (triangles + cluster_leaf_triangles - 1) / cluster_leaf_triangles;
         if (leaves == 1) {
             const std::span indices = std::span{model.indices}.subspan(first * 3ULL, triangles * 3ULL);
             glm::vec3 lo(std::numeric_limits<float>::max()), hi(-lo);
@@ -50,7 +49,7 @@ struct Builder {
                         first * 3, triangles * 3, static_cast<unsigned>(tree.size()), 1};
             return {indices.begin(), indices.end()};
         }
-        const unsigned left_size = (leaves / 2) * leaf_triangles;
+        const unsigned left_size = (leaves / 2) * cluster_leaf_triangles;
         auto input = build(first, left_size);
         const auto right_id = tree.size();
         auto right = build(first + left_size, triangles - left_size);
@@ -87,7 +86,7 @@ struct Builder {
         const auto simplify = [&](unsigned flags) {
             return meshopt_simplifyWithAttributes(proxy.data(), input.data(), input.size(),
                 vertex.position.data(), position.size(), sizeof(vertex), vertex.normal.data(),
-                sizeof(vertex), weights.data(), weights.size(), locks.data(), std::min(input.size(), std::size_t{leaf_triangles} * 3),
+                sizeof(vertex), weights.data(), weights.size(), locks.data(), std::min(input.size(), std::size_t{cluster_leaf_triangles} * 3),
                 std::numeric_limits<float>::max(), flags, &step_error);
         };
         auto count = simplify(options | (foliage ? meshopt_SimplifyPrune : 0));
@@ -145,7 +144,7 @@ ClusterLodForest prepare_cluster_lod(CookedModelAsset& model, const std::filesys
             part.index_count > original - part.first_index || part.material_index >= model.materials.size())
             throw std::invalid_argument("Invalid cluster LOD base range");
         const auto& m = model.materials[part.material_index];
-        if (part.index_count / 3 <= leaf_triangles || part.index_count / 3 < policy.minimum_triangles ||
+        if (part.index_count / 3 <= cluster_leaf_triangles || part.index_count / 3 < policy.minimum_triangles ||
             !cluster_lod_surface(m) || (!policy.include_masked && (m.coverage & material_coverage_alpha_mask_bit)))
             continue;
         if (part.index_count > capacity - next) continue;

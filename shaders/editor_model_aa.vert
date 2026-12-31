@@ -1,5 +1,10 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#ifdef NANE_HLOD
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#include "hlod_vertex.glsl"
+#endif
 #ifdef NANE_MESH_STAGE
 #extension GL_EXT_mesh_shader : require
 #extension GL_EXT_buffer_reference : require
@@ -17,10 +22,12 @@
 #define MODEL_INSTANCE gl_InstanceIndex
 #endif
 #ifdef NANE_STATIC_BATCH
+#ifndef NANE_HLOD
 layout(set=3,binding=6,std430) readonly buffer StaticLookup {
     uvec4 offsets;
     uint materials[];
 };
+#endif
 layout(location=3) flat out uint materialSlot;
 #endif
 #include "visibility_layout.glsl"
@@ -55,7 +62,7 @@ layout(set = 0, binding = 5, std430) readonly buffer VisibilityBuffer
     uint visibleIndices[];
 };
 
-#ifndef NANE_MESH_STAGE
+#if !defined(NANE_MESH_STAGE) && !defined(NANE_HLOD)
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
 layout(location = 2) in vec2 inUv;
@@ -110,11 +117,20 @@ invariant gl_Position;
 void main()
 {
 #endif
+#ifdef NANE_HLOD
+    vec3 inPosition,inNormal;
+    vec2 inUv;
+    vec4 inTangent;
+    const uint token = hlodVertex(inPosition,inNormal,inUv,inTangent,materialSlot);
+    const uint sourceIndex = token;
+    const vec3 inPreviousPosition = inPosition;
+#else
     const uint token = frame.globalRotation.x > 0.5
         ? visibleIndices[MODEL_INSTANCE] : MODEL_INSTANCE;
     const uint sourceIndex = lodSource(token);
 #ifdef NANE_STATIC_BATCH
     materialSlot = materials[sourceIndex];
+#endif
 #endif
     const EditorInstanceData instance = instances[sourceIndex];
     outLodToken = modelCoverageToken(token, instance.materialParameters.w);

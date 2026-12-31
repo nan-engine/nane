@@ -1260,6 +1260,11 @@ bool save_project_manifest(
         return false;
     }
     if (manifest.cluster_error_pixels != 1.F) encoded["cluster_error_pixels"] = manifest.cluster_error_pixels;
+    if (!std::isfinite(manifest.hlod_pixels) || manifest.hlod_pixels < 0.F) {
+        error = "hlod_pixels must be a finite nonnegative number.";
+        return false;
+    }
+    if (manifest.hlod_pixels > 0.F) encoded["hlod_pixels"] = manifest.hlod_pixels;
     if (manifest.scene_draw_capacity < default_scene_draw_capacity || manifest.scene_draw_capacity > max_scene_draw_capacity) {
         error = "scene_draw_capacity must be between 100001 and 262144.";
         return false;
@@ -1268,6 +1273,9 @@ bool save_project_manifest(
     if (manifest.mesh_shaders != MeshShaderMode::off) encoded["mesh_shaders"] = to_token(manifest.mesh_shaders);
     if (manifest.cluster_lod) encoded["cluster_lod"] = true;
     if (!manifest.cluster_lod_auto_bake) encoded["cluster_lod_auto_bake"] = false;
+    if (manifest.cluster_build.minimum_triangles)
+        encoded["cluster_lod_min_triangles"] = manifest.cluster_build.minimum_triangles;
+    if (!manifest.cluster_build.include_masked) encoded["cluster_lod_include_masked"] = false;
     if (manifest.temporal_anti_aliasing) encoded["temporal_anti_aliasing"] = true;
     if (const auto& sun = manifest.solar_day) {
         if (!sun->valid()) { error = "Invalid solar_day."; return false; }
@@ -1365,6 +1373,14 @@ bool load_project_manifest(
             return false;
         }
     }
+    if (root.contains("hlod_pixels")) {
+        const auto& pixels = root["hlod_pixels"];
+        if (!pixels.is_number() || !std::isfinite(pixels.get<float>()) || pixels.get<float>() < 0.F) {
+            error = "hlod_pixels must be a finite nonnegative number.";
+            return false;
+        }
+        parsed.hlod_pixels = pixels.get<float>();
+    }
     if (root.contains("cluster_error_pixels")) {
         const auto& pixels = root["cluster_error_pixels"];
         if (!pixels.is_number() || !(pixels.get<double>() >= .1 && pixels.get<double>() <= 8.)) {
@@ -1392,6 +1408,20 @@ bool load_project_manifest(
             return false;
         }
         parsed.cluster_lod = root["cluster_lod"].get<bool>();
+    }
+    if (const auto it = root.find("cluster_lod_min_triangles"); it != root.end()) {
+        if (!it->is_number_unsigned() || it->get<std::uint64_t>() > UINT32_MAX) {
+            error = "cluster_lod_min_triangles must be a nonnegative 32-bit integer.";
+            return false;
+        }
+        parsed.cluster_build.minimum_triangles = it->get<std::uint32_t>();
+    }
+    if (const auto it = root.find("cluster_lod_include_masked"); it != root.end()) {
+        if (!it->is_boolean()) {
+            error = "cluster_lod_include_masked must be a boolean.";
+            return false;
+        }
+        parsed.cluster_build.include_masked = it->get<bool>();
     }
     if (root.contains("cluster_lod_auto_bake")) {
         if (!root["cluster_lod_auto_bake"].is_boolean()) {

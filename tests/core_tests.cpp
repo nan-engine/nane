@@ -247,6 +247,16 @@ int main(int argc, char** argv) {
                "material sphere fixture is exposed through the strict renderer CLI");
     }
     {
+        const char* enabled[]{"nane", "--hlod-pixels=640.5"};
+        const char* disabled[]{"nane", "--hlod-pixels", "0"};
+        const char* invalid[]{"nane", "--hlod-pixels=-1"};
+        const char* infinite[]{"nane", "--hlod-pixels=inf"};
+        const auto use = nane::parse_cli_options(2,enabled);
+        const auto off = nane::parse_cli_options(3,disabled);
+        expect(use && use.options.hlod_pixels == 640.5F && off && off.options.hlod_pixels == 0.F &&
+            !nane::parse_cli_options(2,invalid) && !nane::parse_cli_options(2,infinite), "HLOD CLI size and explicit opt-out");
+    }
+    {
         const char* packed[]{"nane", "--model-vertices=packed"};
         const char* floats[]{"nane", "--model-vertices", "float"};
         const char* invalid[]{"nane", "--model-vertices", "half"};

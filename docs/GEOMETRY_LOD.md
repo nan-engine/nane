@@ -16,7 +16,9 @@ A hierarchy covers one material section. The builder preserves shared border ver
 
 ### Preparing geometry
 
-With `cluster_lod` enabled, the standard cooker builds supplementary trees by default. Set `"cluster_lod_auto_bake": false` when a project publishes a selected set. Pass a `ClusterLodBuild` policy to `bake_cluster_lods` to choose minimum triangle count and masked-surface inclusion. Publish each nonempty result as a typed `clusters` entry with the model key followed by `.nanecluster`. A separate `.nanelod` entry can extend the ordinary ladder. A mounted prebaked model without a matching tree keeps its mesh levels. Loose and unprepared geometry can build a hierarchy during model preparation. The loader checks the original vertex stream, material sections, LOD 0 indices, bounds, errors and node ranges before using a supplement.
+With `cluster_lod` enabled, model imports and shipping use the project's `cluster_lod_min_triangles` (default 0) and `cluster_lod_include_masked` (default true). The minimum applies per section after the standard geometry and deformation checks. Both values participate in the recipe key. A project that supplies its own trees can set `cluster_lod_auto_bake` to false. Prepared trees use the typed `clusters` entry at the model key plus `.nanecluster`. A separate `.nanelod` entry can extend the ordinary ladder.
+
+Run `nane_content_cooker.exe --check-cluster-lods <project>` to compare an existing binary Dev catalog against the automatic policy. Run `--prepare-cluster-lods <project>` to append missing entries. The cooker validates the plan against the mounted generation and the model hashes, rebuilds and verifies each payload, checks the previous inventory, and publishes one generation. Imported packages take ownership of their supplements so a later package replacement can regenerate or retire them. A mismatched existing tree stops publication. Reimport its source with the intended policy. A mounted model without a matching tree retains its ordinary mesh levels.
 
 ### Verifying a capture
 
@@ -31,6 +33,28 @@ Check `geometry_lod` and `cluster_error_pixels` together with the following coun
 | `cluster_coarse_draws` | Ordinary draws retained by prepared groups, including full-detail draws when LOD is disabled. |
 | `cluster_command_bytes` | Per-frame storage for selection counts, feedback and the cut command list. This excludes mesh data and the shared static packet buffer. |
 | `cluster_fallbacks` | Prepared groups that kept their ordinary mesh ladder because the device could not address their indirect or storage ranges. |
+
+## Hierarchical LOD for static groups
+
+Set `hlod_pixels` to a positive projected group size in the project manifest or use `--hlod-pixels PIXELS` at load time. Zero skips preparation and is the engine default. **Renderer → Static group HLOD** and `editor.renderer.set_hlod` (`enabled`) switch a prepared scene live. **Group size** adjusts the threshold. A live switch retains geometry and frame storage. Use a separate launch with `--hlod-pixels 0` to compare memory and loading.
+
+The engine builds a spatial tree of compatible rigid opaque sections per render state and texture page. A repeated mesh retains instancing. Skinned, deforming, displaced, masked, transparent, impostor and locally fading sections keep their own representations. A runtime transform change invalidates that member and the path to its root. The remaining branches keep using their ranges. A scene rebuild replaces the tree. The scene objects and their collision shapes stay independent.
+
+The camera first tests spatial branches against the padded frustum. It skips individual classification for a rejected branch. For a sufficiently distant branch one projected error test and ancestor search can choose a cut for all members. When the parent is too close, its members choose finer subtrees. Members of surviving branches retain their individual occlusion, weather, omission and streaming decisions. A clustered LOD 0 keeps its finer cut.
+
+Each member references the original vertex buffer by device address. A compact table identifies the vertex block, source transform and material record. A distant group can use a simplified range of the last nonempty mesh level, preserving borders and accounting for accumulated mesh error. The camera compacts the selected indices directly into a shared draw for the texture page. Depth and color use the same index stream. Shadows retain independent light-space choices.
+
+Indexed material arrays keep the original textures, material parameters and compatible project surface shading. Project vertex overrides or unavailable indexed surface variants can disable the path. The renderer keeps the original shading inputs and does not bake lighting, texture atlases or combined building shells. Wireframe, CPU visibility, disabled LOD and global LOD transitions use the independent representations.
+
+| Statistic | Meaning |
+| --- | --- |
+| `hlod_supported`, `hlod_enabled`, `hlod_active` | Device and pipeline support, requested mode and actual camera path for the reported frame. |
+| `hlod_nodes`, `hlod_candidates` | Prepared tree nodes and source sections, including offscreen geometry. |
+| `hlod_culled_sources` | Sources outside the camera frustum rejected as a branch before individual visibility and LOD tests. |
+| `hlod_sources`, `hlod_draws` | Visible nonempty source sections replaced and nonempty page commands. Each depth or color pass uses these commands. |
+| `hlod_parents` | Distinct internal nodes selected by visible members. A page can combine multiple branches. |
+| `hlod_input_triangles`, `hlod_triangles` | Triangles in replaced mesh levels and actual proxy indices drawn. The frame total includes the delta. |
+| `hlod_geometry_bytes`, `hlod_frame_bytes` | Shared geometry and the sum of tree and output buffer capacities over all frame slots. CPU caches, staging, shared material data and driver overhead are outside these counters. |
 
 ## Material and texture detail
 

@@ -51,6 +51,9 @@ void VulkanRenderer::create_static_batches(const bool material_table, const bool
 }
 
 void VulkanRenderer::build_static_batches() {
+    hlod_.clear();
+    hlod_packets_.clear();
+    ++hlod_revision_;
     static_draw_plan_.clear();
     sun_batches_.clear();
     sun_sources_.clear();
@@ -67,7 +70,8 @@ void VulkanRenderer::build_static_batches() {
     batch_textures_.clear();
     batch_page_offsets_.assign(1, 0U);
     const auto& order = opaque_model_draw_order_;
-    if (!batch_compute_.get() || order.size() < 4 || !model_vertex_stride_) return;
+    draw_batches_.clear();
+    if (!batch_compute_.get() || order.size() < 2 || !model_vertex_stride_) return;
     draw_batches_.assign(editor_model_draws_.size(), UINT32_MAX);
     // The material table is followed by two arrays of 16-byte GPU records.
     if (scene_metadata_.size() > max_scene_draw_capacity || order.size() > max_scene_draw_capacity) return;
@@ -216,6 +220,7 @@ void VulkanRenderer::build_static_batches() {
             draw_batches_[id] = packet;
         }
     }
+    build_hlod_scene();
     // Link only committed page entries. A packet may have rolled back
     // tentative texture assignments when it crossed a page boundary.
     for (unsigned i = 0; i < batch_textures_.size(); ++i) {
@@ -326,7 +331,7 @@ void VulkanRenderer::prepare_static_batches(GpuVisibilityFrame& frame) {
             VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "Packed static draws");
     // Compute sets are independent of texture residency. They never allocate
     // a sampler, even on devices capable of nonuniform texture indexing.
-    const unsigned pages = ids.empty() ? 0U : static_cast<unsigned>(batch_page_offsets_.size());
+    const unsigned pages = ids.empty() && hlod_packets_.empty() ? 0U : static_cast<unsigned>(batch_page_offsets_.size());
     if (!frame.batch_pool.get() || frame.batch_sets.size() < pages) {
         // The frame fence has retired all consumers of the previous pool.
         constexpr unsigned compute_sets = 2;
@@ -370,9 +375,15 @@ void VulkanRenderer::prepare_static_batches(GpuVisibilityFrame& frame) {
         update(frame.batch_compute_sets[1], 6, std::array<VkDescriptorBufferInfo, 4>{{
             lookup, {frame.shadow_indirect.handle(), 0, VK_WHOLE_SIZE},
             {frame.sun_batch_commands.handle(), 0, VK_WHOLE_SIZE}, lookup}});
-    for (unsigned page = 0; page < pages; ++page)
+    for (unsigned page = 0; page < pages; ++page) {
+        // Group pages follow all ordinary pages. Their vertex shaders read
+        // one address and material record per referenced model block.
+        const bool grouped = !hlod_packets_.empty() && page >= hlod_packets_.front().texture_page;
+        const VkDescriptorBufferInfo keys = grouped
+            ? VkDescriptorBufferInfo{hlod_geometry_.handle(), 0, hlod_index_offset_} : lookup;
         update(frame.batch_sets[page], 5, std::array<VkDescriptorBufferInfo, 2>{{
-            {material_pages_.back().records.handle(), 0, VK_WHOLE_SIZE}, lookup}});
+            {material_pages_.back().records.handle(), 0, VK_WHOLE_SIZE}, keys}});
+    }
     frame.changed_batch_textures.clear();
     frame.changed_batch_textures.reserve(batch_textures_.size());
     frame.changed_batch_flags.assign(batch_textures_.size(), 0);

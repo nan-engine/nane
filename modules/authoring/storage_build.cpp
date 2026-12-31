@@ -2,6 +2,7 @@
 #include "storage_build.hpp"
 #include "segment_replacement.hpp"
 #include "binary_store.hpp"
+#include "prepared_topology.hpp"
 #include "dev_asset_tree.hpp"
 #include "project_shaders.hpp"
 #include <stb_image.h>
@@ -873,15 +874,19 @@ BuildSummary cook(const fs::path& root,const ProjectManifest& manifest,const Sou
         e.kind="meta"; e.derived=key; e.dependencies=std::move(deps);
         writer.add(name,std::move(e),Json::to_msgpack(Json::parse(data)));
     };
-    // Projects publishing a selected set of trees own those typed records.
-    // A model reimport must not replace them with an automatic all-section bake.
+    // A policy change invalidates the model recipe even when its source
+    // files are unchanged. Explicit tree packages can opt out of baking.
     const bool cook_clusters = manifest.cluster_lod && manifest.cluster_lod_auto_bake;
+    const auto policy = manifest.cluster_build;
+    const auto recipe = cook_clusters
+        ? asset_key("topology/6+collision/1/" + std::to_string(policy.minimum_triangles) +
+            (policy.include_masked ? "/all" : "/opaque"))
+        : asset_key("topology/4+collision/1");
     for (const auto& [name,input]:inputs) {
         if (!name.ends_with(".naneasset.json")) continue;
         const auto skin=name+".bound.naneskin";
         const bool skinned=std::ranges::any_of(input.refs,[](const auto& dep){return dep.ends_with(".naneskin");});
-        const auto recipe = cook_clusters ? "topology/5+collision/1" : "topology/4+collision/1";
-        const auto key=derived(inputs,name)^(skinned ? asset_key("bound/1") : 0ULL)^asset_key(recipe)^(std::uint64_t(manifest.mesh_shaders)<<1)^std::uint64_t(cook_clusters);
+        const auto key=derived(inputs,name)^(skinned ? asset_key("bound/1") : 0ULL)^recipe^(std::uint64_t(manifest.mesh_shaders)<<1)^std::uint64_t(cook_clusters);
         const auto sidecar=name+(cook_clusters?".nanecluster":".nanemeshlets");
         const auto collision=name+".nanecollision";
         const bool need_bounds=defer_models && !skinned && plan.contains("model_levels") &&
@@ -902,7 +907,7 @@ BuildSummary cook(const fs::path& root,const ProjectManifest& manifest,const Sou
             if (previous->lookup(sidecar)) index.assets.emplace(sidecar,previous->index().assets.at(sidecar));
             continue;
         }
-        auto baked=prepare_model(root/"assets",name,document(input.path),cook_clusters,manifest.mesh_shaders);
+        auto baked=prepare_model(root/"assets",name,document(input.path),cook_clusters,manifest.mesh_shaders,policy);
         ContentEntry proxy;
         proxy.kind="collision";
         proxy.derived=key;
@@ -1188,6 +1193,85 @@ bool store_document(const fs::path& file,Json doc,std::string& error) {
 }
 bool erase_document(const fs::path& file,std::string& error) {
     return edit_document(file,{},true,error);
+}
+
+std::uint64_t add_cluster_supplements(const fs::path& project, std::uint64_t generation,
+        ClusterLodBuild policy, std::span<const ClusterSupplement> additions) {
+    const auto root=fs::absolute(project).lexically_normal();
+    check(binary_store(root) && !linked(root/"assets/store.nane"),"Expected a binary Dev store");
+    WriterLock lock(root,".nane/work/ddc.lock");
+    const auto inspect=inspect_project_directory(root);
+    check(inspect.state==ProjectDiskState::ready && inspect.manifest.storage==StorageMode::dev &&
+          inspect.manifest.cluster_lod && inspect.manifest.cluster_lod_auto_bake &&
+          inspect.manifest.cluster_build==policy,"Project cluster policy changed. Recheck the catalog.");
+    const auto view=AssetVfs::open(root,true);
+    auto index=view->index();
+    check(index.generation==generation,"Catalog changed. Recheck cluster data.");
+    if (additions.empty()) return generation;
+    check(generation<UINT64_MAX,"Out of catalog generations");
+    auto rules=Json::from_msgpack(index.rules);
+    const auto checkpoint=index_path(root,true);
+    // Verify the whole plan before adding any blocks. A derived supplemental
+    // tree follows its source package through future replacement or removal.
+    std::map<std::string,std::string> owners;
+    if (rules.contains("_packages")) {
+        for (const auto& [key,pkg] : rules.at("_packages").items())
+            for (const auto& [name,hash] : pkg.at("members").items()) {
+                if (!name.ends_with(".naneasset.json")) continue;
+                check(owners.emplace(name,key).second, "Multiple model owners: "+name);
+            }
+    }
+    const auto mounted=mounted_assets(root/"assets");
+    check(mounted && mounted->index().generation==generation,"Model catalog is not mounted");
+    std::set<std::string> names;
+    for (const auto& item : additions) {
+        const auto name=item.model+std::string(cluster_lod_suffix);
+        check(item.model.ends_with(".naneasset.json") && index.assets.contains(item.model) &&
+              index.assets.at(item.model).kind=="meta" && !index.assets.contains(name) &&
+              index.assets.at(item.model).hash==item.model_hash &&
+              mounted->lookup(item.model) && mounted->lookup(item.model)->hash==item.model_hash &&
+              names.insert(name).second,"Invalid new cluster tree: "+name);
+    }
+    SegmentWriter writer(checkpoint.parent_path(),index,true,256U<<10,rules.at("_segment_epoch").get<std::uint64_t>());
+    // Reproduce one tree at a time under the writer lock. Retaining all
+    // payloads from the planning pass would scale with the entire library.
+    for (const auto& item : additions) {
+        const auto name=item.model+std::string(cluster_lod_suffix);
+        auto model=load_cooked_model_asset(root/"assets",item.model);
+        check(bool(model),"Model unavailable: "+item.model);
+        auto payload=bake_cluster_lods(*model,root/"assets",policy);
+        ClusterLodForest tree;
+        check(!payload.empty() && asset_hash(payload)==item.tree_hash &&
+              apply_cluster_lods(*model,tree,payload),"Unbound cluster tree: "+name);
+        ContentEntry entry;
+        entry.kind="clusters";
+        entry.derived=index.assets.at(item.model).derived;
+        writer.add(name,std::move(entry),std::move(payload));
+        if (const auto owner=owners.find(item.model); owner!=owners.end())
+            rules.at("_packages").at(owner->second).at("members")[name]=index.assets.at(name).hash;
+    }
+    writer.finish();
+    ++index.generation;
+    index.rules=Json::to_msgpack(rules);
+    validate_rules(index,rules);
+    auto bytes=encode_index(index);
+    auto next=AssetVfs::preview_dev(root,bytes);
+    check(next->index().assets.size()==view->index().assets.size()+names.size(),
+          "Unexpected change to asset inventory");
+    for (const auto& [name,original] : view->index().assets) {
+        const auto* current=next->lookup(name);
+        check(current && current->hash==original.hash && current->kind==original.kind &&
+              current->dependencies==original.dependencies && current->size==original.size,
+              "Changed source during cluster preparation: "+name);
+    }
+    for (const auto& name : names) {
+        const auto& entry=next->index().assets.at(name);
+        check(entry.kind=="clusters" && asset_hash(next->read_all(entry,maximum_prepared_asset_bytes))==entry.hash,
+              "Cluster data failed readback: "+name);
+    }
+    save(checkpoint,bytes);
+    mounted->pending_edit.store(std::move(next));
+    return index.generation;
 }
 
 std::string binary_package_revision(const AssetVfs& view,std::string_view entry) {

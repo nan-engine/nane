@@ -956,6 +956,7 @@ void EditorApplication::initialize(const CliOptions& options) {
     VisibilitySettings visibility{options.frustum_culling, options.occlusion_culling, options.lod,
                                   options.dynamic_shadows};
     project_cluster_error_pixels_ = asset_root->cluster_error_pixels;
+    visibility.hlod_pixels = options.hlod_pixels.value_or(asset_root->hlod_pixels);
     renderer_.set_vegetation_aa(scene_.vegetation_aa);
     visibility.impostor_type = options.impostor_type.value_or(
         options.spherical_impostors ? (*options.spherical_impostors ? ImpostorType::spherical : ImpostorType::off)
@@ -2041,6 +2042,7 @@ void EditorApplication::execute_mcp_command(
         case McpCommandType::editor_get_state:
         case McpCommandType::editor_bindings_get:
         case McpCommandType::editor_set_geometry_lod:
+        case McpCommandType::editor_set_hlod:
         case McpCommandType::editor_list_nodes:
         case McpCommandType::editor_find_by_uuid:
         case McpCommandType::editor_get_node:
@@ -2099,6 +2101,19 @@ void EditorApplication::execute_mcp_command(
         }
         succeed("Fullscreen request accepted", Json{{"enabled", command.enabled}});
         return;
+    case McpCommandType::editor_set_hlod: {
+        auto settings = renderer_.visibility_settings();
+        if (command.enabled && (settings.hlod_pixels <= 0.F || !renderer_.hlod_supported())) {
+            fail("Static groups require hlod_pixels > 0 at load, GPU visibility and compatible indexed surface shaders.");
+            return;
+        }
+        if (command.enabled != settings.hlod) {
+            settings.hlod = command.enabled;
+            renderer_.set_visibility_settings(settings);
+        }
+        succeed("Static group LOD updated", Json{{"enabled", settings.hlod}, {"pixels", settings.hlod_pixels}});
+        return;
+    }
     case McpCommandType::editor_set_geometry_lod:
         if (!renderer_.set_cluster_lod(command.enabled)) {
             fail("Cluster LOD is unavailable with the current GPU or visibility backend.");
@@ -2154,6 +2169,20 @@ void EditorApplication::execute_mcp_command(
                 {"triangles", renderer_.triangle_count()},
                 {"weather_rejected", renderer_.weather_rejected()},
                 {"window_title", SDL_GetWindowTitle(window_.get())},
+                {"hlod_enabled", renderer_.visibility_settings().hlod && renderer_.visibility_settings().hlod_pixels > 0.F},
+                {"hlod_supported", renderer_.hlod_supported()},
+                {"hlod_active", renderer_.visibility_statistics().hlod_active},
+                {"hlod_pixels", renderer_.visibility_settings().hlod_pixels},
+                {"hlod_candidates", renderer_.visibility_statistics().hlod_candidates},
+                {"hlod_nodes", renderer_.visibility_statistics().hlod_nodes},
+                {"hlod_draws", renderer_.visibility_statistics().hlod_draws},
+                {"hlod_sources", renderer_.visibility_statistics().hlod_sources},
+                {"hlod_triangles", renderer_.visibility_statistics().hlod_triangles},
+                {"hlod_input_triangles", renderer_.visibility_statistics().hlod_input_triangles},
+                {"hlod_parents", renderer_.visibility_statistics().hlod_parents},
+                {"hlod_culled_sources", renderer_.visibility_statistics().hlod_culled_sources},
+                {"hlod_geometry_bytes", renderer_.visibility_statistics().hlod_geometry_bytes},
+                {"hlod_frame_bytes", renderer_.visibility_statistics().hlod_frame_bytes},
                 {"cluster_groups", renderer_.visibility_statistics().cluster_groups},
                 {"model_groups", renderer_.visibility_statistics().model_groups},
                 {"clusters", renderer_.visibility_statistics().clusters},

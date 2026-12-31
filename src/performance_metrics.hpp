@@ -310,6 +310,9 @@ struct BenchmarkResult {
     std::uint32_t clusters = 0, cluster_leaves = 0, model_groups = 0, cluster_groups = 0;
     std::uint32_t cluster_input_triangles{}, cluster_triangles{}, cluster_instances{}, cluster_coarse_draws{};
     std::uint32_t cluster_fallbacks{}, cluster_command_bytes{};
+    std::uint32_t hlod_candidates{}, hlod_nodes{}, hlod_draws{}, hlod_sources{}, hlod_triangles{}, hlod_input_triangles{}, hlod_parents{}, hlod_culled_sources{};
+    std::uint64_t hlod_geometry_bytes{}, hlod_frame_bytes{};
+    bool hlod_active{};
     double average_scene_prepare_ms = unavailable_timing_ms;
     std::string local_light_backend_requested = "auto";
     std::string local_light_backend_actual = "off";

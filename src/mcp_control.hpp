@@ -65,6 +65,7 @@ enum class McpCommandType : std::uint8_t {
     input_release_all,
     editor_get_state,
     editor_set_geometry_lod,
+    editor_set_hlod,
 #ifdef _WIN32
     project_plugins,
 #endif

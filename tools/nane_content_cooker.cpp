@@ -1,4 +1,5 @@
 #include "storage_build.hpp"
+#include "prepared_topology.hpp"
 #include "vfs_commands.hpp"
 #include <charconv>
 #include "project_system.hpp"
@@ -51,6 +52,8 @@ void print_usage(const char* const program_name) {
               << "       " << program_name << " --encode-texture <asset-root> <texture.nanetexture.json> <new.nanetex> [alpha-cutoff]\n\n"
               << "       " << program_name << " --paint-material <asset-root> <recipe.json> <new-package>\n"
               << "       --migrate-storage <project> --dry-run|--apply|--resume|--binary|--verify|--rollback <id>\n"
+              << "       --check-cluster-lods <project>     Replay the Dev cluster policy and compare stored trees\n"
+              << "       --prepare-cluster-lods <project>   Add missing trees without replacing authored assets\n"
               << "       --check-asset-tree <project>   Read-only binary Dev scan, nonzero on loose assets\n"
               << "       --prepare-storage <project> | --inspect-storage <project>\n"
               << "       --migrate-storage <project> --verify-catalog   Migration only, allows pending originals\n"
@@ -269,6 +272,64 @@ int encode_texture(int argc, char* argv[]) {
     return 0;
 }
 
+// Checking the mounted catalog also covers assets imported outside the
+// startup scene. Do not construct a second inventory from game object names.
+Json check_cluster_lods(const nane::ProjectInspection& project,bool apply) {
+    const auto& settings = project.manifest;
+    if (settings.storage != nane::StorageMode::dev || !settings.cluster_lod || !settings.cluster_lod_auto_bake)
+        throw std::runtime_error("Expected a Dev project with automatic cluster LOD compilation.");
+    const auto view = nane::binary_view(project.assets_directory);
+    if (!view) throw std::runtime_error("Cannot open the binary Dev catalog.");
+    nane::publish_assets(project.assets_directory,view);
+    const auto& policy = settings.cluster_build;
+    std::uint64_t models{}, candidates{}, matching{}, trees{}, bytes{}, new_bytes{};
+    std::vector<nane::ClusterSupplement> additions;
+    auto issues = Json::array();
+    for (const auto& [path,entry] : view->index().assets) {
+        if (entry.kind != "meta" || !path.ends_with(".naneasset.json")) continue;
+        const auto name = path + std::string(nane::cluster_lod_suffix);
+        const auto* stored = view->lookup(name);
+        const auto doc = Json::from_msgpack(view->read_all(entry,nane::maximum_prepared_asset_bytes));
+        if (doc.value("kind","") != "model") continue;
+        ++models;
+        if (!stored && (doc.contains("skeleton") || doc.contains("morphs") ||
+            !std::ranges::any_of(doc.at("submeshes"), [&](const Json& part) {
+                const auto n = part.at("index_count").get<std::uint64_t>()/3;
+                return n > nane::cluster_leaf_triangles && n >= policy.minimum_triangles;
+            }))) continue;
+        ++candidates;
+        auto model = nane::load_cooked_model_asset(project.assets_directory,path);
+        if (!model) throw std::runtime_error(path + " - " + model.error().message);
+        auto expected = nane::bake_cluster_lods(*model,project.assets_directory,policy);
+        if (!stored && expected.empty()) continue;
+        if (!stored) {
+            new_bytes += expected.size();
+            if (apply) {
+                additions.push_back({path,entry.hash,nane::asset_hash(expected)});
+                continue;
+            }
+        }
+        if (!stored || expected.empty() || stored->kind!="clusters" ||
+            view->read_all(*stored,nane::maximum_prepared_asset_bytes)!=expected) {
+            issues.push_back({{"model",path},{"reason",!stored ? "missing" : expected.empty() ? "excess" : "stale"}});
+            continue;
+        }
+        nane::ClusterLodForest forest;
+        if (!nane::apply_cluster_lods(*model,forest,expected))
+            throw std::runtime_error("Unbound cluster data for " + path);
+        for (const auto& tree : forest) if (!tree.empty()) ++trees;
+        ++matching;
+        bytes += expected.size();
+    }
+    auto generation=view->index().generation;
+    if (apply && issues.empty() && !additions.empty())
+        generation=nane::add_cluster_supplements(project.project_directory,generation,policy,additions);
+    return {{"generation",generation},{"models",models},{"tested",candidates},{"new_bytes",new_bytes},
+            {"existing_assets",view->index().assets.size()},
+            {"added",issues.empty() ? additions.size() : 0},
+            {"matching",matching},{"trees",trees},{"bytes",bytes},{"issues",std::move(issues)}};
+}
+
 } // namespace
 
 int main(int argc, char* argv[]) {
@@ -386,7 +447,9 @@ int main(int argc, char* argv[]) {
             return 0;
         } catch (const std::exception& e) {std::cerr<<e.what()<<'\n';return 1;}
     }
-    if (argc==3 && (std::string_view(argv[1])=="--check-asset-tree" || std::string_view(argv[1])=="--inspect-storage" ||
+    if (argc==3 && (std::string_view(argv[1])=="--check-cluster-lods" ||
+                   std::string_view(argv[1])=="--prepare-cluster-lods" ||
+                   std::string_view(argv[1])=="--check-asset-tree" || std::string_view(argv[1])=="--inspect-storage" ||
                    std::string_view(argv[1])=="--bundle-dev" || std::string_view(argv[1])=="--compile-dev")) {
         try {
             const auto action=std::string_view(argv[1]);
@@ -396,6 +459,11 @@ int main(int argc, char* argv[]) {
                 throw std::runtime_error(inspect.diagnostic);
             std::string error;
             nlohmann::json result;
+            if (action=="--check-cluster-lods" || action=="--prepare-cluster-lods") {
+                result=check_cluster_lods(inspect,action=="--prepare-cluster-lods");
+                std::cout<<result.dump()<<'\n';
+                return result.at("issues").empty() ? 0 : 1;
+            }
             if (action=="--check-asset-tree") {
                 const bool clean=report_asset_tree(inspect,result);
                 std::cout<<result.dump()<<'\n';

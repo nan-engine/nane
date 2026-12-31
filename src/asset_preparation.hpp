@@ -1,5 +1,6 @@
 #pragma once
 #include "cluster_lod.hpp"
+#include "hierarchical_lod.hpp"
 #include "mesh_shader_mode.hpp"
 #include "packed_model_vertex.hpp"
 #include "scene_visibility.hpp"
@@ -61,11 +62,12 @@ struct PreparedJointBounds {
 };
 struct ModelDrawOptions {
     ModelVertexFormat vertices = ModelVertexFormat::float32;
-    bool spot_shadows{}, skin_shadow_lod{};
+    bool spot_shadows{}, skin_shadow_lod{}, hlod{};
     [[nodiscard]] bool skin_shadow(const PreparedModel& source) const noexcept;
     [[nodiscard]] std::size_t shadow_index_limit(const PreparedModel& source) const noexcept;
 };
 struct PreparedSection {
+    HlodShape hlod;
     glm::vec4 uv_bounds{}, lod_sphere{};
     std::array<std::uint32_t, model_lod_count> vertex_end{};
     std::optional<Bounds> geometry_bounds;

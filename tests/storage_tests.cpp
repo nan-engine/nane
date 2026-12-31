@@ -16,6 +16,7 @@
 #include "storage_build.hpp"
 #include "studio_asset_publication.hpp"
 #include "prepared_collision.hpp"
+#include "prepared_topology.hpp"
 #include "sublevel_streaming.hpp"
 
 #include <algorithm>
@@ -526,6 +527,92 @@ void migration_failures() {
     require(inspect_project_directory(stale).manifest.storage==StorageMode::legacy &&
         read(legacy)!=old && read(save_path(stale,"slot.nanesave.json",error))==old,"Lost newer save");
 }
+void automatic_cluster_geometry() {
+    Sandbox temp;
+    const auto root=temp.root/"clusters", assets=root/"assets";
+    ProjectManifest manifest;
+    manifest.name="Cluster automation";
+    manifest.storage=StorageMode::dev;
+    manifest.cluster_lod=true;
+    manifest.cluster_lod_auto_bake=false;
+    std::string report,error;
+    fs::create_directories(assets/"scenes");
+    require(save_project_manifest(manifest,root/project_manifest_filename,error),error);
+    std::ofstream(root/"pack_rules.json")<<R"({"version":1,"native_access":"vfs","chunks":[]})";
+    require(save_scene_file(SceneDocument::make_default(),assets/manifest.startup_scene,error),error);
+    require(manage_storage(root,"--binary",{},report),report);
+    fs::remove(assets/manifest.startup_scene);
+    const std::string name="grid.naneasset.json", tree=name+std::string(cluster_lod_suffix);
+    std::string revision;
+    const auto publish=[&] {
+        const auto id=format_scene_uuid(generate_scene_uuid());
+        const auto stage=root/".nane/work"/("import-"+id)/"assets";
+        fs::create_directories(stage);
+        CookedModelAsset mesh;
+        constexpr unsigned width=17;
+        for (unsigned z=0;z<width;++z) for (unsigned x=0;x<width;++x)
+            mesh.vertices.push_back({.position={float(x),0,float(z)},.normal={0,1,0},.texcoord={float(x),float(z)}});
+        for (unsigned z=1;z<width;++z) for (unsigned x=1;x<width;++x) {
+            const auto a=(z-1)*width+x-1;
+            mesh.indices.insert(mesh.indices.end(),{a,a+width,a+1,a+1,a+width,a+width+1});
+        }
+        auto& part=mesh.submeshes.emplace_back();
+        part.index_count=mesh.indices.size();
+        part.lod_count[0]=static_cast<unsigned>(part.index_count);
+        part.lod_error.fill(std::numeric_limits<float>::infinity());
+        part.lod_error[0]=0;
+        AssetBytes data;
+        require(serialize_prebaked_nanemesh(mesh,data,error),error);
+        std::ofstream(stage/"grid.nanemesh",std::ios::binary).write(reinterpret_cast<const char*>(data.data()),data.size());
+        std::ofstream(stage/"grid.nanematerial.json")<<R"({"schema":"nane.asset","version":1,"kind":"material","name":"m",
+            "pbr":{"base_color":[1,1,1,1],"metallic":0,"roughness":1,"ambient_occlusion":1,"ior":1.46},"textures":{}})";
+        std::ofstream(stage/name)<<R"({"schema":"nane.asset","version":1,"kind":"model","name":"grid",
+            "mesh":"grid.nanemesh","prebaked_lods":true,"generate_lods":false,
+            "geometry":{"vertex_count":289,"index_count":1536,"vertex_stride":48,"index_type":"uint32","primitive":"triangles"},
+            "materials":["grid.nanematerial.json"],"submeshes":[{"name":"one","first_index":0,"index_count":1536,
+            "material_index":0,"material":"grid.nanematerial.json"}]})";
+        require(publish_binary_package(root,stage,{name,revision,id},error),error);
+        revision=id;
+    };
+    publish();
+    auto view=AssetVfs::open(root,true);
+    require(view->lookup(name) && !view->lookup(tree),"Unexpected initial tree");
+    publish_assets(assets,view);
+    manifest.cluster_lod_auto_bake=true;
+    require(save_project_manifest(manifest,root/project_manifest_filename,error),error);
+    auto model=load_cooked_model_asset(assets,name);
+    require(bool(model),model ? "" : model.error().message);
+    const auto bytes=bake_cluster_lods(*model,assets);
+    require(!bytes.empty(),"Expected a tree");
+    const auto generation=view->index().generation;
+    const std::array plan{ClusterSupplement{name,view->lookup(name)->hash,asset_hash(bytes)}};
+    const auto refused=[&](std::uint64_t version,ClusterLodBuild policy,ClusterSupplement proposal) {
+        try {
+            static_cast<void>(add_cluster_supplements(root,version,policy,std::span{&proposal,1}));
+        } catch (const std::exception&) {
+            require(AssetVfs::open(root,true)->index().generation==generation,"Rejected preparation changed the store");
+            return;
+        }
+        throw std::runtime_error("Accepted invalid cluster preparation");
+    };
+    refused(generation-1,{},plan[0]);
+    refused(generation,{1024},plan[0]);
+    refused(generation,{},ClusterSupplement{name,0,plan[0].tree_hash});
+    refused(generation,{},ClusterSupplement{name,plan[0].model_hash,0});
+    require(add_cluster_supplements(root,generation,{},plan)==generation+1,"Generation not advanced");
+    auto added=AssetVfs::open(root,true);
+    require(added->lookup(tree) && added->lookup(tree)->hash==plan[0].tree_hash &&
+            added->lookup(name)->hash==plan[0].model_hash && !view->lookup(tree),"Supplement changed the source");
+    require(add_cluster_supplements(root,generation+1,{}, {})==generation+1,"Empty plan changed catalog");
+    publish();
+    auto rebaked=AssetVfs::open(root,true);
+    require(rebaked->lookup(tree) && rebaked->lookup(tree)->hash==plan[0].tree_hash,
+            "A regular package replacement did not bake the same tree");
+    manifest.cluster_build.minimum_triangles=1024;
+    require(save_project_manifest(manifest,root/project_manifest_filename,error),error);
+    publish();
+    require(!AssetVfs::open(root,true)->lookup(tree),"Policy change left stale geometry in a replaced package");
+}
 void progressive_geometry() {
     Sandbox temp;
     const auto project=temp.root/"geometry";
@@ -829,6 +916,7 @@ void binary_authoring() {
             !fs::exists(game/"assets/audio"),"Ship lost audio or allowed a loose write");
 }
 void run() {
+    automatic_cluster_geometry();
     progressive_geometry();
     migration_failures();
     Sandbox temp;

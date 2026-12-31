@@ -260,6 +260,7 @@ void Application::initialize(const CliOptions& options) {
     MeshShaderMode project_mesh_shaders = MeshShaderMode::off;
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
     float project_cluster_error = 1.F;
+    float project_hlod_pixels = 0.F;
     auto initial_aa = options.anti_aliasing;
     std::filesystem::path resolved_project_icon{};
     const auto* launch_trace=SDL_getenv("NANE_PROFILE_FIRST_FRAME");
@@ -304,6 +305,7 @@ void Application::initialize(const CliOptions& options) {
         project_mesh_shaders = asset_root->mesh_shaders;
         scene_draw_capacity = asset_root->scene_draw_capacity;
         project_cluster_error = asset_root->cluster_error_pixels;
+        project_hlod_pixels = asset_root->hlod_pixels;
         initial_aa = options.project_anti_aliasing(asset_root->temporal_anti_aliasing);
         project_name_ = asset_root->project_name;
         resolved_project_root = asset_root->project_root;
@@ -447,6 +449,7 @@ void Application::initialize(const CliOptions& options) {
     visibility.impostor_diameter_pixels = scene_.impostor_diameter_pixels;
     visibility.foliage_alpha = scene_.foliage_alpha;
     visibility.snow_mesh_distance_m = options.snow_mesh_distance_m.value_or(scene_.snow_mesh_distance_m);
+    visibility.hlod_pixels = options.hlod_pixels.value_or(project_hlod_pixels);
     visibility.cluster_error_pixels = options.cluster_error_pixels.value_or(
         scene_.lod_error_pixels.value_or(project_cluster_error));
     visibility.coarse_front_to_back = options.coarse_front_to_back;
@@ -2169,6 +2172,20 @@ void Application::execute_mcp_command(const McpCommand& command) {
                           {"triangles", renderer_.visibility_statistics().triangles},
                           {"lod_instances", renderer_.visibility_statistics().lod_instances},
                           {"model_groups", renderer_.visibility_statistics().model_groups},
+                          {"hlod_enabled", renderer_.visibility_settings().hlod && renderer_.visibility_settings().hlod_pixels > 0.F},
+                          {"hlod_supported", renderer_.hlod_supported()},
+                          {"hlod_active", renderer_.visibility_statistics().hlod_active},
+                          {"hlod_pixels", renderer_.visibility_settings().hlod_pixels},
+                          {"hlod_candidates", renderer_.visibility_statistics().hlod_candidates},
+                          {"hlod_nodes", renderer_.visibility_statistics().hlod_nodes},
+                          {"hlod_draws", renderer_.visibility_statistics().hlod_draws},
+                          {"hlod_sources", renderer_.visibility_statistics().hlod_sources},
+                          {"hlod_triangles", renderer_.visibility_statistics().hlod_triangles},
+                          {"hlod_input_triangles", renderer_.visibility_statistics().hlod_input_triangles},
+                          {"hlod_parents", renderer_.visibility_statistics().hlod_parents},
+                          {"hlod_culled_sources", renderer_.visibility_statistics().hlod_culled_sources},
+                          {"hlod_geometry_bytes", renderer_.visibility_statistics().hlod_geometry_bytes},
+                          {"hlod_frame_bytes", renderer_.visibility_statistics().hlod_frame_bytes},
                           {"cluster_groups", renderer_.visibility_statistics().cluster_groups},
                           {"clusters", renderer_.visibility_statistics().clusters},
                           {"cluster_leaves", renderer_.visibility_statistics().cluster_leaves},
@@ -2910,6 +2927,7 @@ void Application::execute_mcp_command(const McpCommand& command) {
             Json{{"released", true}});
         return;
     case McpCommandType::editor_set_geometry_lod:
+    case McpCommandType::editor_set_hlod:
     case McpCommandType::editor_get_state:
 #ifdef _WIN32
     case McpCommandType::project_plugins:
@@ -3103,6 +3121,17 @@ void Application::finish_benchmark() {
     result.cluster_coarse_draws = visibility.cluster_coarse_draws;
     result.cluster_fallbacks = visibility.cluster_fallbacks;
     result.cluster_command_bytes = visibility.cluster_command_bytes;
+    result.hlod_candidates = visibility.hlod_candidates;
+    result.hlod_nodes = visibility.hlod_nodes;
+    result.hlod_draws = visibility.hlod_draws;
+    result.hlod_sources = visibility.hlod_sources;
+    result.hlod_triangles = visibility.hlod_triangles;
+    result.hlod_input_triangles = visibility.hlod_input_triangles;
+    result.hlod_parents = visibility.hlod_parents;
+    result.hlod_culled_sources = visibility.hlod_culled_sources;
+    result.hlod_geometry_bytes = visibility.hlod_geometry_bytes;
+    result.hlod_frame_bytes = visibility.hlod_frame_bytes;
+    result.hlod_active = visibility.hlod_active;
     result.model_groups = visibility.model_groups;
     result.frustum_culling = options_.frustum_culling;
     result.occlusion_culling = options_.occlusion_culling;

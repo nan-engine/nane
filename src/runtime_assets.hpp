@@ -32,6 +32,7 @@ struct RuntimeAssetRoot {
     bool cluster_lod = false;
     MeshShaderMode mesh_shaders = MeshShaderMode::off;
     float cluster_error_pixels = 1.F;
+    float hlod_pixels = 0.F;
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
     std::optional<SolarDay> solar_day{};
     [[nodiscard]] std::filesystem::path surface_shader_directory() const {

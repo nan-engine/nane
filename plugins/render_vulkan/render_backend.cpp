@@ -14,7 +14,7 @@ void Renderer::initialize(SDL_Window* window, bool validation, PresentPreference
                           const std::filesystem::path& ocean_shader_directory, bool cluster_lod, std::uint32_t scene_draw_capacity, MeshShaderMode mesh_shaders,
                           const std::filesystem::path& surface_shader_directory, const std::optional<SolarDay>& solar_day,
                           const std::filesystem::path& project_assets) {
-    state_->device.initialize(window, validation, mesh_shaders != MeshShaderMode::off);
+    state_->device.initialize(window, validation, mesh_shaders != MeshShaderMode::off, editor || authored);
     const auto preference = present == PresentPreference::mailbox ? VK_PRESENT_MODE_MAILBOX_KHR :
         present == PresentPreference::fifo ? VK_PRESENT_MODE_FIFO_KHR : VK_PRESENT_MODE_IMMEDIATE_KHR;
     state_->renderer.initialize(state_->device, window, preference, mode, instances, workload, aa,
@@ -776,6 +776,9 @@ bool Renderer::gpu_visibility_active() const noexcept {
 
 bool Renderer::cluster_lod_supported() const noexcept {
     return state_->renderer.cluster_lod_supported();
+}
+bool Renderer::hlod_supported() const noexcept {
+    return state_->renderer.hlod_supported();
 }
 
 bool Renderer::cluster_lod_enabled() const noexcept {

@@ -362,8 +362,11 @@ void VulkanRenderer::upload_model_geometry(std::span<GeometryUpload> uploads,
             if (!extra_vertices || !extra_indices) extra_vertices = extra_indices = 0;
         }
         auto page = std::make_shared<ModelGeometry>();
+        const bool addressable = model_draw_options().hlod;
         page->vertices.create(*context_, vertices + extra_vertices, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "model page vertices");
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT | (addressable ? VkBufferUsageFlags{VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT} : 0U),
+            VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "model page vertices");
+        if (addressable) page->address(*context_);
         page->indices.create(*context_, indices + extra_indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
             VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "model page indices");
         page->vertex_end = vertices;
@@ -391,7 +394,8 @@ void VulkanRenderer::upload_model_geometry(std::span<GeometryUpload> uploads,
     }
     const VkMemoryBarrier2 ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, nullptr,
         VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-        VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT, VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT};
+        VK_PIPELINE_STAGE_2_VERTEX_INPUT_BIT | VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT,
+        VK_ACCESS_2_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_2_INDEX_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
     const VkDependencyInfo dependency{.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
         .memoryBarrierCount = 1, .pMemoryBarriers = &ready};
     vkCmdPipelineBarrier2(command, &dependency);

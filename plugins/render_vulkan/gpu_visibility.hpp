@@ -114,6 +114,7 @@ static_assert(offsetof(ShadowVisibilityUniforms, work) == 432 &&
               sizeof(ShadowVisibilityUniforms) == 448 + 4 * 112);
 // Shared with the camera cut. Read back together with the visibility statistics.
 inline constexpr unsigned cluster_counters = 6;
+inline constexpr unsigned hlod_counters = 6;
 inline constexpr unsigned cluster_task_lanes = 64;
 struct GpuVisibilityFrame {
     VkDeviceAddress mesh_view_address = 0;
@@ -129,6 +130,11 @@ struct GpuVisibilityFrame {
     GpuBuffer shadow_indirect, shadow_uniform;
     std::uint64_t shadow_work_revision = 0, shadow_prefix_revision = 0;
     glm::uvec4 shadow_work{};
+    GpuBuffer hlod_nodes, hlod_draws, hlod_staging, hlod_retired;
+    VkDescriptorSet hlod_set = VK_NULL_HANDLE;
+    std::size_t hlod_dirty{};
+    std::uint64_t hlod_revision{};
+    bool hlod_statistics{};
     GpuBuffer cluster_nodes, cluster_tasks, cluster_staging, cluster_draws;
     VkDescriptorSet cluster_set = VK_NULL_HANDLE;
     GpuBuffer batch_lookup, batch_commands, sun_batch_commands;

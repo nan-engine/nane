@@ -204,6 +204,10 @@ Compile-Shader -Source 'editor_model_aa.vert' -Output 'editor_model_aa_task.mesh
 Compile-Shader -Source 'editor_model.vert' -Output 'editor_model.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1')
 Compile-Shader -Source 'editor_model_aa.vert' -Output 'editor_model_aa.mesh.spv' -ExtraArguments @('-S','mesh','-DNANE_MESH_STAGE=1')
 Compile-Shader -Source 'editor_model_depth.frag' -Output 'editor_model_depth_temporal.frag.spv' -ExtraArguments @('-DNANE_TEMPORAL_COVERAGE=1')
+Compile-Shader -Source 'position_depth.vert' -Output 'hlod_depth.vert.spv' -ExtraArguments @('-DNANE_HLOD=1')
+foreach ($vertex in @('editor_model.vert','editor_model_aa.vert')) {
+    Compile-Shader -Source $vertex -Output ("hlod_" + $vertex + ".spv") -ExtraArguments @('-DNANE_STATIC_BATCH=1','-DNANE_HLOD=1')
+}
 Compile-Shader -Source 'position_depth.vert' -Output 'position_shadow.vert.spv' -ExtraArguments @('-DNANE_SUN_DEPTH=1')
 Compile-Shader -Source 'editor_model_depth.vert' -Output 'editor_model_depth_coverage.vert.spv' -ExtraArguments @('-DNANE_DEPTH_MATERIAL_COVERAGE=1')
 $selection = @('-DNANE_SELECTION=1')
@@ -220,6 +224,8 @@ Compile-Shader -Source 'triangle_edges.vert' -Output 'triangle_edges_terrain.ver
 Compile-Shader -Source 'triangle_edges.frag' -Output 'triangle_edges_plain.frag.spv' -ExtraArguments @('-DNANE_EDGE_PLAIN=1')
 Compile-Shader -Source 'tonemap.frag' -Output 'tonemap_quad.frag.spv' -ExtraArguments @('-DNANE_QUAD=1')
 Compile-Shader -Source 'scene_visibility.comp' -Output 'scene_visibility_binned.comp.spv' -ExtraArguments @('-DNANE_VISIBILITY_BINNED=1')
+Compile-Shader -Source 'scene_visibility.comp' -Output 'hlod_scene_visibility.comp.spv' -ExtraArguments @('-DNANE_VISIBILITY_HLOD=1')
+Compile-Shader -Source 'scene_visibility.comp' -Output 'hlod_scene_visibility_binned.comp.spv' -ExtraArguments @('-DNANE_VISIBILITY_HLOD=1','-DNANE_VISIBILITY_BINNED=1')
 $subsurfaceGeometryShaders = @(
     'ocean.frag',
     'inland_water.frag',

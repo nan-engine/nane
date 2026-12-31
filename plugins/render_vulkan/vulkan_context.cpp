@@ -97,7 +97,7 @@ VulkanContext::~VulkanContext() {
     shutdown();
 }
 
-void VulkanContext::initialize(SDL_Window* window, const bool validation_requested, bool request_mesh_shaders) {
+void VulkanContext::initialize(SDL_Window* window, const bool validation_requested, bool request_mesh_shaders, bool request_vertex_addresses) {
     if (volkInitialize() != VK_SUCCESS) {
         fatal("Unable to load the Vulkan loader.");
     }
@@ -108,7 +108,7 @@ void VulkanContext::initialize(SDL_Window* window, const bool validation_request
     create_surface(window);
     trace_startup("instance and surface ready");
     select_physical_device();
-    create_device(request_mesh_shaders);
+    create_device(request_mesh_shaders, request_vertex_addresses);
     volkLoadDevice(device_);
     create_allocator();
     trace_startup("Vulkan device ready");
@@ -427,7 +427,7 @@ void VulkanContext::select_physical_device() {
     std::cout << '\n' << std::flush;
 }
 
-void VulkanContext::create_device(bool request_mesh_shaders) {
+void VulkanContext::create_device(bool request_mesh_shaders, bool request_vertex_addresses) {
     const float priority = 1.0F;
     std::vector<VkDeviceQueueCreateInfo> queue_infos;
     const std::set unique_families{
@@ -642,13 +642,16 @@ void VulkanContext::create_device(bool request_mesh_shaders) {
     conservative_rasterization_ = has_extension(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
     if (conservative_rasterization_)
         enabled_extensions.push_back(VK_EXT_CONSERVATIVE_RASTERIZATION_EXTENSION_NAME);
+    // Hierarchical draws address multiple immutable model pages from a
+    // conventional indexed vertex shader. Mesh shader support is independent.
+    vertex_addresses_ = (mesh_shaders_enabled_ || request_vertex_addresses) && supported12.bufferDeviceAddress;
+    features12.bufferDeviceAddress = vertex_addresses_ ? VK_TRUE : VK_FALSE;
     if (mesh_shaders_enabled_) {
         enabled_extensions.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
         mesh_features = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT};
         mesh_features.meshShader = VK_TRUE;
         mesh_features.taskShader = task_shaders_;
         features13.pNext = &mesh_features;
-        features12.bufferDeviceAddress = VK_TRUE;
         features11.shaderDrawParameters = VK_TRUE;
     }
     compute_family_ = VK_QUEUE_FAMILY_IGNORED;
@@ -776,7 +779,7 @@ void VulkanContext::create_allocator() {
         .vkGetDeviceProcAddr = vkGetDeviceProcAddr,
     };
     const VmaAllocatorCreateInfo info{
-        .flags = mesh_shaders_enabled_ ? VmaAllocatorCreateFlags{VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT} : 0U,
+        .flags = vertex_addresses_ ? VmaAllocatorCreateFlags{VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT} : 0U,
         .physicalDevice = physical_device_,
         .device = device_,
         .pVulkanFunctions = &functions,

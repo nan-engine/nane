@@ -4285,6 +4285,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(
             .lod_error = lod_errors,
             .meshlet_lods = use_meshlets ? prepared.meshlets.submeshes[submesh_index] : MeshletLods{},
             .clusters = morph.flags || prepared.clusters.empty() ? std::vector<ClusterLodNode>{} : prepared.clusters[submesh_index],
+            .hlod = std::move(drawn.hlod),
         });
         const bool legacy_blades = material.model == MaterialModel::gpu_grass &&
                                    !(coverage & material_grass_wind_bit);
@@ -4331,12 +4332,14 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(
     // Skinning and meshlet descriptors address their own buffer from byte zero.
     if (!grouped) {
         gpu_asset.geometry = std::make_shared<ModelGeometry>();
+        const bool addressable = use_meshlets || (!model.is_skinned() && model_draw_options().hlod);
         auto& vertices = gpu_asset.geometry->vertices;
         vertices.create(*context_, vertex_bytes,
             VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
             (model.is_skinned() ? VkBufferUsageFlags{VK_BUFFER_USAGE_STORAGE_BUFFER_BIT} : 0U) |
-            (use_meshlets ? VkBufferUsageFlags{VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT} : 0U),
+            (addressable ? VkBufferUsageFlags{VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT} : 0U),
             VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "model vertices");
+        if (addressable) gpu_asset.geometry->address(*context_);
         gpu_asset.vertex_buffer = {vertices.handle(), 0, vertex_bytes};
     }
     const auto shadow_bytes = draws.shadow_bytes();
@@ -4366,7 +4369,7 @@ std::optional<std::uint32_t> VulkanRenderer::publish_editor_model(
             const VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, buffer.handle()};
             return vkGetBufferDeviceAddress(context_->device(), &info);
         };
-        gpu_asset.vertex_address = address(gpu_asset.geometry->vertices);
+        gpu_asset.vertex_address = gpu_asset.geometry->vertex_address;
         gpu_asset.meshlet_address = address(gpu_asset.meshlet_buffer);
         gpu_asset.meshlet_terrain = prepared.meshlets.terrain;
     }
@@ -10445,6 +10448,11 @@ void VulkanRenderer::create_pipeline() {
     // Resolve optional stages once, before creating the pipeline permutations.
     // Each optional variant must match the surface and the feedback layout.
     batch_indexed_maps_ = batch_shared_maps_ = false;
+    hlod_materials_supported_ = context_->vertex_addresses() && batch_texture_arrays_ &&
+        !project_shaders_.contains("editor_model_depth.vert.spv") &&
+        !project_shaders_.contains("editor_model_depth_coverage.vert.spv") &&
+        !project_shaders_.contains("editor_model.vert.spv") &&
+        !project_shaders_.contains("editor_model_aa.vert.spv");
     std::vector<std::string_view> surface_batches;
     if (batch_layout_.get() && !surface_shader_directory_.empty()) {
         for (const auto file : surface_batch_shader_files) {
@@ -10518,6 +10526,21 @@ void VulkanRenderer::create_pipeline() {
         };
     }
 #endif
+#if NANE_EDITOR_ENABLED
+    const auto define_hlod = [&](VkGraphicsPipelineCreateInfo info, const std::string& vertex,
+                                 std::string_view name, const bool depth) {
+        const VkPipelineVertexInputStateCreateInfo input{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+        std::array<VkPipelineShaderStageCreateInfo, 2> stages{};
+        if (!info.stageCount || info.stageCount > stages.size()) fatal("Invalid HLOD stages.");
+        std::copy_n(info.pStages, info.stageCount, stages.begin());
+        stages[0].module = cached_shader(vertex);
+        info.pVertexInputState = &input;
+        info.pStages = stages.data();
+        auto& pipeline = graphics_pipelines_.emplace_back(*context_, pipeline_cache_, info, std::string(name) + " (HLOD)");
+        pipeline.position_only = depth;
+        return &pipeline;
+    };
+#endif
     const auto define_pipeline = [&](const VkGraphicsPipelineCreateInfo& info, std::string_view name) {
         auto& indexed = graphics_pipelines_.emplace_back(*context_, pipeline_cache_, info, name);
 #if NANE_EDITOR_ENABLED
@@ -10533,7 +10556,7 @@ void VulkanRenderer::create_pipeline() {
                     const bool temporal = info.pStages[0].module == grass_capable_modules[1];
                     const std::string vertex = temporal ? "editor_model_aa.vert.spv" : "editor_model.vert.spv";
                     const auto batch_vertex = "batch_" + vertex;
-                    const auto companion = [&](std::string stage, const char* suffix) -> GraphicsPipeline* {
+                    const auto companion = [&](std::string stage, const char* suffix, bool arrays) -> GraphicsPipeline* {
                         // A sparse project override must opt into the matching batch ABI too.
                         if (project_shaders_.contains(vertex) && !project_shaders_.contains(batch_vertex)) return nullptr;
                         if (!project_shaders_.contains(stage)) {
@@ -10548,10 +10571,13 @@ void VulkanRenderer::create_pipeline() {
                         stages[1].module = cached_shader(stage);
                         auto batched = info;
                         batched.pStages = stages.data();
+                        if (arrays && hlod_materials_supported_)
+                            indexed.hlod = define_hlod(batched, "hlod_" + vertex, name, false);
                         return &graphics_pipelines_.emplace_back(*context_, pipeline_cache_, batched, std::string(name) + suffix);
                     };
-                    if (batch_texture_arrays_) indexed.batch = companion("batch_" + path, " (static)");
-                    indexed.batch_shared_maps = companion("batch_shared_" + path, " (shared maps)");
+                    if (batch_texture_arrays_) indexed.batch = companion("batch_" + path, " (static)", true);
+                    if (!indexed.hlod && path.contains("opaque")) hlod_materials_supported_ = false;
+                    indexed.batch_shared_maps = companion("batch_shared_" + path, " (shared maps)", false);
                     batch_indexed_maps_ |= indexed.batch != nullptr;
                     batch_shared_maps_ |= indexed.batch_shared_maps != nullptr;
                 }
@@ -10606,6 +10632,8 @@ void VulkanRenderer::create_pipeline() {
         info.pStages = &stage;
         opaque.positions = define_pipeline(info, sun ? "Position-only sun depth" : "Position-only prepass");
         opaque.positions->position_only = true;
+        if (!sun && hlod_materials_supported_)
+            opaque.hlod = opaque.positions->hlod = define_hlod(info, "hlod_depth.vert.spv", "Opaque prepass", true);
     };
 #endif
     const auto define_geometry =
@@ -14167,6 +14195,7 @@ void VulkanRenderer::record_commands(
                     if (!depth_only && inland_water_count_) add(water_pipelines->inland);
                     if (include_models) for (const auto& draw : model_draws) {
                         const auto add_model = [&](GraphicsPipeline* pipeline) {
+                            if (pipeline && !hlod_packets_.empty()) add(pipeline->hlod);
                             if (pipeline && mesh_drawing_enabled_ && gpu_visibility_active_ && draw.mesh_shader_eligible &&
                                 pipeline->mesh) pipeline = pipeline->mesh;
                             add(pipeline);
@@ -14685,6 +14714,36 @@ void VulkanRenderer::record_commands(
                                                     batch.rigid_count != batch.count)) id = UINT32_MAX;
                                             }
                                             i += emit_model_draw(draw_index, id);
+                                        }
+                                        if (hlod_active_ && !gpu_visibility_bypassed_ && (!split_depth || rigid_only) && !hair_pass) {
+                                            const auto& vis = frame.visibility;
+                                            vkCmdBindIndexBuffer(command_buffer, vis.hlod_draws.handle(),
+                                                VkDeviceSize{hlod_header_words_} * sizeof(unsigned), VK_INDEX_TYPE_UINT32);
+                                            for (const auto& packet : hlod_packets_) {
+                                                const auto& draw = editor_model_draws_[packet.head];
+                                                auto* base = select_model_pipeline(false, false, draw);
+                                                if (fast_outdoor && base->fast_outdoor) base = base->fast_outdoor;
+                                                auto* pipeline = base->hlod;
+                                                if (!pipeline) fatal("Missing HLOD draw pipeline.");
+                                                pipeline->bind(command_buffer);
+                                                vkCmdSetCullMode(command_buffer, (draw.coverage & material_coverage_two_sided_bit)
+                                                    ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT);
+                                                if (!pipeline->position_only) {
+                                                    const auto bits = foliage_draw_coverage(draw.coverage, visibility_settings_.foliage_alpha.mode);
+                                                    const auto coverage = resolve_vegetation_aa && (bits & material_coverage_detail_aa_bit)
+                                                        ? bits | material_coverage_local_resolve_bit : bits & ~material_coverage_local_resolve_bit;
+                                                    vkCmdPushConstants(command_buffer, pipeline_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 12, 4, &coverage);
+                                                    vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_,
+                                                        1, 1, &material_slots_[draw.material_slot].active, 0, nullptr);
+                                                }
+                                                // Both passes use the page's vertex address table.
+                                                vkCmdBindDescriptorSets(command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout_,
+                                                    3, 1, &vis.batch_sets[packet.texture_page], 0, nullptr);
+                                                const auto offset = (hlod_counters + 5ULL * packet.command) * sizeof(unsigned);
+                                                vkCmdDrawIndexedIndirect(command_buffer, vis.hlod_draws.handle(), offset,
+                                                                         1, sizeof(VkDrawIndexedIndirectCommand));
+                                            }
+                                            opaque_draw_state = {};
                                         }
                                     }
                                     // A distant relief surface uses ordinary depth, including

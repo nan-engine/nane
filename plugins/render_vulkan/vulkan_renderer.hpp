@@ -588,6 +588,7 @@ public:
         return gpu_visibility_active_ && mode_ != RunMode::instancing;
     }
     [[nodiscard]] bool cluster_lod_supported() const noexcept;
+    [[nodiscard]] bool hlod_supported() const noexcept;
     [[nodiscard]] bool cluster_lod_enabled() const noexcept { return cluster_lod_enabled_; }
     [[nodiscard]] bool set_cluster_lod(bool enabled);
     [[nodiscard]] bool gpu_visibility_available() const noexcept {
@@ -804,14 +805,21 @@ private:
         std::array<float, model_lod_count> lod_error{};
         MeshletLods meshlet_lods{};
         std::vector<ClusterLodNode> clusters{};
+        HlodShape hlod;
     };
 
     [[nodiscard]] ModelDrawOptions model_draw_options() const noexcept {
-        return {model_vertex_format_actual_, has_shadow_spots_, enable_skin_shadow_lod_};
+        return {model_vertex_format_actual_, has_shadow_spots_, enable_skin_shadow_lod_,
+                visibility_settings_.hlod_pixels > 0.F && hlod_supported()};
     }
     struct ModelGeometry {
         GpuBuffer vertices, indices;
         VkDeviceSize vertex_end{}, index_end{};
+        VkDeviceAddress vertex_address{};
+        void address(const VulkanContext& device) {
+            const VkBufferDeviceAddressInfo info{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, vertices.handle()};
+            vertex_address = vkGetBufferDeviceAddress(device.device(), &info);
+        }
     };
     // The asset cache owns the buffers. A streamed upload may only append
     // to unused ranges. Replacing the last asset releases the page.
@@ -1079,6 +1087,10 @@ private:
     void build_sun_batches(VkDeviceSize camera_bytes);
     void compact_static_draws(VkCommandBuffer command, GpuVisibilityFrame& frame,
                               std::uint32_t sun_mask = 0);
+    void create_hlod_pipeline();
+    void build_hlod_scene();
+    void prepare_hlod_scene(VkCommandBuffer command, GpuVisibilityFrame& frame);
+    void bind_hlod_visibility(VkCommandBuffer command, const GpuVisibilityFrame& frame, bool binned) const;
     void create_cluster_pipelines();
     void build_cluster_scene();
     void upload_cluster_scene(VkCommandBuffer command, GpuVisibilityFrame& frame);
@@ -1940,6 +1952,20 @@ private:
     [[nodiscard]] bool build_editor_scene(const SceneRenderView& view, const std::filesystem::path& asset_root,
                                           std::string& error, bool include_impostors, bool stream_models,
                                           const SceneDocument* scene=nullptr);
+    struct HlodPacket {
+        unsigned head, texture_page, command;
+    };
+    HlodTree hlod_;
+    std::vector<HlodPacket> hlod_packets_;
+    std::uint64_t hlod_revision_{}, hlod_geometry_revision_{};
+    bool hlod_active_{}, hlod_materials_supported_{};
+    GpuBuffer hlod_geometry_;
+    VkDeviceSize hlod_index_offset_{};
+    unsigned hlod_header_words_{};
+    DeviceObject<VkDescriptorSetLayout> hlod_layout_;
+    DeviceObject<VkDescriptorPool> hlod_pool_;
+    DeviceObject<VkPipelineLayout> hlod_pipeline_layout_;
+    DeviceObject<VkPipeline> hlod_pipeline_, hlod_binned_pipeline_;
     DeviceObject<VkDescriptorSetLayout> cluster_layout_;
     DeviceObject<VkDescriptorPool> cluster_pool_;
     DeviceObject<VkPipelineLayout> cluster_pipeline_layout_;

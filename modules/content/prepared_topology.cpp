@@ -384,9 +384,10 @@ bool load_cluster_topology(PreparedModel& entry, CookedModelAsset& model) {
     return apply_cluster_lods(model, entry.clusters, mount->read_all(*item, maximum_prepared_asset_bytes));
 }
 
-AssetBytes bake_topology(CookedModelAsset& model,const std::filesystem::path& root,bool clusters,MeshShaderMode mode) {
+AssetBytes bake_topology(CookedModelAsset& model,const std::filesystem::path& root,bool clusters,
+                         MeshShaderMode mode, ClusterLodBuild policy) {
     if (model.is_skinned()) return {};
-    if (clusters) return bake_cluster_lods(model, root);
+    if (clusters) return bake_cluster_lods(model, root, policy);
     Encode out;
     if (mode!=MeshShaderMode::off) {
         if (!model.impostors.empty() || model.spherical_impostor) return {};

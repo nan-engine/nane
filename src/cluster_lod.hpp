@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cooked_model_asset.hpp"
+#include "cluster_lod_build.hpp"
 #include <glm/vec4.hpp>
 #include <vector>
 
@@ -17,10 +18,7 @@ static_assert(sizeof(ClusterLodNode) == 48 && offsetof(ClusterLodNode, first_ind
 using ClusterLodForest = std::vector<std::vector<ClusterLodNode>>;
 // Only selected sections get an additional, independently cullable representation.
 // All original indices, vertex IDs, material boundaries and LODs stay intact.
-struct ClusterLodBuild {
-    std::uint32_t minimum_triangles{};
-    bool include_masked = true;
-};
+inline constexpr unsigned cluster_leaf_triangles = 384;
 [[nodiscard]] bool cluster_lod_surface(const CookedModelMaterial& material) noexcept;
 [[nodiscard]] ClusterLodForest prepare_cluster_lod(CookedModelAsset& model,
     const std::filesystem::path& asset_root = {}, ClusterLodBuild policy = {});

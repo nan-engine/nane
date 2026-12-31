@@ -86,6 +86,8 @@ struct VisibilitySettings {
     ImpostorQuality impostor_quality = ImpostorQuality::automatic;
     ImpostorDebug impostor_debug = ImpostorDebug::off;
     float cluster_error_pixels = 1.0F;
+    float hlod_pixels = 0.F;
+    bool hlod = true;
     float impostor_diameter_pixels = default_impostor_diameter_pixels;
     FoliageAlphaSettings foliage_alpha{};
     float snow_mesh_distance_m = default_snow_mesh_distance_m;
@@ -99,5 +101,8 @@ struct VisibilityStatistics {
     std::uint32_t clusters = 0, cluster_leaves = 0, model_groups = 0, cluster_groups = 0;
     std::uint32_t cluster_input_triangles{}, cluster_triangles{}, cluster_instances{}, cluster_coarse_draws{};
     std::uint32_t cluster_fallbacks{}, cluster_command_bytes{};
+    std::uint32_t hlod_candidates{}, hlod_nodes{}, hlod_draws{}, hlod_sources{}, hlod_triangles{}, hlod_input_triangles{}, hlod_parents{}, hlod_culled_sources{};
+    std::uint64_t hlod_geometry_bytes{}, hlod_frame_bytes{};
+    bool hlod_active{};
 };
 } // namespace nane

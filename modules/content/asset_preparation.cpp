@@ -762,7 +762,7 @@ void PreparedDrawData::fit_shadow_indices(const CookedModelAsset& model, std::si
 std::size_t PreparedDrawData::storage_bytes() const noexcept {
     auto bytes = packed.capacity() * sizeof(PackedModelVertex) + sections.capacity() * sizeof(PreparedSection);
     bytes += shadow_indices.capacity() * sizeof(std::uint32_t);
-    for (const auto& section : sections) bytes += section.joint_bounds.capacity() * sizeof(PreparedJointBounds);
+    for (const auto& section : sections) bytes += section.joint_bounds.capacity() * sizeof(PreparedJointBounds) + section.hlod.bytes();
     return bytes;
 }
 
@@ -836,6 +836,7 @@ PreparedDrawData prepare_model_draw_data(const PreparedModel& prepared, ModelDra
     if (proxies > model.submeshes.size()) throw std::invalid_argument("Missing impostor sections");
     std::vector<std::uint64_t> edges;
     std::vector<std::uint32_t> scratch;
+    std::vector<std::uint32_t> hlod_remap;
     data.sections.reserve(model.submeshes.size());
     for (std::size_t submesh_index = 0; submesh_index < model.submeshes.size(); ++submesh_index) {
         const auto& source = model.submeshes[submesh_index];
@@ -850,6 +851,18 @@ PreparedDrawData prepare_model_draw_data(const PreparedModel& prepared, ModelDra
         const auto coverage = assigned ? materials[source.material_index].coverage : 0U;
         const auto morph = assigned ? materials[source.material_index].morph : StaticMorph{};
         const auto material_type = assigned ? materials[source.material_index].factors.model : PbrMaterial{}.model;
+        // When the cluster path owns the only nonempty level, the camera
+        // can never select a group proxy for this section.
+        const bool cluster_only = submesh_index < prepared.clusters.size() &&
+            !prepared.clusters[submesh_index].empty() &&
+            std::none_of(source.lod_count.begin()+1, source.lod_count.end(), [](unsigned n) { return n != 0; });
+        if (options.hlod && !cluster_only && !prepared.entry_lod && !model.is_skinned() && !model.vegetation &&
+            !model.tressfx.present() && !proxies && !morph.flags && material_type == MaterialModel::standard &&
+            !(coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask |
+                           material_grass_wind_bit | material_landscape_detail_bit | material_impostor_lighting_bit)) &&
+            (!assigned || !materials[source.material_index].tessellation.enabled())) {
+            section.hlod = prepare_hlod_shape(source, model.indices, model.vertices, hlod_remap);
+        }
         if (!model.is_skinned() && !morph.flags &&
             !(coverage & (material_coverage_two_sided_bit | material_coverage_alpha_mask_bit |
                           material_coverage_transparent_mask))) {

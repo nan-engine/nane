@@ -1,5 +1,6 @@
 #pragma once
 #include "mesh_shader_mode.hpp"
+#include "cluster_lod_build.hpp"
 #include "scene_draw_capacity.hpp"
 #include "solar_day.hpp"
 
@@ -95,7 +96,9 @@ struct ProjectManifest {
     bool editor_material_preview = false;
     bool editor_components = false;
     bool cluster_lod_auto_bake = true;
+    ClusterLodBuild cluster_build{};
     float cluster_error_pixels = 1.F;
+    float hlod_pixels = 0.F;
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
     std::optional<SolarDay> solar_day{};
 };

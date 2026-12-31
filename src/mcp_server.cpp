@@ -122,6 +122,7 @@ constexpr auto editor_tool_names = std::to_array<std::string_view>({
     "render.set_snow_mesh",
     "editor.get_state",
     "editor.renderer.set_geometry_lod",
+    "editor.renderer.set_hlod",
     "editor.selection.set",
     "editor.scene.list_nodes",
     "editor.scene.get_node",
@@ -1044,6 +1045,10 @@ void append_performance_tools(Json& tools) {
             {"enum", Json::array({"1x", "t2x"})}}}},
             Json::array({"method"})),
         false, false, true));
+    tools.push_back(tool_definition(
+        "editor.renderer.set_hlod", "Switch static group HLOD",
+        "Enable or disable the project's prepared static groups. Does not change per-mesh LOD or the project file.",
+        object_schema(Json{{"enabled", Json{{"type", "boolean"}}}}, Json::array({"enabled"})), false, false, true));
     tools.push_back(tool_definition(
         "editor.renderer.set_geometry_lod", "Switch geometry LOD",
         "Switch the live editor scene between mesh LODs and cluster LOD.",
@@ -3647,6 +3652,15 @@ void append_performance_tools(Json& tools) {
             command.smaa_mode = *mode;
             command.smaa_mode_supplied = true;
         }
+        return true;
+    }
+    if (name == "editor.renderer.set_hlod") {
+        if (arguments.size() != 1 || !arguments.contains("enabled") || !arguments["enabled"].is_boolean()) {
+            error = "enabled must be a boolean";
+            return false;
+        }
+        command.type = McpCommandType::editor_set_hlod;
+        command.enabled = arguments["enabled"].get<bool>();
         return true;
     }
     if (name == "editor.renderer.set_geometry_lod") {

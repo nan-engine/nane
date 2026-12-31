@@ -12,6 +12,7 @@ target_sources(nane_engine PRIVATE
     icon_system.cpp
     model_lod.cpp
     cluster_lod.cpp
+    hierarchical_lod.cpp
     meshlets.cpp
     png_encoder.cpp
     skeletal_animation.cpp

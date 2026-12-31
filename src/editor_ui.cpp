@@ -14727,6 +14727,25 @@ void EditorUi::build_performance(
         ImGui::EndCombo();
     }
     auto lod_settings = renderer.visibility_settings();
+    if (lod_settings.hlod_pixels > 0.F) {
+        const bool supported = renderer.hlod_supported();
+        ImGui::BeginDisabled(!supported);
+        if (ImGui::Checkbox("Static group HLOD", &lod_settings.hlod)) renderer.set_visibility_settings(lod_settings);
+        if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+            ImGui::SetTooltip("%s", supported
+                ? "Merge distant surfaces within the projected size and mesh error thresholds."
+                : "Requires GPU visibility and compatible indexed surface shaders.");
+        if (lod_settings.hlod) {
+            if (ImGui::DragFloat("Group size", &lod_settings.hlod_pixels, 1.F, 1.F, FLT_MAX, "%.0f px",
+                                 ImGuiSliderFlags_AlwaysClamp)) renderer.set_visibility_settings(lod_settings);
+            const auto& stats = renderer.visibility_statistics();
+            ImGui::TextDisabled("%u sections in %u group draws (%u parent nodes)", stats.hlod_sources,
+                                stats.hlod_draws, stats.hlod_parents);
+            ImGui::TextDisabled("%.1f MiB geometry, %.1f MiB frame buffers",
+                double(stats.hlod_geometry_bytes) / 1048576., double(stats.hlod_frame_bytes) / 1048576.);
+        }
+        ImGui::EndDisabled();
+    }
     constexpr const char* foliage_modes[] = {"Always", "Up to distance", "Off"};
     int foliage_mode = static_cast<int>(lod_settings.foliage_alpha.mode);
     if (ImGui::Combo("Leaf alpha mask", &foliage_mode, foliage_modes, IM_ARRAYSIZE(foliage_modes))) {

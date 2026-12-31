@@ -350,6 +350,7 @@ public:
     [[nodiscard]] bool gpu_visibility_active() const noexcept;
     [[nodiscard]] bool gpu_visibility_available() const noexcept;
     [[nodiscard]] bool cluster_lod_supported() const noexcept;
+    [[nodiscard]] bool hlod_supported() const noexcept;
     [[nodiscard]] bool cluster_lod_enabled() const noexcept;
     [[nodiscard]] bool set_cluster_lod(bool enabled);
     [[nodiscard]] const char *visibility_backend() const noexcept;

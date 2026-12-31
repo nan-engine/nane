@@ -104,6 +104,116 @@ void prepared_shadow_tests() {
     expect(rejected, "in-memory preview ranges are checked before indexing");
 }
 
+void hierarchical_lod_tests() {
+    using namespace nane;
+    std::array<CookedModelVertex,4> vertices{};
+    vertices[0].position = {0,0,0};
+    vertices[1].position = {1,0,0};
+    vertices[2].position = {0,1,0};
+    vertices[3].position = {1,1,0};
+    std::array<unsigned,12> indices{0,1,2,2,1,3,0,1,2,2,1,3};
+    CookedModelSubmesh section{.index_count=6};
+    section.lod_count[1] = 6;
+    section.lod_first[1] = 6;
+    section.lod_error[1] = .2F;
+    std::vector<unsigned> remap;
+    const auto prepare = [&] {
+        return prepare_hlod_shape(section, indices, vertices, remap);
+    };
+    const auto shape = prepare();
+    expect(shape.block_bases.size()==1 && shape.highest_vertex==3 && shape.far_level == 0 && shape.indices.size() == 6 &&
+           shape.far_error == 0 && shape.far_count == 6, "HLOD identifies already identical levels");
+    section.lod_error[2] = .5F;
+    expect(prepare().far_level < 2, "HLOD never builds from an intentionally missing section");
+    section.lod_error[2] = 0.F;
+    section.lod_first[1] = UINT32_MAX;
+    bool invalid = false;
+    try { static_cast<void>(prepare()); } catch (const std::invalid_argument&) { invalid=true; }
+    expect(invalid, "HLOD rejects invalid ranges before remapping");
+    HlodTree tree;
+    tree.source_leaves.assign(19,UINT32_MAX);
+    std::vector<HlodMember> input;
+    for (unsigned i=0; i<19; ++i) {
+        const Bounds bounds{{float(i%5)*10.F,0,float(i)*3.F}, {1,2,1}};
+        input.push_back({bounds, .01F, .1F, i, i+100, i==2, &shape, 4096ULL*(i+1), sizeof(vertices)});
+    }
+    const auto stride = static_cast<unsigned>(sizeof(vertices[0]));
+    const auto reject_range = [&](std::uint64_t address, std::uint64_t bytes) {
+        auto bad=input;
+        bad.back().vertex_address=address;
+        bad.back().vertex_bytes=bytes;
+        bool rejected=false;
+        try {tree.append(bad,{0,stride,UINT32_MAX});}
+        catch (const std::invalid_argument&) {rejected=true;}
+        expect(rejected && tree.nodes.empty() && tree.blocks.empty(),
+               "HLOD rejects invalid device ranges before publication");
+    };
+    reject_range(0, sizeof(vertices));
+    reject_range(UINT64_MAX-3, sizeof(vertices));
+    reject_range(4096, sizeof(vertices)-1);
+    std::array<CookedModelVertex,hlod_block_size*3+1> distant{};
+    const std::array sparse{3U*hlod_block_size,0U,2U*hlod_block_size-1U};
+    const auto sparse_shape = prepare_hlod_shape(CookedModelSubmesh{.index_count=3}, sparse, distant, remap);
+    expect(sparse_shape.block_bases.size()==3 && sparse_shape.highest_vertex==sparse[0] &&
+           std::ranges::all_of(remap, [](auto x){return x==0;}), "Sparse HLOD block compaction");
+    for (unsigned i=0;i<sparse.size();++i) {
+        const auto slot=sparse_shape.indices[i] >> hlod_block_shift;
+        const auto offset=sparse_shape.indices[i] & (hlod_block_size-1);
+        expect(sparse_shape.block_bases.at(slot)+offset==sparse[i], "Sparse address round trip");
+    }
+    tree.append(input,{0,stride,1});
+    expect(tree.nodes.empty() && !tree.sources && tree.indices.empty(), "HLOD memory check is transactional");
+    tree.append(std::span{input}.first(16),{0,stride,UINT32_MAX});
+    tree.append(std::span{input}.last(3),{1,stride,UINT32_MAX});
+    expect(tree.nodes.size()==36 && tree.source_leaves.size()==19 && tree.sources==19 && tree.compacted_indices==6*19 &&
+           tree.indices.size()==6*19 && tree.blocks.size()==19,
+           "HLOD parents reuse index storage across disjoint draw states");
+    for (const auto& node : tree.nodes) {
+        if (node.links.x == UINT32_MAX) continue;
+        const auto& parent = tree.nodes[node.links.x];
+        const glm::vec3 delta=glm::abs(glm::vec3(node.center_error)-glm::vec3(parent.center_error));
+        expect(glm::all(glm::lessThanEqual(delta+glm::vec3(node.extent_error),glm::vec3(parent.extent_error))) &&
+            parent.extent_error.w>=node.extent_error.w &&
+            static_cast<std::uint64_t>(node.ranges.z)+node.ranges.w<=tree.indices.size(),
+            "HLOD bounds, error and index containment");
+    }
+    for (unsigned i=0; i<19; ++i) {
+        const auto& n=tree.nodes.at(tree.source_leaves.at(i));
+        const auto& ref=tree.blocks.at(tree.indices[n.ranges.x] >> hlod_block_shift);
+        expect(ref.address==4096ULL*(i+1) && ref.source==i && ref.material==i+100,
+               "HLOD retains the source range after spatial sorting");
+        expect(n.links.z==unsigned(i>=16) && n.links.w==(i<16 ? 0U : 16U*6U) &&
+               (n.links.y>>31U)==unsigned(i==2) && (n.links.y & 0xffU)==1,
+               "HLOD maps camera sources to their own command and cluster policy");
+    }
+    tree.source_leaves.resize(19+129, UINT32_MAX);
+    tree.plan_camera();
+    expect(tree.loose==129 && tree.branches==2 && tree.camera_groups()==3, "HLOD dispatch bounds");
+    std::array<bool,19> visited{};
+    for (unsigned i=0; i<tree.loose; ++i)
+        expect(tree.camera_order.at(i)==i+19, "HLOD preserves ordinary draw order");
+    for (unsigned i=0; i<tree.branches; ++i) {
+        const auto root=tree.camera_order.at(tree.loose+2*i);
+        const auto count=tree.nodes.at(root).links.w;
+        auto start=tree.camera_order.at(tree.loose+2*i+1);
+        expect(count<=tree.branch_lanes, "HLOD branch width");
+        for (unsigned j=0; j<count; ++j) {
+            const auto source=tree.camera_order.at(start++);
+            const auto leaf=tree.camera_order.at(start++);
+            expect(leaf>root && leaf<root+2*count-1 && tree.source_leaves.at(source)==leaf &&
+                   !visited.at(source), "HLOD branch mapping");
+            visited.at(source)=true;
+        }
+    }
+    expect(std::ranges::all_of(visited, [](bool v){return v;}), "Incomplete HLOD dispatch");
+    tree.detach(2);
+    tree.detach(2);
+    tree.detach(19);
+    tree.detach(UINT32_MAX);
+    expect(tree.changes().size()==5 && tree.nodes.front().center_error.w<0 && tree.nodes.back().center_error.w>=0,
+           "HLOD detaches only one ancestor chain, once");
+}
+
 void cluster_lod_tests() {
     nane::CookedModelAsset terrain;
     terrain.materials.emplace_back().coverage = nane::material_landscape_detail_bit;
@@ -617,6 +727,7 @@ void geometry_optimization_tests() {
 int main() {
     prepared_section_tests();
     prepared_shadow_tests();
+    hierarchical_lod_tests();
     cluster_lod_tests();
     lod_transform_scale_tests();
     spom_lod_tests();
