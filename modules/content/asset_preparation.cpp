@@ -752,19 +752,104 @@ void PreparedDrawData::fit_shadow_indices(const CookedModelAsset& model, std::si
             throw std::invalid_argument("Invalid prepared shadow range");
         if (from != used) {
             std::memmove(shadow_indices.data() + used, shadow_indices.data() + from, range.count * sizeof(std::uint32_t));
+            if (depth.positions) {
+                const std::size_t width = depth.narrow() ? 2U : 4U;
+                const auto packed_indices = std::as_writable_bytes(std::span{depth.words}.subspan(depth.vertex_words()));
+                if (base_count + from + range.count > packed_indices.size() / width)
+                    throw std::invalid_argument("Invalid compact light index range");
+                const auto src = packed_indices.subspan((base_count + from) * width, range.count * width);
+                const auto dst = packed_indices.subspan((base_count + used) * width, src.size());
+                std::memmove(dst.data(), src.data(), src.size());
+            }
             range.first = static_cast<unsigned>(base_count + used);
         }
         used += range.count;
     }
     shadow_indices.resize(used);
+    if (depth.positions)
+        depth.words.resize(depth.vertex_words() + depth.index_words(base_count + used));
 }
 
 std::size_t PreparedDrawData::storage_bytes() const noexcept {
     auto bytes = packed.capacity() * sizeof(PackedModelVertex) + sections.capacity() * sizeof(PreparedSection);
-    bytes += shadow_indices.capacity() * sizeof(std::uint32_t);
+    bytes += (shadow_indices.capacity() + depth.words.capacity()) * sizeof(std::uint32_t);
     for (const auto& section : sections) bytes += section.joint_bounds.capacity() * sizeof(PreparedJointBounds) + section.hlod.bytes();
     return bytes;
 }
+
+namespace {
+// Compare every input to the position calculation bitwise. Do not use an
+// epsilon or recompute positions: the colour pass can require depth EQUAL.
+PreparedDepthGeometry prepare_depth_geometry(const CookedModelAsset& model,
+                                             std::span<const std::uint32_t> light_indices) {
+    PreparedDepthGeometry out;
+    if (model.indices.empty() || model.indices.size() % 3) return out;
+    constexpr auto stride = PreparedDepthGeometry::stride;
+    static_assert(sizeof(CookedModelVertex::position) == stride && sizeof(unsigned) == 4);
+    // prepare_model_draw_data validated all indices, and bounded both input
+    // arrays by the upload arena before starting this worker-local remap.
+    std::vector<unsigned> remap(model.vertices.size());
+    const std::array<meshopt_Stream, 2> streams{{
+        {model.vertices.front().position.data(), stride, sizeof(CookedModelVertex)},
+        {model.skin_vertices.data(), sizeof(CookedSkinVertex), sizeof(CookedSkinVertex)}}};
+    const bool pose = model.is_skinned();
+    const auto n = meshopt_generateVertexRemapMulti(remap.data(), model.indices.data(),
+        model.indices.size(), model.vertices.size(), streams.data(), pose ? streams.size() : 1U);
+    if (!n || n > maximum_prepared_asset_bytes / stride) return {};
+    out.positions = static_cast<std::uint32_t>(n);
+    if (pose) out.pose_vertices = static_cast<unsigned>(model.vertices.size());
+    const auto total = model.indices.size() + light_indices.size();
+    const auto index_words = out.index_words(total);
+    const auto vertex_words = out.vertex_words();
+    if (index_words > maximum_prepared_asset_bytes / sizeof(unsigned) - vertex_words) return {};
+    if (pose) {
+        // The skin planner dispatches a prefix of the source vertices. Choose
+        // the lowest matching source ID even if LODs visit them out of order.
+        // This guarantees every replacement is already posed for this draw.
+        std::vector<unsigned> first(n, UINT32_MAX);
+        for (unsigned i = 0; i < remap.size(); ++i) {
+            auto& id = remap[i];
+            if (id == UINT32_MAX) continue;
+            assert(id < n);
+            auto& representative = first[id];
+            if (representative == UINT32_MAX) representative = i;
+            id = representative;
+            ++out.referenced;
+        }
+        if (n == out.referenced && !out.narrow()) return {};
+        out.words.resize(index_words);
+    } else {
+        out.words.resize(vertex_words + index_words);
+        for (std::size_t i = 0; i < remap.size(); ++i) {
+            const auto id = remap[i];
+            if (id == UINT32_MAX) continue;
+            assert(id < n);
+            std::memcpy(std::span{out.words}.subspan(3ULL * id, 3).data(), model.vertices[i].position.data(), stride);
+            ++out.referenced;
+        }
+    }
+    const auto index = std::span{out.words}.subspan(vertex_words);
+    // Light simplification selects a subset of the original indices. Its
+    // first triangle can start in the high half of a packed index word.
+    if (out.narrow()) {
+        const auto id = [&](std::size_t i) {
+            return remap[i < model.indices.size() ? model.indices[i] : light_indices[i - model.indices.size()]];
+        };
+        for (std::size_t i = 0; i < total; i += 2) {
+            const auto low = id(i);
+            const auto high = i+1 < total ? id(i+1) : 0U;
+            assert(low <= UINT16_MAX && high <= UINT16_MAX);
+            index[i/2] = low | (high << 16U);
+        }
+    } else {
+        meshopt_remapIndexBuffer(index.data(), model.indices.data(), model.indices.size(), remap.data());
+        if (!light_indices.empty())
+            meshopt_remapIndexBuffer(index.subspan(model.indices.size()).data(), light_indices.data(),
+                                     light_indices.size(), remap.data());
+    }
+    return out;
+}
+} // namespace
 
 PreparedDrawData prepare_model_draw_data(const PreparedModel& prepared, ModelDrawOptions options) {
     PreparedDrawData data;
@@ -984,6 +1069,17 @@ PreparedDrawData prepare_model_draw_data(const PreparedModel& prepared, ModelDra
                     joint_bounds.push_back({static_cast<std::uint32_t>(j), influences[j].bounds()});
         }
     }
+    // A single domain covers all levels and clusters, including sections
+    // sharing indices. Coverage and deformation are checked again at draw time.
+    if (options.compact_depth && prepared.morphs.empty() && !model.tressfx.present() &&
+        std::ranges::any_of(model.submeshes, [&](const auto& part) {
+            if (!part.index_count) return false;
+            if (part.material_index >= model.materials.size()) return true;
+            const auto& m = model.materials[part.material_index];
+            return m.factors.model == MaterialModel::standard && !m.morph.flags &&
+                !m.tessellation.enabled() && !(m.coverage & (material_coverage_alpha_mask_bit |
+                  material_coverage_transparent_mask | material_grass_wind_bit | material_impostor_lighting_bit));
+        })) data.depth = prepare_depth_geometry(model, data.shadow_indices);
     return data;
 }
 

@@ -12,6 +12,8 @@
 #include "thunderstorm.hpp"
 #include "camera_projection.hpp"
 #include "cluster_depth.hpp"
+#include "volume_visibility.hpp"
+#include "spom_visibility.hpp"
 #include "precipitation_shaders.hpp"
 #include <array>
 #include <bit>
@@ -601,6 +603,126 @@ int main(int argc, char** argv) {
                    gi_cache_capacity(gi_max_triangles, gi_triangle_cache_limit + 1ULL, large_range) == 0 &&
                    gi_cache_capacity(0, 1, sizeof(GiTriangle)-1) == 0,
                "GI cache rejects overflow, hard-budget exhaustion and undersized buffers");
+    }
+    {
+        const glm::mat4 view{1.F};
+        const glm::vec2 projection{1.F, -2.F};
+        std::array lights{
+            GpuPunctualLight{.position_range = {0, 0, -10, 1}, .color_intensity = {1, 1, 1, 0}},
+            GpuPunctualLight{.position_range = {0, 0, -10, 1}, .color_intensity = {1, 1, 1, 1},
+                             .spot_scale_offset = {0, 0, 1.25F, 0}}};
+        const auto visible = [&](bool night = false) {
+            return clustered_light_candidates(lights, view, projection, night);
+        };
+        expect(!visible() && visible(true), "daytime excludes night-only and disabled emitters");
+        auto& light = lights.back();
+        light.spot_scale_offset.z = .25F;
+        expect(visible(), "fractional volume density is not a night flag");
+        light.position_range = {12, 0, -10, 1};
+        expect(visible(), "cluster AABB touching the horizontal edge stays lit");
+        light.position_range.x += .1F;
+        expect(!visible(), "a sphere beyond every horizontal tile is excluded");
+        light.position_range = {0, -6.5F, -10, 1};
+        expect(visible(), "signed projection scale and vertical boundary");
+        light.position_range.y -= .1F;
+        expect(!visible(), "outside the vertical cluster extent");
+        light.position_range = {0, 0, 2, 1};
+        expect(!visible(), "a light entirely behind the camera cannot enter a cluster");
+        light.position_range.z = .5F;
+        expect(visible(), "a light spanning the eye can enter the first slice");
+        light.position_range = {0, 0, -camera_far * 2.F, 1};
+        expect(visible(), "last slice is not truncated by the camera far plane");
+        light.position_range = {100012, 0, -10, 1};
+        expect(!visible() && clustered_light_candidates(lights, glm::translate(view, {-100000.F, 0.F, 0.F}),
+                                                        projection, false),
+               "current camera and rounding guard at large coordinates");
+        light.position_range = {0, 0, -1, 1};
+        light.direction_type.w = 1.F;
+        expect(visible() && !clustered_light_candidates({}, view, projection, false),
+               "conservatively include a spot and handle removal");
+    }
+    {
+        // Reduced SPIR-V instruction stream without debug names.
+        std::array code{0x07230203U, 0x10500U, 0U, 12U, 0U,
+                        0x30010U, 1U, 9U, 0x50048U, 5U, 4U, 35U, 16U,
+                        0x40015U, 2U, 32U, 0U, 0x40017U, 4U, 2U, 2U,
+                        0xa001eU, 5U, 2U, 3U, 2U, 2U, 4U, 6U, 6U, 6U,
+                        0x40020U, 7U, 9U, 5U, 0x4003bU, 7U, 8U, 9U};
+        expect(has_spom_visibility_layout(code, true) && !has_spom_visibility_layout(code, false),
+               "relief resolve needs early tests and no depth replacement");
+        for (std::size_t i = 0; i < code.size(); ++i)
+            expect(!has_spom_visibility_layout(std::span{code}.first(i), true), "incomplete relief layout");
+        code[7] = 12U;
+        expect(has_spom_visibility_layout(code, false) && !has_spom_visibility_layout(code, true),
+               "relief writer exports depth");
+        code[12] = 20U;
+        expect(!has_spom_visibility_layout(code, false), "wrong relief offset");
+        code[12] = 16U;
+        code[27] = 6U;
+        expect(!has_spom_visibility_layout(code, false), "missing relief key pair");
+    }
+    {
+        SpomPrimitiveAllocator ids;
+        const auto a = ids.reserve(7351, 3, 18);
+        const auto b = ids.reserve(7351, 3, 30);
+        expect(a.valid() && b.valid() && a.key(7351, 0) == 0 && a.key(7352, 0) == 6 &&
+               a.key(7353, 5) == 17 && b.key(7351, 0) == 18 && b.key(7353, 9) == 47,
+               "relief IDs distinguish instances, overlapping triangles and sections of the same mesh");
+        expect(!ids.reserve(0, 0, 3).valid() && !ids.reserve(1, 1, 0).valid() &&
+               !ids.reserve(UINT32_MAX, 2, 3).valid() && ids.next == 48,
+               "invalid relief draws leave the allocator unchanged");
+        SpomPrimitiveAllocator large;
+        const auto many = large.reserve(0, 3, UINT32_MAX);
+        expect(many.valid() && many.key(2, UINT32_MAX / 3U - 1U) == UINT32_MAX - 1U &&
+               !large.reserve(3, 1, 3).valid(), "clear value never aliases a relief primitive");
+        SpomPrimitiveAllocator tail{UINT32_MAX - 3U};
+        expect(!tail.reserve(9, 65536, 65536 * 3).valid() &&
+               tail.reserve(100, 1, 9).key(100, 2) == UINT32_MAX - 1U,
+               "oversized ranges cannot wrap or disable later bounded draws");
+        const auto distance = .004321F;
+        const auto packed = std::bit_cast<std::uint32_t>(distance) | 0x80000000U;
+        expect(std::bit_cast<float>(packed & 0x7fffffffU) == distance,
+               "relief LOD role preserves full ray precision");
+    }
+    {
+        // A stripped or partially declared override must still draw.
+        constexpr auto bits = [](float v) { return std::bit_cast<unsigned>(v); };
+        std::array code{0x07230203U, 0x10500U, 0U, 8U, 0U,
+                        0x40047U, 2U, 1U, 501U, 0x40047U, 3U, 1U, 502U, 0x40047U, 4U, 1U, 503U,
+                        0x30016U, 1U, 32U, 0x40032U, 1U, 2U, bits(.8F),
+                        0x40032U, 1U, 3U, bits(1.5F), 0x40032U, 1U, 4U, bits(8.F)};
+        const auto bounds = light_volume_bounds(code);
+        expect(bounds.valid() && bounds.minimum_metres == .8F && bounds.range_scale == 1.5F &&
+               bounds.padding_pixels == 8.F, "volume bounds survive stripped debug names");
+        for (std::size_t i = 0; i < code.size(); ++i)
+            expect(!light_volume_bounds(std::span{code}.first(i)).valid(), "partial volume declarations cannot cull");
+        code.back() = bits(std::numeric_limits<float>::infinity());
+        expect(!light_volume_bounds(code).valid(), "non-finite light volume bounds");
+        code.back() = bits(0.F);
+        code[18] = 5U;
+        expect(!light_volume_bounds(code).valid(), "volume constants require the declared float type");
+
+        glm::mat4 vp{1.F};
+        vp[2][3] = -1.F;
+        vp[3][3] = 0.F;
+        std::array lights{GpuPunctualLight{.position_range = {14, 0, -10, .1F}, .color_intensity = {1, 1, 1, 1}}};
+        const auto visible = [&](bool night = false) {
+            return light_volume_candidates(lights, vp, {}, .001F, night, bounds);
+        };
+        expect(!visible() && light_volume_candidates(lights, vp, {}, .001F, false, {}),
+               "offscreen lights skip only declared volume stages");
+        lights[0].position_range.x = 11.6F;
+        expect(visible(), "fixed-size glow at screen edge");
+        lights[0].position_range = {13, 0, -10, 1.F};
+        expect(visible(), "displaced cone footprint");
+        lights[0].position_range = {102, 0, -100, .01F};
+        expect(visible(), "distant halo padding covers more than the source sphere");
+        lights[0].position_range = {0, 0, .5F, .01F};
+        expect(visible(), "near-plane crossing still contributes");
+        lights[0].spot_scale_offset.z = 1.F;
+        expect(!visible() && visible(true), "night-only volumes follow the current light buffer");
+        lights[0].position_range.z = 2.F;
+        expect(!visible(true), "light volumes beyond the camera plane");
     }
     {
         // Look along +X from a translated origin. Distances are view-space
@@ -1293,63 +1415,87 @@ int main(int argc, char** argv) {
         expect(shadow_receiver_region(reference.front() * inverse, 0, 16.F / 9, 65.F, tile, 1440).area() <
                    std::uint64_t(tile) * tile, "a compact receiver does not restore a whole tile");
         {
+            constexpr ShadowRegion full_tile{0U, 0U, 2048U, 2048U};
+            constexpr ShadowRegion narrow{64U, 32U, 1312U, 704U};
+            constexpr ShadowRegion subset{96U, 96U, 1280U, 672U};
+            constexpr ShadowRegion wider{96U, 96U, 1984U, 672U};
+            ShadowRegion area{};
+            expect(prepare_rigid_shadow_region(area, narrow, 2048, false, false) &&
+                       area.contains(full_tile), "cold shadow cache covers the tile");
+            expect(prepare_rigid_shadow_region(area, narrow, 2048, false, true) &&
+                       area.contains(narrow) && narrow.contains(area), "clock refresh fits receiver coverage");
+            expect(!prepare_rigid_shadow_region(area, subset, 2048, true, false) &&
+                       narrow.contains(area) && area.contains(narrow), "turn inside cached area reuses rigid depth");
+            expect(prepare_rigid_shadow_region(area, wider, 2048, true, false) &&
+                       area.contains(full_tile), "leaving the known area immediately populates the entire tile");
+            expect(!prepare_rigid_shadow_region(area, full_tile, 2048, true, false),
+                   "continued movement cannot force another expansion");
+            expect(prepare_rigid_shadow_region(area, {}, 2048, false, true) &&
+                       area.contains(full_tile), "missing receiver bounds cannot crop the cache");
+            expect(prepare_rigid_shadow_region(area, narrow, 1024, true, true) &&
+                       area.right == 1024U && area.bottom == 1024U, "atlas shrink cannot retain out-of-range coordinates");
+        }
+        {
             auto target = reference;
             for (auto& matrix : target) matrix[3].x += 0.375F;
             auto first_tick = target;
-            expect(stage_shadow_clock_update(first_tick, reference, 15U, false, 1.0) &&
-                       first_tick[0] == target[0] && first_tick[1] == reference[1] &&
-                       first_tick[2] == reference[2] && first_tick[3] == target[3],
-                   "the largest slice shares a refresh with the smallest one");
+            const auto first_pending = stage_shadow_clock_update(first_tick, reference, 15U, 0U, 1.0);
+            expect(first_pending == 14U && first_tick[0] == target[0] && first_tick[1] == reference[1] &&
+                       first_tick[2] == reference[2] && first_tick[3] == reference[3],
+                   "refresh the nearest cascade first");
             for (unsigned change = 0; change < 16; ++change) {
                 auto desired = reference;
                 for (unsigned i = 0; i < 4; ++i)
                     if (change & (1U << i)) desired[i] = target[i];
                 for (unsigned resident = 0; resident < 16; ++resident) {
-                    auto staged = desired;
-                    const auto pending = stage_shadow_clock_update(staged, reference, resident, false, 1.0);
-                    unsigned delayed = 0;
-                    for (unsigned i = 0; i < 4; ++i) {
-                        if (staged[i] == desired[i]) continue;
-                        expect((resident & (1U << i)) && staged[i] == reference[i],
-                               "an uncovered projection can never be deferred");
-                        ++delayed;
+                    auto previous = reference;
+                    std::uint32_t pending = 0U;
+                    for (unsigned step = 0U; step < 4U; ++step) {
+                        auto staged = desired;
+                        const auto before = step == 0U ? change & resident : pending;
+                        pending = stage_shadow_clock_update(staged, previous, resident, pending, step ? 0.0 : 1.0);
+                        expect(pending == (before & (before - 1U)), "the closest pending cascade advances");
+                        for (unsigned i = 0; i < 4; ++i) {
+                            const auto bit = 1U << i;
+                            expect((pending & bit) ? (resident & bit) && staged[i] == previous[i] :
+                                               staged[i] == desired[i], "only covered projections may wait");
+                        }
+                        previous = staged;
+                        if (!pending) break;
                     }
-                    const auto expected = std::min(std::max(0, std::popcount(change) - 2),
-                                                   std::popcount(change & resident));
-                    expect(delayed == static_cast<unsigned>(expected) && pending == (delayed != 0),
-                           "all pairs honor cache availability");
-                    auto finish = desired;
-                    expect(!stage_shadow_clock_update(finish, staged, resident, pending, 0.0) &&
-                               finish == desired, "every staged clock tick finishes on the next frame");
+                    expect(!pending && previous == desired, "every clock tick finishes within four frames");
                 }
             }
             const auto small_move = glm::translate(view, glm::vec3(-.1F, 0, 0));
             const auto walking_coverage = covered_shadow_cascades(reference, small_move, 16.F / 9, 65.F, tile);
             auto follow = target;
-            expect(walking_coverage == 15U && stage_shadow_clock_update(follow, reference, walking_coverage, false, 1.0),
+            expect(walking_coverage == 15U && stage_shadow_clock_update(follow, reference, walking_coverage, 0U, 1.0),
                    "walking inside the cached maps keeps a staged tick");
             const auto jump_view = glm::translate(view, glm::vec3(-10000.F, 0, 0));
             expect(!covered_shadow_cascades(reference, jump_view, 16.F / 9, 65.F, tile),
                    "a camera cut cannot retain a stale footprint");
-            for (const double elapsed : {0.0, 1.0, 2.0}) {
+            for (const double elapsed : {-1.0, 0.01, 1.0, 2.0, std::numeric_limits<double>::infinity()}) {
                 auto next_tick = target;
-                expect(!stage_shadow_clock_update(next_tick, first_tick, 15U, true, elapsed) &&
-                           next_tick == target, "pending cascades cannot be deferred again");
+                expect(!stage_shadow_clock_update(next_tick, first_tick, 15U, first_pending, elapsed) &&
+                           next_tick == target, "another clock step flushes pending cascades");
             }
             for (const double elapsed : {-1.0, 0.0, 2.0, 120.0, std::numeric_limits<double>::infinity()}) {
                 auto jump = target;
-                expect(!stage_shadow_clock_update(jump, reference, 15U, false, elapsed) && jump == target,
+                expect(!stage_shadow_clock_update(jump, reference, 15U, 0U, elapsed) && jump == target,
                        "a clock jump must update all affected projections");
             }
-            auto moving = target;
-            expect(!stage_shadow_clock_update(moving, reference, 0U, false, 1.0) && moving == target,
-                   "uncovered views and cold cache refresh atomically");
-            auto sparse = reference;
-            sparse[1] = target[1];
-            sparse[3] = target[3];
-            const auto all_changed = sparse;
-            expect(!stage_shadow_clock_update(sparse, reference, 15U, false, 1.0) && sparse == all_changed,
-                   "two changed cascades complete in one frame");
+            for (const auto waiting : {0U, first_pending}) {
+                auto moving = target;
+                expect(!stage_shadow_clock_update(moving, reference, 0U, waiting, waiting ? 0.0 : 1.0) && moving == target,
+                       "uncovered views and cold cache refresh atomically");
+            }
+            auto turn = target;
+            turn[0][3].x += 1.F;
+            const auto moved_near = turn[0];
+            expect(stage_shadow_clock_update(turn, first_tick, 7U, first_pending, 0.0) == 4U &&
+                       turn[0] == moved_near && turn[1] == target[1] &&
+                       turn[2] == reference[2] && turn[3] == target[3],
+                   "turning preserves progress and refreshes any newly uncovered cascade");
         }
         auto held = reference;
         for (int step = 1; step <= 200; ++step) {

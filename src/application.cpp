@@ -261,6 +261,7 @@ void Application::initialize(const CliOptions& options) {
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
     float project_cluster_error = 1.F;
     float project_hlod_pixels = 0.F;
+    bool project_compact_depth = false;
     auto initial_aa = options.anti_aliasing;
     std::filesystem::path resolved_project_icon{};
     const auto* launch_trace=SDL_getenv("NANE_PROFILE_FIRST_FRAME");
@@ -306,6 +307,7 @@ void Application::initialize(const CliOptions& options) {
         scene_draw_capacity = asset_root->scene_draw_capacity;
         project_cluster_error = asset_root->cluster_error_pixels;
         project_hlod_pixels = asset_root->hlod_pixels;
+        project_compact_depth = asset_root->compact_depth;
         initial_aa = options.project_anti_aliasing(asset_root->temporal_anti_aliasing);
         project_name_ = asset_root->project_name;
         resolved_project_root = asset_root->project_root;
@@ -449,6 +451,7 @@ void Application::initialize(const CliOptions& options) {
     visibility.impostor_diameter_pixels = scene_.impostor_diameter_pixels;
     visibility.foliage_alpha = scene_.foliage_alpha;
     visibility.snow_mesh_distance_m = options.snow_mesh_distance_m.value_or(scene_.snow_mesh_distance_m);
+    visibility.compact_depth = options.compact_depth.value_or(project_compact_depth);
     visibility.hlod_pixels = options.hlod_pixels.value_or(project_hlod_pixels);
     visibility.cluster_error_pixels = options.cluster_error_pixels.value_or(
         scene_.lod_error_pixels.value_or(project_cluster_error));
@@ -2134,6 +2137,25 @@ void Application::execute_mcp_command(const McpCommand& command) {
                      {"mesh_shader_terrain_draws", mesh.terrain_commands},
                      {"task_shader_draws", mesh.tasks ? mesh.draw_commands : 0U},
                      {"hiz_dispatches", mesh.hiz_dispatches},
+                     {"depth_geometry_bytes", mesh.depth.bytes},
+                     {"depth_geometry_positions", mesh.depth.positions},
+                     {"depth_geometry_referenced", mesh.depth.referenced},
+                     {"depth_geometry_models", mesh.depth.models},
+                     {"depth_geometry_narrow", mesh.depth.narrow},
+                     {"depth_geometry_camera_groups", mesh.depth.camera_groups},
+                     {"depth_geometry_sun_groups", mesh.depth.sun_groups},
+                     {"depth_geometry_measured_passes", mesh.depth.measured_passes},
+                     {"depth_geometry_camera_primitives", mesh.depth.camera_primitives},
+                     {"depth_geometry_camera_vs", mesh.depth.camera_vs},
+                     {"depth_geometry_sun_primitives", mesh.depth.sun_primitives},
+                     {"depth_geometry_sun_vs", mesh.depth.sun_vs},
+                     {"depth_geometry_point_groups", mesh.depth.point_groups},
+                     {"depth_geometry_spot_groups", mesh.depth.spot_groups},
+                     {"depth_geometry_camera_batches", mesh.depth.camera_batches},
+                     {"depth_geometry_skin_bytes", mesh.depth.skin_bytes},
+                     {"depth_geometry_skin_camera_groups", mesh.depth.skin_camera_groups},
+                     {"depth_geometry_skin_sun_groups", mesh.depth.skin_sun_groups},
+                     {"depth_geometry_sun_batches", mesh.depth.sun_batches},
                      {"snow_grid_triangles", renderer_.snow_grid_triangles()},
                      {"snow_grid_visibility_valid", surface.valid},
                      {"snow_grid_hiz_active", surface.hiz_active},
@@ -3149,6 +3171,7 @@ void Application::finish_benchmark() {
     result.static_batches = mesh.static_batches;
     result.static_groups = mesh.static_groups;
     result.hiz_dispatches = mesh.hiz_dispatches;
+    result.depth_geometry = mesh.depth;
     result.mesh_tasks = mesh.tasks;
     result.gpu_grass_instances = renderer_.gpu_grass_instances();
     result.gpu_grass_wind_seconds = renderer_.gpu_grass_wind_seconds();

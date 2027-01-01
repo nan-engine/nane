@@ -336,6 +336,11 @@ if(TARGET nane::render)
     set_tests_properties(nane_renderer_skinning_tests nane_renderer_froxel_tests nane_static_morph_tests
         nane_object_lod_cpu nane_object_lod_gpu
         PROPERTIES RESOURCE_LOCK renderer_skinning_fixture)
+    # A bad binding can produce the expected pixels and a zero exit code.
+    # Treat validation diagnostics as failures even when the image check passes.
+    set_tests_properties(nane_renderer_skinning_tests nane_renderer_froxel_tests nane_static_morph_tests
+        nane_object_lod_cpu nane_object_lod_gpu nane_hlod nane_hlod_pages nane_hybrid_lod
+        PROPERTIES FAIL_REGULAR_EXPRESSION "VUID-|SYNC-HAZARD-|Validation Error")
     add_executable(nane_groom_benchmark EXCLUDE_FROM_ALL tests/groom_benchmark.cpp)
     nane_configure_host(nane_groom_benchmark)
     target_link_libraries(nane_groom_benchmark PRIVATE nane::render nane_window_icon)

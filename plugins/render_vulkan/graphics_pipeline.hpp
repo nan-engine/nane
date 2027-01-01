@@ -37,6 +37,7 @@ public:
     GraphicsPipeline* visibility_resolve{};
     GraphicsPipeline* opaque{};
     GraphicsPipeline* positions{};
+    GraphicsPipeline* compact{};
     bool position_only = false;
     GraphicsPipeline* standard{};
     GraphicsPipeline* skin{};

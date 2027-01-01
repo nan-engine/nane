@@ -20,7 +20,8 @@ class UploadBatch final {
     void reserve(VulkanContext &context, std::size_t capacity);
     void begin(VulkanContext &context, std::size_t capacity);
     [[nodiscard]] VkDeviceSize stage(std::span<const std::byte> bytes,
-                                     std::span<const std::byte> tail = {});
+                                     std::span<const std::byte> tail = {},
+                                     std::span<const std::byte> extra = {});
     void submit();
     [[nodiscard]] bool complete();
     void wait();

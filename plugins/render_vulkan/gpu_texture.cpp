@@ -115,7 +115,7 @@ void GpuTexture::create_shadow_map(
     const std::uint32_t width,
     const std::uint32_t height,
     const VkFormat format,
-    const std::string_view debug_name, const bool transfer_dst) {
+    const std::string_view debug_name) {
     VkFormatProperties properties{};
     vkGetPhysicalDeviceFormatProperties(
         context.physical_device(), format, &properties);
@@ -131,7 +131,7 @@ void GpuTexture::create_shadow_map(
         1U,
         format,
         VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-            VK_IMAGE_USAGE_SAMPLED_BIT | (transfer_dst ? VkImageUsageFlags{VK_IMAGE_USAGE_TRANSFER_DST_BIT} : 0U),
+            VK_IMAGE_USAGE_SAMPLED_BIT,
         VK_IMAGE_ASPECT_DEPTH_BIT,
         filter,
         VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
@@ -139,6 +139,16 @@ void GpuTexture::create_shadow_map(
         VK_COMPARE_OP_LESS_OR_EQUAL,
         VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
         debug_name);
+}
+
+bool GpuTexture::try_create_depth_cache(VulkanContext& context, const std::uint32_t edge,
+                                        const VkFormat format, const std::string_view debug_name) {
+    create_impl(context, edge, edge, 1U, format,
+                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                VK_IMAGE_ASPECT_DEPTH_BIT, VK_FILTER_NEAREST, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK, debug_name,
+                1U, VK_SAMPLE_COUNT_1_BIT, false, 0U, false, Allocation::optional_device_local);
+    return image_ != VK_NULL_HANDLE;
 }
 
 void GpuTexture::create_sampled(
@@ -291,7 +301,7 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
                              const std::string_view debug_name, const std::uint32_t depth,
                              const VkSampleCountFlagBits samples, const bool linear_mipmaps,
                              const std::uint32_t array_layers,
-                             const bool share_compute) {
+                             const bool share_compute, const Allocation allocation) {
     destroy();
     if (width == 0U || height == 0U || mip_levels == 0U) {
         fatal("Attempted to create a zero-sized GPU texture.");
@@ -340,10 +350,11 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
         .pQueueFamilyIndices = concurrent ? families : nullptr,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
+    const bool budgeted = allocation == Allocation::optional_device_local;
     const VmaAllocationCreateInfo allocation_info{
-        .flags = 0,
+        .flags = budgeted ? VmaAllocationCreateFlags{VMA_ALLOCATION_CREATE_WITHIN_BUDGET_BIT} : 0U,
         .usage = VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE,
-        .requiredFlags = 0,
+        .requiredFlags = budgeted ? VkMemoryPropertyFlags{VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT} : 0U,
         .preferredFlags = 0,
         .memoryTypeBits = 0,
         .pool = VK_NULL_HANDLE,
@@ -358,6 +369,8 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
         &allocation_,
         nullptr);
     if (image_result != VK_SUCCESS) {
+        image_ = VK_NULL_HANDLE;
+        allocation_ = VK_NULL_HANDLE;
         context_ = nullptr;
         width_ = 0;
         height_ = 0;
@@ -367,6 +380,8 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
         usage_ = 0;
         aspect_mask_ = 0;
         samples_ = VK_SAMPLE_COUNT_1_BIT;
+        if (budgeted && (image_result == VK_ERROR_OUT_OF_DEVICE_MEMORY ||
+                         image_result == VK_ERROR_FEATURE_NOT_PRESENT)) return;
         check_vk(image_result, "vmaCreateImage", __FILE__, __LINE__);
     }
 
@@ -397,7 +412,9 @@ void GpuTexture::create_impl(VulkanContext &context, const std::uint32_t width,
     const VkResult view_result = vkCreateImageView(
         context.device(), &view_info, nullptr, &view_);
     if (view_result != VK_SUCCESS) {
+        view_ = VK_NULL_HANDLE;
         destroy();
+        if (budgeted && view_result == VK_ERROR_OUT_OF_DEVICE_MEMORY) return;
         check_vk(view_result, "vkCreateImageView", __FILE__, __LINE__);
     }
 

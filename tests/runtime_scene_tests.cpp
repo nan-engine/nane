@@ -10,6 +10,7 @@
 #include <fstream>
 #include <glm/gtc/matrix_transform.hpp>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <algorithm>
 #include <cmath>
@@ -45,6 +46,8 @@ void prepared_section_tests() {
     model.materials[0].coverage = nane::material_coverage_two_sided_bit;
     expect(!nane::prepare_model_draw_data(entry, {}).sections.at(0).closed_shadow_shell,
            "authored two-sided coverage overrides topology");
+    // This fixture below constructs synthetic shadow ranges by hand.
+    draws.depth = {};
     draws.sections.resize(3);
     draws.sections[0].shadow = {12, 3, 0, 0};
     draws.sections[1].shadow = {15, 6, 0, 0};
@@ -54,6 +57,102 @@ void prepared_section_tests() {
     expect(draws.shadow_indices == std::vector<unsigned>({1, 2, 3, 0, 3, 2}) &&
            !draws.sections[1].shadow.count && draws.sections[2].shadow.first == 15,
            "a range can still fit after a larger skipped section");
+}
+
+void compact_depth_tests() {
+    using namespace nane;
+    PreparedModel entry;
+    auto& model = entry.model.emplace();
+    auto& material = model.materials.emplace_back();
+    auto& part = model.submeshes.emplace_back();
+    // Position 3 is a hard edge at the same coordinates as 0. Vertex 4
+    // intentionally differs by a single ULP. The final vertex is unreferenced.
+    model.vertices = {{.position={1,0,0}}, {.position={0,1,0}}, {.position={0,0,1}},
+                      {.position={1,0,0}, .normal={-1,0,0}, .texcoord={1,1}},
+                      {.position={std::nextafter(1.F, 2.F),0,0}}, {.position={8,8,8}}};
+    model.indices = {0,1,2, 3,2,4, 1,3,4};
+    const auto source = model.indices;
+    part.index_count = part.lod_count[0] = 6;
+    part.lod_first[1] = 6;
+    part.lod_count[1] = 3;
+    const auto check = [&](const PreparedDepthGeometry& stream, unsigned count) {
+        expect(stream.positions == count && stream.bytes() % PreparedDepthGeometry::stride == 0,
+               "welded position count and page alignment");
+        for (std::size_t i = 0; i < model.indices.size(); ++i) {
+            const auto word = stream.words.at(3ULL*count + (stream.narrow() ? i/2 : i));
+            const auto vertex = stream.narrow() ? (word >> ((i%2)*16U)) & 65535U : word;
+            expect(vertex < count && !std::memcmp(stream.words.data()+3ULL*vertex,
+                model.vertices[model.indices[i]].position.data(), PreparedDepthGeometry::stride),
+                "depth stream preserves every source position bit and original index range");
+        }
+    };
+    auto stream = prepare_model_draw_data(entry, {.vertices=ModelVertexFormat::packed, .compact_depth=true}).depth;
+    check(stream, 4);
+    expect(stream.narrow() && stream.referenced == 5 && source == model.indices, "depth leaves material seams intact");
+    stream.fit(stream.bytes());
+    check(stream, 4);
+    stream.fit(stream.bytes()-1);
+    expect(!stream.bytes() && !stream.positions, "depth fallback releases a complete optional range");
+    expect(!prepare_model_draw_data(entry, {}).depth.bytes(), "shared vertex reference mode");
+    model.vertices[3].position[1] = -0.F;
+    check(prepare_model_draw_data(entry, {.compact_depth=true}).depth, 5);
+    model.vertices[3].position[1] = 0.F;
+
+    // The first optional range is too large. Preserve the second one
+    // starting in the high half of the last camera word, including its LOD mask.
+    auto shortened = prepare_model_draw_data(entry, {.compact_depth=true});
+    shortened.sections.resize(2);
+    shortened.sections[0].shadow = {9,6,3};
+    shortened.sections[1].shadow = {15,3,5};
+    shortened.shadow_indices = {0,1,2, 2,1,0, 4,1,3};
+    auto& packed = shortened.depth;
+    packed.words.resize(packed.vertex_words() + packed.index_words(18));
+    const auto start = packed.vertex_words();
+    const auto camera_tail = packed.words.at(start+4) & 65535U;
+    packed.words.at(start+7) = (3U << 16U) | 0U;
+    packed.words.at(start+8) = 1U;
+    shortened.fit_shadow_indices(model, 3);
+    const auto& kept = shortened.sections[1].shadow;
+    expect(!shortened.sections[0].shadow.count && kept.first == 9 && kept.count == 3 && kept.levels == 5 &&
+           shortened.shadow_indices == std::vector<std::uint32_t>{4,1,3} &&
+           packed.words.size() == start+6 && packed.words.at(start+4) == (camera_tail | (3U << 16U)) &&
+           packed.words.at(start+5) == 1U, "odd 16-bit ranges preserve adjacent camera data on relocation");
+    for (const auto bits : {material_coverage_alpha_mask_bit, material_grass_wind_bit}) {
+        material.coverage = bits;
+        expect(!prepare_model_draw_data(entry, {.compact_depth=true}).depth.bytes(), "coverage and wind retain original attributes");
+    }
+    material.coverage = material_coverage_two_sided_bit;
+    model.skeleton.bones.resize(2);
+    model.skin_vertices.resize(model.vertices.size());
+    std::swap(model.indices[0], model.indices[3]);
+    const auto posed = prepare_model_draw_data(entry, {.compact_depth=true}).depth;
+    expect(posed.pose_vertices == model.vertices.size() && !posed.vertex_words() && posed.positions == 4,
+           "pose stream keeps only indices for equal joints, weights and position");
+    expect((posed.words.at(0) & 65535U) == 0 && (posed.words.at(1) >> 16U) == 0,
+           "out-of-order skin indices never extend the dispatched prefix");
+    model.skin_vertices[3].joints[0] = 1;
+    const auto separate = prepare_model_draw_data(entry, {.compact_depth=true}).depth;
+    expect(separate.positions == 5 && (separate.words.at(0) & 65535U) == 3,
+           "equal bind positions on different joints must remain independent");
+    model.skin_vertices[3].joints = {};
+    model.skin_vertices[3].weights = {.5F, .5F, 0.F, 0.F};
+    expect(prepare_model_draw_data(entry, {.compact_depth=true}).depth.positions == 5, "skin weights affect depth welding");
+    entry.morphs.push_back(1);
+    expect(!prepare_model_draw_data(entry, {.compact_depth=true}).depth.bytes(), "per-vertex morphs preserve skin identities");
+    entry.morphs.clear();
+    model.skeleton.bones.clear();
+    model.skin_vertices.clear();
+    for (const unsigned count : {65536U,65537U}) {
+        model.vertices.resize(count);
+        model.indices.resize((count+2)/3*3);
+        for (unsigned i = 0; i < count; ++i) model.vertices[i].position = {float(i),1,2};
+        for (unsigned i = 0; i < model.indices.size(); ++i) model.indices[i] = i%count;
+        part.index_count = part.lod_count[0] = static_cast<unsigned>(model.indices.size());
+        part.lod_count[1] = 0;
+        const auto large = prepare_model_draw_data(entry, {.compact_depth=true}).depth;
+        expect(large.narrow() == (count == 65536U), "16-bit depth includes index 65535 and widens without wrap");
+        check(large, count);
+    }
 }
 
 void prepared_shadow_tests() {
@@ -75,13 +174,21 @@ void prepared_shadow_tests() {
     mesh.materials.resize(1);
     mesh.submeshes.front().lod_count[0] = static_cast<unsigned>(base);
     entry.upload_bytes = mesh.vertices.size()*sizeof(nane::CookedModelVertex) + base*sizeof(unsigned) + 512;
-    const nane::ModelDrawOptions light{nane::ModelVertexFormat::float32, true, false};
+    const nane::ModelDrawOptions light{.spot_shadows=true, .compact_depth=true};
     auto prepared = nane::prepare_model_draw_data(entry, light);
     const auto range = prepared.sections.at(0).shadow;
     expect(range.count >= 12 && range.first == base && prepared.shadow_indices.size() == range.count &&
            prepared.shadow_bytes() == range.count*sizeof(unsigned) && !range.levels &&
            mesh.indices == original && prepared.sections.front().geometry_bounds,
            "a small rigid caster gets a separate shadow range after the unchanged camera mesh");
+    expect(prepared.depth.narrow() && prepared.depth.positions, "compact spot geometry prepared");
+    for (std::size_t i = 0; i < range.count; ++i) {
+        const auto slot = range.first + i;
+        const auto word = prepared.depth.words.at(prepared.depth.positions*3ULL + slot/2);
+        const auto v = (word >> (16*(slot%2))) & 65535U;
+        expect(v < prepared.depth.positions && !std::memcmp(prepared.depth.words.data()+3ULL*v,
+               mesh.vertices.at(prepared.shadow_indices[i]).position.data(), 12), "spot LOD positions match source");
+    }
     expect(nane::prepare_model_draw_data(entry, {}).shadow_indices.empty(),
            "no separate indices without a shadow consumer");
     mesh.materials.front().coverage = nane::material_coverage_alpha_mask_bit;
@@ -92,6 +199,8 @@ void prepared_shadow_tests() {
     expect(nane::prepare_model_draw_data(entry, light).shadow_indices.empty(),
            "required upload data wins over optional light geometry");
     prepared.fit_shadow_indices(mesh, range.count - 1U);
+    expect(prepared.depth.words.size() == 3ULL*prepared.depth.positions + prepared.depth.index_words(base),
+           "discarded spot LOD releases its compact indices");
     expect(prepared.shadow_indices.empty() && !prepared.sections.front().shadow.count,
            "an incomplete shadow range is never published");
     mesh.submeshes.front().first_index = UINT64_MAX;
@@ -726,6 +835,7 @@ void geometry_optimization_tests() {
 
 int main() {
     prepared_section_tests();
+    compact_depth_tests();
     prepared_shadow_tests();
     hierarchical_lod_tests();
     cluster_lod_tests();

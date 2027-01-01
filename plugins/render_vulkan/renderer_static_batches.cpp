@@ -56,6 +56,7 @@ void VulkanRenderer::build_static_batches() {
     ++hlod_revision_;
     static_draw_plan_.clear();
     sun_batches_.clear();
+    sun_depth_batches_.clear();
     sun_sources_.clear();
     draw_sun_batches_.clear();
     sun_command_capacity_ = 0;
@@ -112,6 +113,7 @@ void VulkanRenderer::build_static_batches() {
         if (!compatible(head)) { ++i; continue; }
         const auto& page = editor_model_assets_[head.asset_index];
         const auto& head_part = page.submeshes[head.submesh_index];
+        bool paired = head.final_positions && page.batch_depth() && !custom_depth;
         const auto start = i++;
         bool same_set = true, same_maps = true, one_asset = true;
         std::uint64_t instances = head.instance_count;
@@ -134,6 +136,7 @@ void VulkanRenderer::build_static_batches() {
             const auto extra = commands_for(next);
             if (extra > limits.maxDrawIndirectCount - commands) break;
             commands += extra;
+            paired &= asset.batch_depth() && asset.depth_type() == page.depth_type();
             one_asset &= next.asset_index == head.asset_index;
             same_set &= next.material_slot == head.material_slot;
             same_maps &= part.sampled_maps == head_part.sampled_maps;
@@ -142,11 +145,15 @@ void VulkanRenderer::build_static_batches() {
         }
         const auto count = static_cast<unsigned>(i - start);
         if (count < 4) continue;
-        const auto entries = batch_sources_.size() + count;
         const auto packets = static_draw_plan_.size() + 1;
-        if (source_offset + (entries + packets) * sizeof(glm::uvec4) > limits.maxStorageBufferRange ||
-            packets * sizeof(unsigned) + (VkDeviceSize{batch_command_capacity_} + commands) *
-                sizeof(VkDrawIndexedIndirectCommand) > limits.maxStorageBufferRange) continue;
+        const auto fits = [&](std::size_t streams) {
+            const auto entries = batch_sources_.size() + streams * count;
+            const auto capacity = batch_command_capacity_ + streams * commands;
+            return source_offset + (entries + packets) * sizeof(glm::uvec4) <= limits.maxStorageBufferRange &&
+                packets * sizeof(unsigned) + capacity * sizeof(VkDrawIndexedIndirectCommand) <= limits.maxStorageBufferRange;
+        };
+        if (!fits(1)) continue;
+        paired &= fits(2);
 
         // Keep direct material bindings when the texture lookup outweighs
         // the saved binds. Opaque depth uses no fragment material at all.
@@ -219,6 +226,18 @@ void VulkanRenderer::build_static_batches() {
             if (draw.static_caster) ++static_draw_plan_.back().rigid_count;
             draw_batches_[id] = packet;
         }
+        if (paired) {
+            // Keep a single prefix scan, count and cluster cut. Only the two
+            // base offsets differ between material and depth commands.
+            batch_ranges_.back().y |= 0x80000000U; // static_draws.comp
+            auto& batch = static_draw_plan_.back();
+            batch.depth_command = batch_command_capacity_;
+            batch_command_capacity_ += commands;
+            for (auto j = start; j < i; ++j) {
+                const auto& asset = editor_model_assets_[editor_model_draws_[order[j]].asset_index];
+                batch_sources_.push_back({batch.depth_command, asset.depth_index_base(), asset.depth_vertex_base(), 0U});
+            }
+        }
     }
     build_hlod_scene();
     // Link only committed page entries. A packet may have rolled back
@@ -251,6 +270,9 @@ void VulkanRenderer::build_sun_batches(const VkDeviceSize camera_bytes) {
         if (!eligible(head)) { ++i; continue; }
         const auto& page = editor_model_assets_[head.asset_index];
         const bool closed = page.submeshes[head.submesh_index].closed_shadow_shell;
+        const auto* pipeline = !closed && conservative_shadow_pipeline_
+            ? conservative_shadow_pipeline_ : model_shadow_pipeline_->opaque;
+        bool compact = page.batch_depth() && pipeline->positions && pipeline->positions->compact;
         const auto start = i;
         unsigned commands = 0;
         while (i < order.size() && i - start < batch_lanes) {
@@ -260,6 +282,7 @@ void VulkanRenderer::build_sun_batches(const VkDeviceSize camera_bytes) {
                 asset.index_buffer.handle() != page.index_buffer.handle() ||
                 asset.submeshes[draw.submesh_index].closed_shadow_shell != closed ||
                 ((draw.coverage ^ head.coverage) & material_coverage_two_sided_bit)) break;
+            compact &= asset.batch_depth() && asset.depth_type() == page.depth_type();
             // Each shadow instance contributes to at most one LOD per tile.
             const auto extra = std::min(draw.instance_count, static_cast<unsigned>(model_lod_count));
             if (extra > limits.maxDrawIndirectCount - commands) break;
@@ -274,16 +297,33 @@ void VulkanRenderer::build_sun_batches(const VkDeviceSize camera_bytes) {
             4ULL * words * sizeof(unsigned) > limits.maxStorageBufferRange) break;
         const auto packet = static_cast<unsigned>(sun_batches_.size());
         sun_batches_.push_back({static_cast<unsigned>(sun_sources_.size()), count, first, sun_command_capacity_});
+        sun_depth_batches_.push_back(static_cast<std::uint8_t>(compact));
         sun_command_capacity_ += commands;
         for (auto j = start; j < i; ++j) {
             const auto id = order[j];
-            const auto& asset = editor_model_assets_[editor_model_draws_[id].asset_index];
             sun_sources_.push_back({static_cast<unsigned>((id + builtin_visibility_groups) * model_lod_count),
-                static_cast<unsigned>(asset.index_buffer.offset / sizeof(std::uint32_t)),
-                static_cast<unsigned>(asset.vertex_buffer.offset / model_vertex_stride_), id});
+                                    0U, 0U, id});
             draw_sun_batches_[id] = packet;
         }
     }
+    select_sun_geometry();
+}
+
+void VulkanRenderer::select_sun_geometry() noexcept {
+    // Readdress only the live casters. Changing the vertex stream is not a
+    // scene reload: preserve transforms, dynamic snow, HLOD and caster promotion.
+    sun_compact_bindings_ = visibility_settings_.compact_depth;
+    assert(sun_depth_batches_.size() == sun_batches_.size());
+    for (std::size_t i = 0; i < sun_batches_.size(); ++i) {
+        const auto& batch = sun_batches_[i];
+        const bool compact = sun_compact_bindings_ && sun_depth_batches_[i];
+        for (auto& entry : std::span{sun_sources_}.subspan(batch.first, batch.count)) {
+            const auto& asset = editor_model_assets_[editor_model_draws_[entry.w].asset_index];
+            entry.y = compact ? asset.depth_index_base() : static_cast<unsigned>(asset.index_buffer.offset / sizeof(std::uint32_t));
+            entry.z = compact ? asset.depth_vertex_base() : static_cast<unsigned>(asset.vertex_buffer.offset / model_vertex_stride_);
+        }
+    }
+    ++sun_membership_revision_;
 }
 
 void VulkanRenderer::prepare_static_batches(GpuVisibilityFrame& frame) {

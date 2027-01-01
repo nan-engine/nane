@@ -44,7 +44,9 @@ public:
         std::uint32_t width,
         std::uint32_t height,
         VkFormat format,
-        std::string_view debug_name, bool transfer_dst = false);
+        std::string_view debug_name);
+    [[nodiscard]] bool try_create_depth_cache(
+        VulkanContext& context, std::uint32_t edge, VkFormat format, std::string_view debug_name);
     void create_sampled(
         VulkanContext& context,
         std::uint32_t width,
@@ -140,6 +142,7 @@ public:
     }
 
 private:
+  enum class Allocation { required, optional_device_local };
   void create_impl(VulkanContext &context, std::uint32_t width, std::uint32_t height,
                    std::uint32_t mip_levels, VkFormat format, VkImageUsageFlags usage,
                    VkImageAspectFlags aspect_mask, VkFilter filter,
@@ -149,7 +152,8 @@ private:
                    VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
                    bool linear_mipmaps = true,
                    std::uint32_t array_layers = 0,
-                   bool share_compute = false);
+                   bool share_compute = false,
+                   Allocation allocation = Allocation::required);
 
   VulkanContext *context_ = nullptr;
   VkImage image_ = VK_NULL_HANDLE;

@@ -613,6 +613,8 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     manifest.temporal_anti_aliasing = true;
     manifest.cluster_lod = true;
     manifest.hlod_pixels = 675.5F;
+    REQUIRE(!manifest.compact_depth);
+    manifest.compact_depth = true;
     manifest.cluster_build = {.minimum_triangles=4321, .include_masked=false};
     manifest.cluster_lod_auto_bake = false;
     REQUIRE_MSG(nane::save_project_manifest(manifest, manifest_path, error), error);
@@ -738,6 +740,7 @@ void test_shipping_runtime_content_and_rollback(const std::filesystem::path& tem
     REQUIRE(installed.surface_shader == manifest.surface_shader);
     REQUIRE(installed.cluster_lod && !installed.cluster_lod_auto_bake);
     REQUIRE(installed.hlod_pixels == manifest.hlod_pixels);
+    REQUIRE(installed.compact_depth);
     REQUIRE(installed.cluster_build.minimum_triangles == manifest.cluster_build.minimum_triangles);
     REQUIRE(!installed.cluster_build.include_masked);
     REQUIRE(shipped.output_directory == std::filesystem::canonical(destination));

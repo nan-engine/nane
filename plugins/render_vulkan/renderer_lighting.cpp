@@ -1596,7 +1596,7 @@ void VulkanRenderer::prepare_lighting(FrameContext &frame, const glm::mat4 &view
             lighting_shadow_moon_phase_ == shadow_phase && !directional_shadows_occluded_by_clouds_ &&
             static_shadow_valid_ && shadow_gpu_visibility_active();
         auto reusable = shadow_clock_refresh_ ? static_shadow_valid_ : 0U;
-        if (reusable && !shadow_clock_pending_ && lighting_shadow_view_ != view) {
+        if (reusable && lighting_shadow_view_ != view) {
             reusable &= stabilize_shadow_cascades_
                 ? covered_shadow_cascades(u.shadow_matrices, view, aspect, vertical_fov_degrees_, tile_resolution)
                 : 0U;

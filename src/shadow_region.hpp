@@ -34,6 +34,19 @@ struct ShadowRegion {
     }
 };
 
+// Only a replacement on a regular clock step starts with partial coverage.
+// Reusing that projection after a camera turn, a particle burst or a render
+// size change may require additional texels. Expand once to the entire tile
+// before visibility, so both the cull and the copy consume valid depths.
+[[nodiscard]] inline bool prepare_rigid_shadow_region(
+    ShadowRegion& coverage, ShadowRegion requested, unsigned tile, bool valid, bool clock_refresh) noexcept {
+    const ShadowRegion full{0U, 0U, tile, tile};
+    const bool bounded = !requested.empty() && full.contains(requested);
+    if (valid && full.contains(coverage) && coverage.contains(bounded ? requested : full)) return false;
+    coverage = !valid && clock_refresh && bounded ? requested : full;
+    return true;
+}
+
 struct ShadowCascadeUpdate {
     std::uint32_t mask{};  // Cascades to refresh in this frame slot.
     std::uint32_t reuse{}; // Cascades using rigid depth, including first population.

@@ -166,39 +166,29 @@ static_assert(sizeof(ShadowCasterVolume) == 7 * sizeof(glm::vec4));
     return light;
 }
 
-// A one-second clock tick can refresh two pairs over consecutive frames.
-// Pair the narrowest slice with the widest. Only a covered, resident tile
-// can keep its old projection, and a pending update always finishes now.
-[[nodiscard]] inline bool stage_shadow_clock_update(
+// Keep each cached depth paired with its own light matrix. A single ordinary
+// clock tick can span at most the number of resident cascades. A new tick or
+// a jump flushes the pending set. Motion can force more than one refresh.
+[[nodiscard]] inline std::uint32_t stage_shadow_clock_update(
     std::array<glm::mat4, 4>& next, const std::array<glm::mat4, 4>& previous,
-    std::uint32_t reusable, bool pending, double step_seconds) noexcept {
-    if (!reusable || pending || !std::isfinite(step_seconds) ||
-        std::abs(step_seconds - 1.0) > 1.e-6) return false;
-    std::uint32_t changed = 0;
+    std::uint32_t reusable, std::uint32_t pending, double step_seconds) noexcept {
+    if (!reusable || !std::isfinite(step_seconds) ||
+        std::abs(step_seconds - (pending ? 0.0 : 1.0)) > 1.e-6) return 0U;
+    auto defer = reusable & (pending ? pending : 15U);
     for (unsigned i = 0; i < next.size(); ++i)
-        if (next[i] != previous[i]) changed |= 1U << i;
-    const int count = std::popcount(changed);
-    if (count <= 2) return false;
-    const auto candidates = changed & reusable;
-    if (!candidates) return false;
-    if (count == 3) {
-        const auto last = std::bit_width(candidates) - 1U;
-        next[last] = previous[last];
-    } else {
-        // Prefer deferring the two middle cascades. Mandatory refreshes
-        // take precedence, even if only one tile can be deferred.
-        unsigned deferred = 0;
-        for (const unsigned i : {2U, 1U, 3U, 0U}) {
-            if (!(candidates & (1U << i))) continue;
-            next[i] = previous[i];
-            if (++deferred == 2) break;
-        }
+        if (next[i] == previous[i]) defer &= ~(1U << i);
+    // Nearest first. Consume at least one pending tile on every call,
+    // even if another cascade lost coverage during a turn.
+    if (!defer) return 0U;
+    defer &= defer - 1U;
+    for (auto bits = defer; bits; bits &= bits - 1U) {
+        const auto c = std::countr_zero(bits);
+        next[c] = previous[c];
     }
-    return true;
+    return defer;
 }
 
-// Geometric coverage is separate from the light direction. A one-frame
-// clock transition uses it with the old light basis and its own depth tile.
+// Each retained projection has to cover the current receiver volume.
 [[nodiscard]] inline std::uint32_t covered_shadow_cascades(
     const std::array<glm::mat4, 4>& previous, const glm::mat4& view, float aspect,
     float fov_degrees, unsigned tile_resolution) noexcept {

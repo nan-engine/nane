@@ -3,6 +3,19 @@
 layout(set = 1, binding = 3) uniform sampler2D heightMap;
 layout(location = 16) in vec4 inLayer;
 
+#if defined(NANE_SPOM_VISIBILITY) || defined(NANE_SPOM_RESOLVE)
+// Both passes use the same original source, including during a crossfade.
+// The ID range is reserved over the largest triangle count across all LODs.
+uint spomPrimitiveKey(uint token, uint primitive)
+{
+    return pushConstants.spomKeys.x + lodSource(token) * pushConstants.spomKeys.y + primitive;
+}
+
+// The traced distance is nonnegative. Use its sign bit to distinguish the
+// previous LOD from the current one without rounding the hit to half precision.
+uint spomLodRole(uint token) { return (token & (1u << 29u)) << 2u; }
+#endif
+
 struct SpomHit {
     vec2 uv;
     vec3 world;

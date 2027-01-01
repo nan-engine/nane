@@ -164,6 +164,7 @@ namespace {
             .mesh_shaders = inspection.manifest.mesh_shaders,
             .cluster_error_pixels = inspection.manifest.cluster_error_pixels,
             .hlod_pixels = inspection.manifest.hlod_pixels,
+            .compact_depth = inspection.manifest.compact_depth,
             .scene_draw_capacity = inspection.manifest.scene_draw_capacity,
             .solar_day = inspection.manifest.solar_day,
         };
@@ -206,6 +207,7 @@ namespace {
                         .mesh_shaders = inspection.manifest.mesh_shaders,
                         .cluster_error_pixels = inspection.manifest.cluster_error_pixels,
                         .hlod_pixels = inspection.manifest.hlod_pixels,
+                        .compact_depth = inspection.manifest.compact_depth,
                         .scene_draw_capacity = inspection.manifest.scene_draw_capacity,
                         .solar_day = inspection.manifest.solar_day,
                     };

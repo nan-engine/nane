@@ -62,7 +62,7 @@ struct PreparedJointBounds {
 };
 struct ModelDrawOptions {
     ModelVertexFormat vertices = ModelVertexFormat::float32;
-    bool spot_shadows{}, skin_shadow_lod{}, hlod{};
+    bool spot_shadows{}, skin_shadow_lod{}, hlod{}, compact_depth{};
     [[nodiscard]] bool skin_shadow(const PreparedModel& source) const noexcept;
     [[nodiscard]] std::size_t shadow_index_limit(const PreparedModel& source) const noexcept;
 };
@@ -75,7 +75,24 @@ struct PreparedSection {
     ShadowIndexRange shadow{};
     bool closed_shadow_shell{};
 };
+// Rigid streams start with tightly packed XYZ. Pose indices instead address
+// the existing skin pool. Both mirror original firstIndex/count for every LOD.
+struct PreparedDepthGeometry {
+    static constexpr std::size_t stride = 3 * sizeof(float);
+    std::uint32_t positions{}, referenced{}, pose_vertices{};
+    std::vector<std::uint32_t> words;
+    [[nodiscard]] bool narrow() const noexcept { return (pose_vertices ? pose_vertices : positions) <= 65536U; }
+    [[nodiscard]] std::size_t vertex_words() const noexcept { return pose_vertices ? 0 : 3ULL * positions; }
+    [[nodiscard]] std::size_t index_words(std::size_t count) const noexcept {
+        return narrow() ? ((count+5) / 6) * 3 : count;
+    }
+    [[nodiscard]] std::size_t bytes() const noexcept { return words.size() * sizeof(std::uint32_t); }
+    void fit(std::size_t available) noexcept {
+        if (bytes() > available) *this = {};
+    }
+};
 struct PreparedDrawData {
+    PreparedDepthGeometry depth;
     glm::vec3 minimum{}, maximum{};
     std::vector<PackedModelVertex> packed;
     std::vector<PreparedSection> sections;

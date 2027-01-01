@@ -1,10 +1,12 @@
 #version 460
 #extension GL_GOOGLE_include_directive : require
 #include "spot_depth.glsl"
+#ifndef NANE_COMPACT_DEPTH
 #define NANE_MORPH_BINDING 2
 #include "static_morph.glsl"
 layout(location=2) in vec2 inUv;
 layout(location=3) in vec4 inTangent;
+#endif
 
 struct Instance {
     vec4 row0, row1, row2, color, material;
@@ -22,7 +24,11 @@ layout(push_constant) uniform SpotCaster { vec4 lampInvSlope; vec4 lampAxis; vec
 void main() {
     uint src = lampAxis.w > 0.5 ? visibleIndices[gl_InstanceIndex] : uint(gl_InstanceIndex);
     Instance inst = instances[src];
+#ifdef NANE_COMPACT_DEPTH
+    vec4 p = vec4(position, 1.0);
+#else
     vec4 p = vec4(staticMorph(position, inUv.x, inTangent.xyz, inst.subsurfaceProfile, morphWeights, false), 1.0);
+#endif
     vec3 d = vec3(dot(inst.row0, p), dot(inst.row1, p), dot(inst.row2, p)) - lampInvSlope.xyz;
     vec3 local = spotCoordinates(d, lampAxis.xyz);
     gl_Position = vec4(local.xy * lampInvSlope.w, spotNear, local.z);

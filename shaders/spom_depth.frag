@@ -33,9 +33,9 @@ void profileHeight(float mip) {
 #endif
 #ifdef NANE_SPOM_VISIBILITY
 // Reverse Z. The traced ray only moves away from the camera. The
-// visibility resolve consumes this exact depth, including the clamp below.
+// resolve tests the shell against the exact depth stored by this pass.
 layout(depth_less) out float gl_FragDepth;
-layout(location = 0) out uvec4 outVisibility;
+layout(location = 0) out uvec2 outVisibility;
 #endif
 #ifdef NANE_SELECTION
 #include "selection_fragment.glsl"
@@ -69,10 +69,8 @@ void main()
 #ifdef NANE_SPOM_VISIBILITY
     // Do not let interpolation or reprojection roundoff break depth_less.
     gl_FragDepth = min(gl_FragDepth, gl_FragCoord.z);
-    // Keep the two identities separate: one mesh instance can overlap itself.
-    // The attachment is depth tested, so only the winning sample survives.
-    outVisibility = uvec4(inLodToken, uint(gl_PrimitiveID), floatBitsToUint(hit.depth),
-                          floatBitsToUint(gl_FragDepth));
+    outVisibility = uvec2(spomPrimitiveKey(inLodToken, uint(gl_PrimitiveID)),
+                          (floatBitsToUint(hit.depth) & 0x7fffffffu) | spomLodRole(inLodToken));
 #endif
 #endif
 #ifdef NANE_SELECTION

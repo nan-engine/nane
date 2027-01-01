@@ -99,6 +99,7 @@ struct ProjectManifest {
     ClusterLodBuild cluster_build{};
     float cluster_error_pixels = 1.F;
     float hlod_pixels = 0.F;
+    bool compact_depth{};
     std::uint32_t scene_draw_capacity = default_scene_draw_capacity;
     std::optional<SolarDay> solar_day{};
 };

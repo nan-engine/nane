@@ -147,6 +147,7 @@ struct CliOptions {
     ImpostorDebug impostor_debug = ImpostorDebug::off;
     std::optional<float> cluster_error_pixels{};
     std::optional<float> hlod_pixels{};
+    std::optional<bool> compact_depth{};
     std::optional<float> snow_mesh_distance_m{};
     bool dynamic_shadows = true;
     bool coarse_front_to_back = false;

@@ -97,6 +97,7 @@ public:
         return tessellation_shader_supported_;
     }
     [[nodiscard]] bool fragment_primitive_id() const noexcept { return fragment_primitive_id_; }
+    [[nodiscard]] bool profile_depth() const noexcept { return profile_depth_; }
     [[nodiscard]] bool independent_blend_enabled() const noexcept {
         return independent_blend_enabled_;
     }
@@ -131,6 +132,7 @@ private:
   bool fill_mode_non_solid_ = false;
   bool tessellation_shader_supported_ = false;
   bool fragment_primitive_id_ = false;
+  bool profile_depth_ = false;
   bool independent_blend_enabled_ = false;
   bool sampler_anisotropy_enabled_ = false;
   bool texture_compression_bc_enabled_ = false;

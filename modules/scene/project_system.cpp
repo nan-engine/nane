@@ -1265,6 +1265,7 @@ bool save_project_manifest(
         return false;
     }
     if (manifest.hlod_pixels > 0.F) encoded["hlod_pixels"] = manifest.hlod_pixels;
+    if (manifest.compact_depth) encoded["depth_geometry"] = "compact";
     if (manifest.scene_draw_capacity < default_scene_draw_capacity || manifest.scene_draw_capacity > max_scene_draw_capacity) {
         error = "scene_draw_capacity must be between 100001 and 262144.";
         return false;
@@ -1372,6 +1373,13 @@ bool load_project_manifest(
             error = "Invalid surface_shader family name.";
             return false;
         }
+    }
+    if (const auto mode = root.find("depth_geometry"); mode != root.end()) {
+        if (*mode != "shared" && *mode != "compact") {
+            error = "depth_geometry must be shared or compact.";
+            return false;
+        }
+        parsed.compact_depth = *mode == "compact";
     }
     if (root.contains("hlod_pixels")) {
         const auto& pixels = root["hlod_pixels"];

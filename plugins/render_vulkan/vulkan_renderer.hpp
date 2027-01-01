@@ -4,6 +4,8 @@
 
 #include "snow_surface.hpp"
 #include "project_shaders.hpp"
+#include "volume_visibility.hpp"
+#include "spom_visibility.hpp"
 #include "scene_draw_capacity.hpp"
 #include "material_binding.hpp"
 #include <map>
@@ -17,6 +19,7 @@
 #include "asset_preparation.hpp"
 #include "camera_projection.hpp"
 #include "shadow_coverage.hpp"
+#include "shadow_depth_restore.hpp"
 #include "shadow_source_pages.hpp"
 #include "cli_options.hpp"
 #include "device_object.hpp"
@@ -33,6 +36,7 @@
 #include "color_grading.hpp"
 #include "subsurface.hpp"
 #include "gpu_buffer.hpp"
+#include "model_depth.hpp"
 #include "gpu_texture.hpp"
 #include "lighting.hpp"
 #include "performance_metrics.hpp"
@@ -108,7 +112,7 @@ public:
     }
     [[nodiscard]] MeshShaderStats mesh_shader_stats() const noexcept {
         return {mesh_shader_mode_, mesh_draws_, mesh_terrain_draws_, mesh_shader_mode_ != MeshShaderMode::off && mesh_drawing_enabled_,
-                use_tasks_ && mesh_draws_ != 0, static_batches_, static_groups_, hiz_dispatches_};
+                use_tasks_ && mesh_draws_ != 0, static_batches_, static_groups_, hiz_dispatches_, depth_stats_};
     }
     [[nodiscard]] ModelVertexFormat model_vertex_format_actual() const noexcept {
         return model_vertex_format_actual_;
@@ -810,7 +814,7 @@ private:
 
     [[nodiscard]] ModelDrawOptions model_draw_options() const noexcept {
         return {model_vertex_format_actual_, has_shadow_spots_, enable_skin_shadow_lod_,
-                visibility_settings_.hlod_pixels > 0.F && hlod_supported()};
+                visibility_settings_.hlod_pixels > 0.F && hlod_supported(), visibility_settings_.compact_depth};
     }
     struct ModelGeometry {
         GpuBuffer vertices, indices;
@@ -853,6 +857,40 @@ private:
         // Ownership changes only at upload/retirement. Draws read the ranges.
         std::shared_ptr<ModelGeometry> geometry{};
         ModelBufferRange vertex_buffer{}, index_buffer{};
+        // Tail of the index allocation, owned and retired with the same page.
+        // Its prefix contains all original indices and light-specific ranges.
+        std::uint32_t depth_offset{}, depth_positions{}, depth_referenced{};
+        bool depth_pose{};
+        [[nodiscard]] VkIndexType depth_type() const noexcept {
+            return (depth_pose ? vertex_count : depth_positions) <= 65536U ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+        }
+        [[nodiscard]] VkDeviceSize depth_vertex_offset() const noexcept { return index_buffer.offset + depth_offset; }
+        [[nodiscard]] VkDeviceSize depth_index_offset() const noexcept {
+            return depth_vertex_offset() + (depth_pose ? 0 : PreparedDepthGeometry::stride * depth_positions);
+        }
+        [[nodiscard]] unsigned depth_index_base() const noexcept {
+            return static_cast<unsigned>(depth_index_offset() / (depth_type() == VK_INDEX_TYPE_UINT16 ? 2U : 4U));
+        }
+        [[nodiscard]] unsigned depth_vertex_base() const noexcept {
+            return static_cast<unsigned>(depth_vertex_offset() / PreparedDepthGeometry::stride);
+        }
+        [[nodiscard]] ModelDepthBinding depth_binding(bool compact, VkBuffer skin = VK_NULL_HANDLE) const noexcept {
+            if (compact && !depth_pose)
+                return {index_buffer.handle(), index_buffer.handle(), depth_vertex_offset(),
+                        depth_index_offset(), depth_type(), true, true};
+            return {skin ? skin : vertex_buffer.handle(), index_buffer.handle(), skin ? 0U : vertex_buffer.offset,
+                    compact ? depth_index_offset() : index_buffer.offset,
+                    compact ? depth_type() : VK_INDEX_TYPE_UINT32, compact, false};
+        }
+        [[nodiscard]] VkDeviceSize original_index_bytes() const noexcept {
+            return depth_positions ? depth_offset : index_buffer.bytes;
+        }
+        [[nodiscard]] bool batch_depth() const noexcept {
+            // An unaligned non-triangle prefix cannot use a zero binding base.
+            return depth_positions && !depth_pose && !(depth_vertex_offset() % PreparedDepthGeometry::stride) &&
+                depth_vertex_offset() / PreparedDepthGeometry::stride <= INT32_MAX &&
+                (index_buffer.offset + index_buffer.bytes) / (depth_type() == VK_INDEX_TYPE_UINT16 ? 2U : 4U) <= UINT32_MAX;
+        }
         GpuBuffer meshlet_buffer{};
         VkDeviceAddress meshlet_address = 0, vertex_address = 0;
         bool meshlet_terrain = false;
@@ -887,6 +925,7 @@ private:
         bool outside_camera_frustum = false;
         float spom_camera_weight = 1.F;
         float spom_world_reach = 0.F;
+        SpomPrimitiveRange spom_primitives{};
         [[nodiscard]] bool camera_spom() const noexcept {
             return tessellation.enabled() && spom_camera_weight > 0.F;
         }
@@ -907,7 +946,26 @@ private:
         bool final_positions = false;
         OpaqueSurface opaque_surface = OpaqueSurface::generic;
         std::uint8_t lod = 0;
+
+        // Valid within a pass, where the pose buffer parity is constant.
+        [[nodiscard]] std::uint64_t binding_key(bool compact) const noexcept {
+            return (static_cast<std::uint64_t>(asset_index) << 2U) |
+                   (uses_skinned_pool ? 1ULL : 0ULL) | (compact ? 2ULL : 0ULL);
+        }
     };
+    [[nodiscard]] VkBuffer pose_buffer(bool previous = false) const noexcept {
+        const auto& [even, odd] = skinned_vertex_pool_;
+        return (static_cast<bool>(skinning_pool_parity_) != previous ? odd : even).handle();
+    }
+    [[nodiscard]] ModelDepthBinding model_binding(const EditorModelDraw& draw, const EditorModelAsset& asset,
+                                                 bool compact) const noexcept {
+        return asset.depth_binding(compact, draw.uses_skinned_pool ? pose_buffer() : VK_NULL_HANDLE);
+    }
+    [[nodiscard]] bool compact_depth_draw(const EditorModelDraw& draw, const EditorModelAsset& asset) const noexcept {
+        return visibility_settings_.compact_depth && draw.final_positions && asset.depth_positions &&
+               (asset.depth_pose || (!draw.uses_skinned_pool && !draw.vertex_offset)) &&
+               !(draw.coverage & (material_coverage_alpha_mask_bit | material_coverage_transparent_mask));
+    }
     [[nodiscard]] static bool weather_eligible(const EditorModelDraw& draw,
                                                const EditorModelSubmesh& mesh) noexcept;
     void trace_shadow(FrameContext&,std::uint32_t draw,std::uint32_t first,
@@ -921,7 +979,7 @@ private:
     bool record_tressfx_fibers(VkCommandBuffer command, GraphicsPipeline& pipeline,
                                const EditorModelDraw& draw, VkExtent2D extent, float distance_sq);
     void rebuild_editor_model_draw_orders();
-    [[nodiscard]] bool use_fast_outdoor_lighting() const noexcept;
+    [[nodiscard]] bool use_fast_outdoor_lighting(bool night) const noexcept;
     [[nodiscard]] GraphicsPipeline* model_geometry_pipeline(
         GraphicsPipeline* ordinary, const EditorModelDraw& draw) const;
     void define_wireframe_pipeline(const VkGraphicsPipelineCreateInfo& source, GraphicsPipeline& ordinary,
@@ -1085,6 +1143,7 @@ private:
     void copy_batch_textures(GpuVisibilityFrame& frame, bool all);
     void mark_batch_textures(const MaterialSlot& material);
     void build_sun_batches(VkDeviceSize camera_bytes);
+    void select_sun_geometry() noexcept;
     void compact_static_draws(VkCommandBuffer command, GpuVisibilityFrame& frame,
                               std::uint32_t sun_mask = 0);
     void create_hlod_pipeline();
@@ -1133,6 +1192,7 @@ private:
     void destroy_scene_resources() noexcept;
     void create_sky_texture();
     void create_shadow_map();
+    void create_shadow_depth_restore(ShadowDepthRestore& restore, VkFormat depth_format);
     void apply_shadow_resolution();
     void create_anti_aliasing_resources();
     void create_anti_aliasing_targets();
@@ -1177,7 +1237,8 @@ private:
     void complete_screenshot(FrameContext& frame);
     [[nodiscard]] bool prepare_screenshot_buffer();
     void upload_to_device_buffer(GpuBuffer &destination, std::span<const std::byte> bytes,
-                                 VkDeviceSize destination_offset = 0, std::span<const std::byte> tail = {});
+                                 VkDeviceSize destination_offset = 0, std::span<const std::byte> tail = {},
+                                 std::span<const std::byte> extra = {});
     void upload_to_device_texture(
         GpuTexture& destination,
         std::span<const std::byte> pixels,
@@ -1381,6 +1442,7 @@ private:
     MeshShaderMode mesh_shader_mode_ = MeshShaderMode::off;
     bool use_tasks_ = false;
     unsigned static_batches_ = 0, static_groups_ = 0, hiz_dispatches_ = 0;
+    DepthGeometryStats depth_stats_{};
     [[nodiscard]] VkShaderStageFlags mesh_stages() const noexcept {
         if (mesh_shader_mode_ == MeshShaderMode::off) return 0;
         return VK_SHADER_STAGE_MESH_BIT_EXT | (use_tasks_ ? VkShaderStageFlags{VK_SHADER_STAGE_TASK_BIT_EXT} : 0U);
@@ -1565,7 +1627,7 @@ private:
     bool gi_provisioned_ = false, voxel_job_active_ = false, voxel_job_start_ = false;
     bool voxel_light_due_ = false, voxel_job_finishes_ = false;
     bool lighting_shadow_initialized_ = false;
-    bool shadow_clock_pending_ = false;
+    std::uint32_t shadow_clock_pending_ = 0U;
     bool shadow_clock_refresh_ = false;
     glm::mat4 lighting_shadow_view_{1};
     double lighting_shadow_hour_ = 0;
@@ -1619,6 +1681,7 @@ private:
     std::filesystem::path ocean_shader_directory_{};
     std::filesystem::path surface_shader_directory_{};
     ProjectShaderStages project_shaders_;
+    LightVolumeBounds volume_bounds_{};
     bool legacy_spot_mask_ = false;
     bool inline_precipitation_lists_ = false;
     std::vector<std::uint16_t> material_programs_;
@@ -1757,6 +1820,7 @@ private:
     // Same depth format and light-space grid as the live atlas. Only rigid
     // model draws without runtime transforms may contribute to these tiles.
     GpuTexture static_shadow_map_{};
+    std::optional<ShadowDepthRestore> static_shadow_restore_;
     VkImageLayout static_shadow_layout_ = VK_IMAGE_LAYOUT_UNDEFINED;
     std::array<glm::mat4, 4> static_shadow_matrices_{};
     glm::vec3 static_shadow_foliage_camera_{};
@@ -1765,10 +1829,11 @@ private:
     std::uint32_t static_shadow_valid_ = 0;
     std::uint32_t static_shadow_seen_ = 0;
     std::uint32_t static_shadow_clean_live_mask_ = 0;
-    bool static_shadow_copy_ = false;
+    bool static_shadow_budget_failed_ = false;
     bool enable_static_shadows_ = true;
     bool enable_shadow_regions_ = true;
     std::array<ShadowRegion, 4> shadow_receivers_{};
+    std::array<ShadowRegion, 4> static_shadow_regions_{};
     std::array<ShadowCasterVolume, 4> shadow_volumes_{};
     std::array<std::array<ShadowCasterVolume, 4>, max_frames_in_flight> live_shadow_volumes_{};
     std::array<std::array<ShadowRegion, 4>, max_frames_in_flight> live_shadow_regions_{};
@@ -1780,7 +1845,7 @@ private:
     bool enable_spom_visibility_ = true;
     bool enable_spom_lod_ = true;
     bool camera_has_spom_ = false;
-    static constexpr auto spom_visibility_format = VK_FORMAT_R32G32B32A32_UINT;
+    static constexpr auto spom_visibility_format = VK_FORMAT_R32G32_UINT;
     GraphicsPipeline* spom_visibility_depth_ = nullptr;
     void prepare_spom_visibility(FrameContext& frame);
     void allocate_static_shadows(std::uint32_t resolution);
@@ -1985,6 +2050,7 @@ private:
         std::uint8_t rigid_count{};
         std::uint16_t texture_page{};
         unsigned command{}, capacity{};
+        unsigned depth_command = UINT32_MAX;
     };
     // Sun passes have no fragment material on opaque surfaces. Their packets
     // only share vertex behavior, the underlying buffers and raster state.
@@ -1992,6 +2058,8 @@ private:
         std::uint32_t first, count, head, command;
     };
     std::vector<SunBatch> sun_batches_{};
+    std::vector<std::uint8_t> sun_depth_batches_{};
+    bool sun_compact_bindings_{};
     std::vector<glm::uvec4> sun_sources_{};
     std::vector<unsigned> draw_sun_batches_{};
     std::uint32_t sun_command_capacity_ = 0;

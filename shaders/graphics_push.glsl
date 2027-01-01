@@ -9,7 +9,11 @@ layout(push_constant) uniform GraphicsPushConstants
     uint padding;
 #endif
 #ifdef NANE_SPOM
+#if defined(NANE_SPOM_VISIBILITY) || defined(NANE_SPOM_RESOLVE)
+    layout(offset = 16) uvec2 spomKeys; // per-draw instance bias and triangle stride
+#else
     layout(offset = 16) mat4 lightViewProjection;
+#endif
     layout(offset = 80) vec4 relief;  // local thickness, height midpoint, ray steps, two-sided
     layout(offset = 96) vec4 filtering;  // up-facing only, normal threshold, UV edge fade
     layout(offset = 112) vec4 uvBounds;

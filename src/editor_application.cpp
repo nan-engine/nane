@@ -956,6 +956,7 @@ void EditorApplication::initialize(const CliOptions& options) {
     VisibilitySettings visibility{options.frustum_culling, options.occlusion_culling, options.lod,
                                   options.dynamic_shadows};
     project_cluster_error_pixels_ = asset_root->cluster_error_pixels;
+    visibility.compact_depth = options.compact_depth.value_or(asset_root->compact_depth);
     visibility.hlod_pixels = options.hlod_pixels.value_or(asset_root->hlod_pixels);
     renderer_.set_vegetation_aa(scene_.vegetation_aa);
     visibility.impostor_type = options.impostor_type.value_or(
@@ -2147,6 +2148,7 @@ void EditorApplication::execute_mcp_command(
         auto mappers = Json::array();
         for (const auto& item : renderer_.tone_mappers()) mappers.push_back(item.token());
         const auto io=content_mount_ ? content_mount_->traffic() : AssetTraffic{};
+        const auto mesh_stats = renderer_.mesh_shader_stats();
         succeed(
             "live editor state",
             Json{
@@ -2193,13 +2195,32 @@ void EditorApplication::execute_mcp_command(
                 {"cluster_coarse_draws", renderer_.visibility_statistics().cluster_coarse_draws},
                 {"cluster_fallbacks", renderer_.visibility_statistics().cluster_fallbacks},
                 {"cluster_command_bytes", renderer_.visibility_statistics().cluster_command_bytes},
-                {"static_batches", renderer_.mesh_shader_stats().static_batches},
-                {"static_groups", renderer_.mesh_shader_stats().static_groups},
-                {"hiz_dispatches", renderer_.mesh_shader_stats().hiz_dispatches},
-                {"mesh_shaders", to_token(renderer_.mesh_shader_stats().mode)},
-                {"mesh_shaders_enabled", renderer_.mesh_shader_stats().enabled},
-                {"mesh_shader_draws", renderer_.mesh_shader_stats().draw_commands},
-                {"mesh_shader_terrain_draws", renderer_.mesh_shader_stats().terrain_commands},
+                {"static_batches", mesh_stats.static_batches},
+                {"static_groups", mesh_stats.static_groups},
+                {"hiz_dispatches", mesh_stats.hiz_dispatches},
+                {"depth_geometry_bytes", mesh_stats.depth.bytes},
+                {"depth_geometry_positions", mesh_stats.depth.positions},
+                {"depth_geometry_referenced", mesh_stats.depth.referenced},
+                {"depth_geometry_models", mesh_stats.depth.models},
+                {"depth_geometry_narrow", mesh_stats.depth.narrow},
+                {"depth_geometry_camera_groups", mesh_stats.depth.camera_groups},
+                {"depth_geometry_sun_groups", mesh_stats.depth.sun_groups},
+                {"depth_geometry_measured_passes", mesh_stats.depth.measured_passes},
+                {"depth_geometry_camera_primitives", mesh_stats.depth.camera_primitives},
+                {"depth_geometry_camera_vs", mesh_stats.depth.camera_vs},
+                {"depth_geometry_sun_primitives", mesh_stats.depth.sun_primitives},
+                {"depth_geometry_sun_vs", mesh_stats.depth.sun_vs},
+                {"depth_geometry_point_groups", mesh_stats.depth.point_groups},
+                {"depth_geometry_spot_groups", mesh_stats.depth.spot_groups},
+                {"depth_geometry_camera_batches", mesh_stats.depth.camera_batches},
+                {"depth_geometry_skin_bytes", mesh_stats.depth.skin_bytes},
+                {"depth_geometry_skin_camera_groups", mesh_stats.depth.skin_camera_groups},
+                {"depth_geometry_skin_sun_groups", mesh_stats.depth.skin_sun_groups},
+                {"depth_geometry_sun_batches", mesh_stats.depth.sun_batches},
+                {"mesh_shaders", to_token(mesh_stats.mode)},
+                {"mesh_shaders_enabled", mesh_stats.enabled},
+                {"mesh_shader_draws", mesh_stats.draw_commands},
+                {"mesh_shader_terrain_draws", mesh_stats.terrain_commands},
                 {"snow_grid_triangles", renderer_.snow_grid_triangles()},
                 {"snow_grid_visibility_valid", surface.valid},
                 {"snow_grid_hiz_active", surface.hiz_active},

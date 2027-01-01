@@ -93,9 +93,9 @@ layout(set = 1, binding = 0) uniform sampler2D materialBaseColorTexture;
 #endif
 #ifdef NANE_SPOM
 #ifdef NANE_SPOM_RESOLVE
-// Same invariant shell as the reverse-Z visibility pass. Covered fragments
-// can be rejected before normal mapping even though we export the hit depth.
-layout(depth_less) out float gl_FragDepth;
+// The prepass clamps reverse Z to the invariant shell. A winning sample
+// always passes GREATER_OR_EQUAL. Only the prepass writes the actual depth.
+layout(early_fragment_tests) in;
 layout(set = 0, binding = 6) uniform usampler2D spomVisibility;
 #endif
 #ifdef NANE_PROFILE_MIPS
@@ -295,7 +295,7 @@ void main()
 #ifdef NANE_PROFILE_MIPS
     queryMaterialLods();
 #endif
-#ifdef NANE_SPOM
+#if defined(NANE_SPOM) && !defined(NANE_SPOM_RESOLVE)
     gl_FragDepth = gl_FragCoord.z;
 #endif
 #ifdef NANE_MESH_FRAGMENT
@@ -467,9 +467,10 @@ void main()
     vec3 lightingPosition = inWorldPosition;
 #ifdef NANE_SPOM
 #ifdef NANE_SPOM_RESOLVE
-    const uvec4 sampleId = texelFetch(spomVisibility, ivec2(gl_FragCoord.xy), 0);
-    const bool winner = sampleId.x == inLodToken && sampleId.y == uint(gl_PrimitiveID);
-    const float depth = winner ? uintBitsToFloat(sampleId.z) : 0.0;
+    const uvec2 sampleId = texelFetch(spomVisibility, ivec2(gl_FragCoord.xy), 0).xy;
+    const bool winner = sampleId.x == spomPrimitiveKey(inLodToken, uint(gl_PrimitiveID)) &&
+                        (sampleId.y & 0x80000000u) == spomLodRole(inLodToken);
+    const float depth = winner ? uintBitsToFloat(sampleId.y & 0x7fffffffu) : 0.0;
     SpomHit hit = traceSpom(inWorldPosition, inWorldNormal, inUv,
         frame.cameraPosition.xyz - inWorldPosition, rawUvDx, rawUvDy, depth);
     // The visibility buffer contains a first-hit depth, independent of the
@@ -487,7 +488,6 @@ void main()
     uvDx += bendX * trust.x;
     uvDy += bendY * trust.y;
     hit.visible = winner;
-    gl_FragDepth = min(gl_FragCoord.z, uintBitsToFloat(sampleId.w));
 #else
     SpomHit hit = traceSpom(inWorldPosition, inWorldNormal, inUv,
         frame.cameraPosition.xyz - inWorldPosition, rawUvDx, rawUvDy);

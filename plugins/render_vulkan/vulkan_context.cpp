@@ -601,6 +601,12 @@ void VulkanContext::create_device(bool request_mesh_shaders, bool request_vertex
     if (const auto* profile=SDL_getenv("NANE_PROFILE_MIPS"); profile && std::string_view(profile)=="1" && !mip_feedback_)
         throw std::runtime_error("Mip diagnostics require fragment atomics, quad operations and 16 storage buffers");
     features2.features.fragmentStoresAndAtomics=mip_feedback_ ? VK_TRUE : VK_FALSE;
+    const auto* depth_profile = SDL_getenv("NANE_PROFILE_DEPTH");
+    const bool request_depth = depth_profile && std::string_view(depth_profile) == "1";
+    profile_depth_ = request_depth && supported2.features.pipelineStatisticsQuery;
+    features2.features.pipelineStatisticsQuery = profile_depth_ ? VK_TRUE : VK_FALSE;
+    if (request_depth && !profile_depth_)
+        std::cerr << "Depth counters unavailable (pipelineStatisticsQuery).\n";
     features2.features.shaderInt16 =
         fsr3_device_compatible_ ? VK_TRUE : VK_FALSE;
     indirect_first_instance_ = supported2.features.drawIndirectFirstInstance == VK_TRUE;

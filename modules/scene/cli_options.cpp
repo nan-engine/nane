@@ -394,6 +394,15 @@ CliParseResult parse_cli_options(int argc, const char* const* argv) {
             result.options.depth_prepass_override = true;
             continue;
         }
+        if (argument.name == "--depth-geometry") {
+            if (!take_value(argument, index, argc, argv, value, result.error)) return result;
+            if (value != "shared" && value != "compact") {
+                result.error = invalid_value(argument.name, value);
+                return result;
+            }
+            result.options.compact_depth = value == "compact";
+            continue;
+        }
         if (argument.name == "--hlod-pixels") {
             if (!take_value(argument, index, argc, argv, value, result.error)) return result;
             double pixels = 0;
@@ -1313,6 +1322,7 @@ std::string cli_usage(std::string_view executable_name) {
                   "  --visibility-backend MODE  auto, cpu, gpu (default: auto)\n"
                   "  --front-to-back MODE    off, coarse (CPU visibility only; default: off)\n"
                   "  --cpu-culling MODE      linear, hierarchy (CPU frustum; default: linear)\n"
+                  "  --depth-geometry MODE   Depth and shadow geometry: shared (default) or compact\n"
                   "  --hlod-pixels PIXELS    Merge static groups below this projected diameter (0 disables)\n"
                   "  --cluster-error PIXELS  Cluster screen error, 0.1..8 (default: project or 1)\n"
                   "  --wireframe             Start with triangle edges over the scene (F4 toggles)\n"

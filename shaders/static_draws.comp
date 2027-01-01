@@ -20,6 +20,8 @@ void main() {
     uvec4 offsets = records[pc.header];
     if (group >= offsets.z) return;
     uvec4 batch = records[offsets.y + group];
+    bool paired = (batch.y & 0x80000000u) != 0u;
+    batch.y &= 0x7fffffffu;
     uint lane = gl_LocalInvocationIndex;
     uvec4 entry = lane < batch.y ? records[offsets.x + batch.x + lane] : uvec4(0);
     const uint absent = 0xffffffffu;
@@ -49,6 +51,9 @@ void main() {
     uint first = camera ? batch.z : batch.w;
     uint outputBase = base + offsets.z + 5u * first;
     uint dst = outputBase + 5u * (sum - count);
+    uint depthStart = offsets.x + batch.x + batch.y;
+    uvec4 depth = paired && mask != 0u ? records[depthStart + lane] : uvec4(0u);
+    uint depthDst = offsets.z + 5u * (depth.x + sum - count);
     while (mask != 0u) {
         Draw src = draws[entry.x + findLSB(mask)];
         packed[dst++] = src.count;
@@ -56,6 +61,13 @@ void main() {
         packed[dst++] = src.first + entry.y;
         packed[dst++] = uint(src.vertex) + entry.z;
         packed[dst++] = src.base;
+        if (paired) {
+            packed[depthDst++] = src.count;
+            packed[depthDst++] = src.instances;
+            packed[depthDst++] = src.first + depth.y;
+            packed[depthDst++] = uint(src.vertex) + depth.z;
+            packed[depthDst++] = src.base;
+        }
         mask &= mask-1u;
     }
 
@@ -68,6 +80,7 @@ void main() {
             if (member.w == absent) continue;
             uint begin = j == 0u ? 0u : prefix[j-1u];
             uint length = prefix[j] - begin;
+            uvec4 address = paired ? records[depthStart+j] : uvec4(0u);
             for (uint i = lane; i < length; i += gl_WorkGroupSize.x) {
                 uint src = member.x + i * 5u;
                 uint outIndex = outputBase + (begin+i) * 5u;
@@ -76,6 +89,14 @@ void main() {
                 packed[outIndex+2u] = words[src+2u] + member.y;
                 packed[outIndex+3u] = words[src+3u] + member.z;
                 packed[outIndex+4u] = words[src+4u];
+                if (paired) {
+                    uint depthIndex = offsets.z + (address.x + begin + i) * 5u;
+                    packed[depthIndex] = words[src];
+                    packed[depthIndex+1u] = words[src+1u];
+                    packed[depthIndex+2u] = words[src+2u] + address.y;
+                    packed[depthIndex+3u] = words[src+3u] + address.z;
+                    packed[depthIndex+4u] = words[src+4u];
+                }
             }
         }
     }

@@ -1108,7 +1108,9 @@ void VulkanRenderer::record_shadow_visibility(VkCommandBuffer command, FrameCont
     const auto group_count = static_cast<std::uint32_t>(visibility_groups_.size());
 
     ShadowVisibilityUniforms shadow_uniforms{};
-    // Population and non-cached draws need complete light-space coverage.
+    // Only already resident tiles can use the sparse mover list and
+    // receiver volume. Rigid population tests the whole cached rectangle
+    // along the light axis, including off-camera casters.
     const auto cropped = update.reuse & static_shadow_valid_;
     for (std::uint32_t c = 0U; c < cascades; ++c) {
         if ((update_mask & (1U << c)) == 0U) {
@@ -1120,7 +1122,8 @@ void VulkanRenderer::record_shadow_visibility(VkCommandBuffer command, FrameCont
         const float scale_y = glm::length(glm::vec3(matrix[0][1], matrix[1][1], matrix[2][1]));
         shadow_uniforms.cascade_pixels_per_meter[static_cast<glm::length_t>(c)] =
             0.5F * static_cast<float>(tile_resolution) * std::max(scale_x, scale_y);
-        const auto region = (cropped & (1U << c)) ? shadow_receivers_.at(c) : ShadowRegion{};
+        const auto region = (cropped & (1U << c)) ? shadow_receivers_.at(c) :
+            (update.reuse & (1U << c)) ? static_shadow_regions_.at(c) : ShadowRegion{};
         if (cropped & (1U << c)) shadow_uniforms.receivers.at(c) = shadow_volumes_.at(c);
         const ViewFrustum frustum(shadow_caster_projection(matrix, tile_resolution, region));
         const auto &planes = frustum.planes();
@@ -1782,6 +1785,8 @@ void VulkanRenderer::record_gpu_visibility(VkCommandBuffer command, FrameContext
     } else if (!f.changed_batch_textures.empty()) {
         copy_batch_textures(f, false);
     }
+    if (!sun_batches_.empty() && sun_compact_bindings_ != visibility_settings_.compact_depth)
+        select_sun_geometry();
     if (!sun_batches_.empty() && f.sun_membership_revision != sun_membership_revision_) {
         const auto offset = (VkDeviceSize{f.sun_batch_header} + 1U) * sizeof(glm::uvec4);
         const auto entries = std::as_bytes(std::span{sun_sources_});

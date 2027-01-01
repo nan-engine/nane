@@ -1308,7 +1308,8 @@ int run_surface_batches(const std::filesystem::path& shaders) {
         renderer.initialize(window.get(),true,PresentPreference::immediate,RunMode::scene,64,64,
             {.method=AntiAliasingMethod::off},true,false,true,{.dynamic=true,.voxel_gi=false,.cycle=false,.hour=15.0},
             RenderFixture::none,ModelVertexFormat::packed,{},false,default_scene_draw_capacity,MeshShaderMode::off,family);
-        renderer.set_visibility_settings({.backend=VisibilitySettings::Backend::gpu});
+        const bool compact = !mode || std::string_view(mode) != "0";
+        renderer.set_visibility_settings({.backend=VisibilitySettings::Backend::gpu, .compact_depth=compact});
         require(renderer.set_depth_prepass(DepthPrepass::off), "disable depth prepass");
         renderer.set_lighting_paused(true);
         const auto view = glm::lookAt(glm::vec3(0,0,4),glm::vec3(0),glm::vec3(0,1,0));
@@ -1347,11 +1348,13 @@ int run_surface_batches(const std::filesystem::path& shaders) {
             } else if (!renderer.update_editor_scene(scene,temp.path(),error)) {
                 throw std::runtime_error(error);
             }
+            bool compact_sun = false;
             for (unsigned n = 0; n < 20; ++n) {
                 SDL_PumpEvents();
                 if (n == 6) require(renderer.request_screenshot(), "batch capture request");
                 FrameTimings timing{};
                 if (!renderer.draw_frame(timing,view,nullptr)) continue;
+                compact_sun |= renderer.mesh_shader_stats().depth.sun_batches != 0;
                 if (auto shot = renderer.take_completed_screenshot()) {
                     require(bool(*shot),shot->error);
                     results[k] = {std::move(shot->rgba),renderer.mesh_shader_stats()};
@@ -1374,6 +1377,35 @@ int run_surface_batches(const std::filesystem::path& shaders) {
                     }
                 }
                 require(compared, "position depth capture timeout");
+                const auto depth = renderer.mesh_shader_stats().depth;
+                std::cout << "Depth stream " << depth.models << " models " << depth.bytes << " bytes "
+                          << depth.camera_groups << " camera groups " << depth.camera_batches
+                          << " camera packets, sun packets " << compact_sun << '\n';
+                if (!compact)
+                    require(!depth.bytes && !depth.camera_groups && !compact_sun, "shared mode has no compact streams");
+                if (family.empty() && renderer.mesh_shader_stats().static_batches) {
+                    require(depth.models && depth.bytes && depth.camera_batches && depth.camera_groups,
+                            "camera packets did not bind welded depth geometry");
+                    if (renderer.lighting_statistics().shadow_batch_calls)
+                        require(compact_sun, "sun packets did not bind welded depth geometry");
+                }
+                if (compact && compact_sun && family.empty()) {
+                    auto settings = renderer.visibility_settings();
+                    for (bool enabled : {false, true}) {
+                        settings.compact_depth = enabled;
+                        renderer.set_visibility_settings(settings);
+                        bool sun_selected = false;
+                        for (unsigned frame = 0; frame < 4; ++frame) {
+                            FrameTimings timing{};
+                            if (!renderer.draw_frame(timing, view, nullptr)) continue;
+                            sun_selected |= renderer.mesh_shader_stats().depth.sun_batches != 0;
+                        }
+                        require(sun_selected == enabled, "resident sun packet switch");
+                        require(bool(renderer.mesh_shader_stats().depth.camera_batches) == enabled,
+                                "resident camera packet switch");
+                        require(!renderer.editor_scene_needs_sync(), "a packet switch cannot rebuild the scene");
+                    }
+                }
                 // Both referenced groups have two instances. One motion promotes
                 // both instances and must leave all the other buildings cached.
                 const auto move = [&](unsigned index, float z) {
@@ -1455,8 +1487,11 @@ int run_surface_batches(const std::filesystem::path& shaders) {
                 }
             }
             if (streamed) {
-                constexpr std::size_t panel_bytes = sizeof(PackedModelVertex)*4 + sizeof(std::uint32_t)*6;
+                constexpr std::size_t compact_bytes = 4 * PreparedDepthGeometry::stride + 6 * sizeof(std::uint16_t);
+                constexpr std::size_t panel_bytes = sizeof(PackedModelVertex)*4 + sizeof(std::uint32_t)*6 + compact_bytes;
                 const auto bytes = renderer.editor_model_gpu_bytes();
+                require(renderer.mesh_shader_stats().depth.bytes == paths[k].size()*compact_bytes,
+                        "streaming accounts for XYZ and welded 16-bit index ranges");
                 require(bytes == paths[k].size()*panel_bytes, "resident stream geometry accounting");
                 const auto changed = std::span<const std::string>{paths[k]};
                 require(renderer.refresh_editor_assets(temp.path(),changed.first(1),error) == 1 && error.empty(),
@@ -1466,6 +1501,8 @@ int run_surface_batches(const std::filesystem::path& shaders) {
                 require(renderer.refresh_editor_assets(temp.path(),changed.subspan(1),error) == changed.size()-1 &&
                         error.empty(), "replace the remaining streamed models");
                 require(renderer.editor_model_gpu_bytes() == bytes, "last replacement releases the shared page");
+                require(renderer.mesh_shader_stats().depth.bytes == paths[k].size()*compact_bytes,
+                        "refresh retires compact streams with their source model");
                 std::cout << "Resident geometry " << bytes << " partial " << partial << " retired "
                           << renderer.editor_model_gpu_bytes() << " bytes\n";
             }
@@ -1646,7 +1683,8 @@ void run_static_morph(bool mesh, bool temporal, bool cpu, bool object_fade = fal
         true,false,true,{.dynamic=true,.voxel_gi=false,.cycle=false,.cascade_cache=true,.hour=15.0},
         RenderFixture::none,mesh ? ModelVertexFormat::packed : ModelVertexFormat::float32,{},false,
         default_scene_draw_capacity,mesh ? MeshShaderMode::on : MeshShaderMode::off);
-    renderer.set_visibility_settings({.backend=cpu ? VisibilitySettings::Backend::cpu : VisibilitySettings::Backend::gpu});
+    renderer.set_visibility_settings({.backend=cpu ? VisibilitySettings::Backend::cpu : VisibilitySettings::Backend::gpu,
+                                      .compact_depth=true});
     require(renderer.set_depth_prepass(DepthPrepass::full),"full depth prepass");
     renderer.set_lighting_paused(true);
     const auto view = glm::lookAt(glm::vec3(0,3,6),glm::vec3(0,.6F,0),glm::vec3(0,1,0));
@@ -1673,6 +1711,7 @@ void run_static_morph(bool mesh, bool temporal, bool cpu, bool object_fade = fal
         std::string error;
         if (!renderer.update_editor_scene(scene,temp.path(),error)) throw std::runtime_error(error);
     };
+    unsigned compact_point = 0, compact_spot = 0;
     const auto capture = [&](float weight) {
         require(renderer.set_surface_data({.morph_weights={weight,1,1,weight}}),"submit morph");
         for (unsigned n=0; n<20; ++n) {
@@ -1680,6 +1719,9 @@ void run_static_morph(bool mesh, bool temporal, bool cpu, bool object_fade = fal
             if (n==8) require(renderer.request_screenshot(),"morph capture request");
             FrameTimings timing{};
             if (!renderer.draw_frame(timing,view,nullptr)) continue;
+            const auto depth = renderer.mesh_shader_stats().depth;
+            compact_point += depth.point_groups;
+            compact_spot += depth.spot_groups;
             if (auto shot=renderer.take_completed_screenshot()) {
                 require(bool(*shot),shot->error);
                 // Compare the same SMAA T2x jitter phase even when the readback
@@ -1839,7 +1881,22 @@ void run_static_morph(bool mesh, bool temporal, bool cpu, bool object_fade = fal
     load("full/test.naneasset.json","zero/test.naneasset.json");
     const auto hidden_error=difference(hidden,capture(1));
     load("full/test.naneasset.json");
-    const auto full_error=difference(full,capture(0));
+    const auto full_reference = capture(0);
+    const auto full_error=difference(full,full_reference);
+    if (!mesh && !temporal) {
+        std::cout << "Rigid point groups " << compact_point << " spot groups " << compact_spot << '\n';
+        require(compact_point && compact_spot, "both kinds of local light used the compact vertex stream");
+        auto settings = renderer.visibility_settings();
+        settings.compact_depth = false;
+        renderer.set_visibility_settings(settings);
+        load("full/test.naneasset.json");
+        compact_point = compact_spot = 0;
+        require(full_reference == capture(0), "compact camera and light geometry changes rigid coverage");
+        require(!compact_point && !compact_spot && !renderer.mesh_shader_stats().depth.camera_groups,
+                "shared geometry toggle preserved a compact binding");
+        settings.compact_depth = true;
+        renderer.set_visibility_settings(settings);
+    }
     load("half/test.naneasset.json");
     const auto half_error=difference(half,capture(1));
     load("zero/test.naneasset.json");
@@ -1903,6 +1960,24 @@ void run_static_morph(bool mesh, bool temporal, bool cpu, bool object_fade = fal
                 "cached shadows select only the relevant leaves, including the newly moved caster");
         require(difference(single,pair) > 1000 && difference(full,pair) < tolerance,
                 "a moved instance and its shadow match the unpartitioned reference");
+
+        // Replacing both live atlases must also retire the sampled rigid cache.
+        // Exercise the replacement descriptor on both slots before returning.
+        const auto original = renderer.lighting_settings();
+        auto smaller = original;
+        smaller.shadow_resolution = 1024U;
+        require(renderer.set_lighting_settings(smaller), "shrink cached sun atlas");
+        const auto resized = cycle();
+        require(renderer.shadow_resolution() == smaller.shadow_resolution &&
+                resized.shadow_compact_updates > inside.shadow_compact_updates, "republish cached shadow depth");
+        require(renderer.set_lighting_settings(original), "restore cached sun atlas size");
+        (void)cycle();
+        require(renderer.shadow_resolution() == original.shadow_resolution &&
+                difference(pair, capture(1)) < tolerance, "restored atlas preserves caster depth");
+        rows.x.w = m.model_row_0.w;
+        require(renderer.set_runtime_transform(m.id, rows), "move caster back outside");
+        (void)cycle();
+        require(difference(single, capture(1)) < tolerance, "no residual shadow after caster leaves");
     }
     if (!mesh && !temporal && !cpu) {
         constexpr unsigned count = 20000;
@@ -2145,6 +2220,7 @@ void run() {
         vis.dynamic_shadows = true;
         vis.backend = backend;
         vis.coarse_front_to_back = true;
+        vis.compact_depth = true;
         renderer.set_visibility_settings(vis);
 
         std::string scene_err;
@@ -2232,6 +2308,31 @@ void run() {
         }
 
         const nane::ScreenshotCapture shot_t2 = capture_frame();
+        {
+            require(renderer.mesh_shader_stats().depth.skin_bytes > 0, "pose topology prepared");
+            const auto previous = renderer.depth_prepass();
+            require(renderer.set_depth_prepass(nane::DepthPrepass::full), "enable pose depth");
+            auto settings = renderer.visibility_settings();
+            settings.compact_depth = false;
+            renderer.set_visibility_settings(settings);
+            require(!renderer.editor_scene_needs_sync(), "depth switch must preserve the live scene");
+            render_frames(3U);
+            const auto reference = capture_frame();
+            require(!renderer.mesh_shader_stats().depth.skin_camera_groups, "shared pose geometry");
+            settings.compact_depth = true;
+            renderer.set_visibility_settings(settings);
+            require(!renderer.editor_scene_needs_sync(), "restore pose stream without reloading models");
+            render_frames(1U);
+            const auto pose_depth = renderer.mesh_shader_stats().depth;
+            std::cout << "Pose depth groups " << pose_depth.skin_camera_groups << " camera "
+                      << pose_depth.skin_sun_groups << " sun, bytes " << pose_depth.skin_bytes << '\n';
+            require(pose_depth.skin_camera_groups >= 3, "pose indices cover all three vertex offsets");
+            require(pose_depth.skin_sun_groups, "pose indices reach the sun pass");
+            render_frames(2U);
+            require(reference.rgba == capture_frame().rgba, "compact pose depth changes rendered pixels");
+            require(renderer.inspect_rendered_node(mover).packet_current == t2, "depth toggles preserve runtime motion");
+            require(renderer.set_depth_prepass(previous), "restore prepass after pose test");
+        }
         const std::uint32_t w = shot_t2.width;
         const std::uint32_t h = shot_t2.height;
         require(shot_t1.width == w && shot_t1.height == h, "matching screenshot extents");

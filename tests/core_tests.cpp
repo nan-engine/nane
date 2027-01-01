@@ -247,6 +247,17 @@ int main(int argc, char** argv) {
                "material sphere fixture is exposed through the strict renderer CLI");
     }
     {
+        const char* compact[]{"nane", "--depth-geometry=compact"};
+        const char* shared[]{"nane", "--depth-geometry", "shared"};
+        const char* bad[]{"nane", "--depth-geometry=other"};
+        const auto enabled = nane::parse_cli_options(2, compact);
+        const auto disabled = nane::parse_cli_options(3, shared);
+        const auto inherited = nane::parse_cli_options(1, compact);
+        expect(enabled && enabled.options.compact_depth == true && disabled && disabled.options.compact_depth == false &&
+            inherited && !inherited.options.compact_depth.has_value() && !nane::parse_cli_options(2, bad),
+            "depth stream CLI overrides either project setting or leaves it alone");
+    }
+    {
         const char* enabled[]{"nane", "--hlod-pixels=640.5"};
         const char* disabled[]{"nane", "--hlod-pixels", "0"};
         const char* invalid[]{"nane", "--hlod-pixels=-1"};

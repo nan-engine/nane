@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <iostream>
 #include <limits>
+#include <stdexcept>
 #include <SDL3/SDL.h>
 #include <unordered_set>
 
@@ -177,6 +178,14 @@ std::size_t VulkanRenderer::refresh_editor_assets(const std::filesystem::path& r
                 retired_gi_ranges_.emplace(first,length);
             }
         }
+        if (previous.depth_positions) {
+            depth_stats_.bytes -= previous.index_buffer.bytes - previous.depth_offset;
+            if (previous.depth_pose) depth_stats_.skin_bytes -= previous.index_buffer.bytes - previous.depth_offset;
+            depth_stats_.positions -= previous.depth_positions;
+            depth_stats_.referenced -= previous.depth_referenced;
+            --depth_stats_.models;
+            depth_stats_.narrow -= (previous.depth_type() == VK_INDEX_TYPE_UINT16);
+        }
         std::swap(previous,editor_model_assets_[*added]);
         editor_model_asset_lookup_.at(path)=slot;
         editor_model_assets_.pop_back();
@@ -298,7 +307,8 @@ std::optional<std::uint32_t> VulkanRenderer::upload_editor_model_sync(const Prep
     const auto required = prepared.upload_bytes + gi.bytes;
     if (prepared.model) draws.fit_shadow_indices(*prepared.model,
         (maximum_prepared_asset_bytes - required) / sizeof(std::uint32_t));
-    asset_upload_.begin(*context_, required + draws.shadow_bytes());
+    draws.depth.fit(maximum_prepared_asset_bytes - required - draws.shadow_bytes());
+    asset_upload_.begin(*context_, required + draws.shadow_bytes() + draws.depth.bytes());
     auto available = context_->local_upload_headroom();
     auto index = publish_editor_model(prepared, draws, error, available);
     asset_upload_.submit();
@@ -368,7 +378,7 @@ void VulkanRenderer::upload_model_geometry(std::span<GeometryUpload> uploads,
             VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "model page vertices");
         if (addressable) page->address(*context_);
         page->indices.create(*context_, indices + extra_indices, VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "model page indices");
+            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VMA_MEMORY_USAGE_AUTO_PREFER_DEVICE, 0, "model page indices");
         page->vertex_end = vertices;
         page->index_end = indices;
         for (; first < end; ++first) {
@@ -664,7 +674,30 @@ void VulkanRenderer::preload_editor_models_batch(
                 ensure_gi_triangle_capacity(
                     static_cast<std::uint64_t>(voxel_triangle_count_) + sub_batch.gi_tris);
             }
-            asset_upload_.begin(*context_, sub_batch.bytes);
+            // Replace each model's conservative reservation with its actual
+            // combined index upload. The *next* transfer still starts aligned.
+            auto staged_bytes = sub_batch.bytes;
+            if (options.compact_depth) for (std::size_t i = 0; i < draws.size(); ++i) {
+                auto& draw = draws[i];
+                const auto& entry = sub_batch.models[i];
+                const auto& model = *prepared.models[entry.index].model;
+                const auto base = model.indices.size() * sizeof(std::uint32_t);
+                const auto indices = align_upload_size(base);
+                const auto shadows = align_upload_size(entry.shadow_indices * sizeof(std::uint32_t));
+                if (!indices || !shadows || staged_bytes > maximum_prepared_asset_bytes ||
+                    *indices > staged_bytes || *shadows > staged_bytes - *indices)
+                    throw std::logic_error("Invalid index staging reservation");
+                staged_bytes -= *indices + *shadows;
+                const auto prefix = base + draw.shadow_bytes();
+                const auto remaining = maximum_prepared_asset_bytes - staged_bytes;
+                if (prefix > remaining) throw std::logic_error("Required indices exceed staging reservation");
+                draw.depth.fit(remaining - prefix);
+                const auto combined = align_upload_size(prefix + draw.depth.bytes());
+                if (!combined || *combined > remaining)
+                    throw std::logic_error("Invalid combined index upload size");
+                staged_bytes += *combined;
+            }
+            asset_upload_.begin(*context_, staged_bytes);
             for (const std::size_t ti : sub_batch.textures) {
                 const PreparedTexture &tex = prepared.shared_textures[ti];
                 if (!tex.texture || find_editor_texture_asset_index(tex.path).has_value()) {
@@ -996,7 +1029,8 @@ void VulkanRenderer::submit_ready_models() {
         auto& draws = ready_models_[end].draws;
         draws.fit_shadow_indices(*model.model,
             (maximum_prepared_asset_bytes - required) / sizeof(std::uint32_t));
-        const auto bytes = required + draws.shadow_bytes();
+        draws.depth.fit(maximum_prepared_asset_bytes - required - draws.shadow_bytes());
+        const auto bytes = required + draws.shadow_bytes() + draws.depth.bytes();
         if (!aligned || *aligned > maximum_prepared_asset_bytes - bytes) break;
         if (gi.triangles && !gi_cache_capacity(voxel_triangle_capacity_, triangles + gi.triangles,
                                               context_->properties().limits.maxStorageBufferRange)) {

@@ -29,7 +29,7 @@ layout(set = 0, binding = 5, std430) readonly buffer Visibility {
 #ifndef NANE_HLOD
 layout(location = 0) in vec3 position;
 #endif
-#ifdef NANE_SUN_DEPTH
+#if defined(NANE_SUN_DEPTH) || defined(NANE_POINT_DEPTH)
 layout(push_constant) uniform ShadowPush { layout(offset = 16) mat4 light; } shadowPush;
 #else
 invariant gl_Position;
@@ -42,6 +42,8 @@ void main() {
     vec4 tangent;
     uint material;
     const uint id=hlodVertex(position,normal,uv,tangent,material);
+#elif defined(NANE_POINT_DEPTH)
+    const uint id = uint(gl_InstanceIndex);
 #elif defined(NANE_SUN_DEPTH)
     const uint id = frame.globalRotation.y > 0.5 ? indices[gl_InstanceIndex] : uint(gl_InstanceIndex);
 #else
@@ -52,7 +54,7 @@ void main() {
     const vec3 worldPosition = vec3(dot(instances[id].row0, localPosition),
                                     dot(instances[id].row1, localPosition),
                                     dot(instances[id].row2, localPosition));
-#ifdef NANE_SUN_DEPTH
+#if defined(NANE_SUN_DEPTH) || defined(NANE_POINT_DEPTH)
     gl_Position = shadowPush.light * vec4(worldPosition, 1.0);
 #else
     gl_Position = frame.viewProjection * vec4(worldPosition, 1.0);

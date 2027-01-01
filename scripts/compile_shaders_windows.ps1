@@ -209,6 +209,8 @@ foreach ($vertex in @('editor_model.vert','editor_model_aa.vert')) {
     Compile-Shader -Source $vertex -Output ("hlod_" + $vertex + ".spv") -ExtraArguments @('-DNANE_STATIC_BATCH=1','-DNANE_HLOD=1')
 }
 Compile-Shader -Source 'position_depth.vert' -Output 'position_shadow.vert.spv' -ExtraArguments @('-DNANE_SUN_DEPTH=1')
+Compile-Shader -Source 'position_depth.vert' -Output 'position_point.vert.spv' -ExtraArguments @('-DNANE_POINT_DEPTH=1')
+Compile-Shader -Source 'spot_shadow.vert' -Output 'position_spot.vert.spv' -ExtraArguments @('-DNANE_COMPACT_DEPTH=1')
 Compile-Shader -Source 'editor_model_depth.vert' -Output 'editor_model_depth_coverage.vert.spv' -ExtraArguments @('-DNANE_DEPTH_MATERIAL_COVERAGE=1')
 $selection = @('-DNANE_SELECTION=1')
 Compile-Shader -Source 'triangle_edges.vert' -Output 'selection.vert.spv' -ExtraArguments $selection

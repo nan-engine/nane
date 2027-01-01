@@ -1,8 +1,10 @@
 #pragma once
 #include "device_object.hpp"
 #include "gpu_buffer.hpp"
+#include "model_depth.hpp"
 #include "gpu_texture.hpp"
 #include "scene_visibility.hpp"
+#include "shadow_depth_restore.hpp"
 #include "spot_depth_cache.hpp"
 #include "spot_receiver.hpp"
 #include "spot_shadow_atlas.hpp"
@@ -34,12 +36,10 @@ struct alignas(16) SpotDrawMeta {
 static_assert(sizeof(SpotDrawMeta) == 32U);
 
 struct SpotAssetBucket {
-    VkBuffer vertex = VK_NULL_HANDLE;
-    VkBuffer index = VK_NULL_HANDLE;
+    ModelDepthBinding geometry{};
     std::uint32_t cmd_base = 0U;
     std::uint32_t max_cmds = 0U;
     Bounds static_bounds{};
-    VkDeviceSize vertex_base{}, index_base{};
 };
 
 // A frame fence protects each slot's sampled 2D depth atlas, draw history, and GPU cull buffers.
@@ -87,13 +87,7 @@ struct SpotShadowPipeline {
     DeviceObject<VkDescriptorSetLayout> depth_set_layout;
     DeviceObject<VkDescriptorPool> depth_descriptor_pool;
     DeviceObject<VkPipelineLayout> depth_layout;
-    DeviceObject<VkPipeline> depth_pipeline;
-
-    DeviceObject<VkDescriptorSetLayout> restore_set_layout;
-    DeviceObject<VkDescriptorPool> restore_descriptor_pool;
-    VkDescriptorSet restore_descriptor_set = VK_NULL_HANDLE;
-    DeviceObject<VkPipelineLayout> restore_layout;
-    DeviceObject<VkPipeline> restore_pipeline;
+    DeviceObject<VkPipeline> depth_pipeline, compact_pipeline;
 
     // GPU culling pipeline and shared draw-metadata buffer.
     DeviceObject<VkDescriptorSetLayout> cull_set_layout;
@@ -118,6 +112,7 @@ struct SpotShadowPipeline {
 
     // Shared read-only static 2D atlas snapshot across frames in flight.
     GpuTexture static_depth;
+    ShadowDepthRestore restore;
     unsigned static_atlas_edge = 0;
     bool static_cache_ready = false;
     bool static_depth_initialized = false;
@@ -142,14 +137,14 @@ struct SpotShadowPipeline {
     std::uint64_t partition_scene_revision = 0;
     std::uint64_t partition_caster_revision = 0;
     std::uint64_t partition_skinned_draw_revision = 0;
+    bool partition_compact = false;
 
     struct RasterDraw {
-        VkBuffer vertex, index;
+        ModelDepthBinding geometry{};
         unsigned first, count;
         Bounds bounds;
         std::int32_t offset;
         unsigned source;
-        VkDeviceSize vertex_base, index_base;
     };
     struct DynamicLayerDraw {
         std::uint32_t draw_pos;

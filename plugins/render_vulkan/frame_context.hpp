@@ -1,6 +1,7 @@
 #pragma once
 
 #include "vulkan_common.hpp"
+#include "device_object.hpp"
 #include "gpu_buffer.hpp"
 #include "gpu_texture.hpp"
 #include "spot_shadow.hpp"
@@ -61,6 +62,8 @@ struct FrameContext {
     VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
     VkDescriptorSet scene_descriptor_set = VK_NULL_HANDLE;
     VkQueryPool timestamp_queries = VK_NULL_HANDLE;
+    DeviceObject<VkQueryPool> depth_queries{};
+    std::uint32_t depth_query_mask{};
     bool hair_queries_recorded = false;
     bool tressfx_queries_recorded = false;
     bool timestamps_valid = false;

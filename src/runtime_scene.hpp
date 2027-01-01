@@ -88,6 +88,9 @@ struct VisibilitySettings {
     float cluster_error_pixels = 1.0F;
     float hlod_pixels = 0.F;
     bool hlod = true;
+    // Request separate depth geometry at model load. Disabling it also
+    // selects the original ranges on assets already in memory.
+    bool compact_depth{};
     float impostor_diameter_pixels = default_impostor_diameter_pixels;
     FoliageAlphaSettings foliage_alpha{};
     float snow_mesh_distance_m = default_snow_mesh_distance_m;
